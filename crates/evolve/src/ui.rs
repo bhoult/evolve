@@ -50,6 +50,8 @@ pub struct UiState {
     params_filter: String,
     save_name: String,
     show_saves: bool,
+    /// A save waiting for Load to be confirmed.
+    confirm_load: Option<PathBuf>,
     saves: Vec<(PathBuf, SystemTime, u64)>,
     saves_refreshed: f64,
     show_help: bool,
@@ -73,6 +75,8 @@ pub struct UiState {
     /// for that creature).
     show_brain: bool,
     brain_closed_for: Option<u64>,
+    /// The creature whose inspector was just closed, until the world lets it go.
+    let_go: Option<u64>,
     /// Which picture of the brain the brain view shows, and how much of the brain each shows.
     brain: BrainView,
     /// Body plans of zoo creatures, read as their rows come into view.
@@ -208,6 +212,7 @@ impl Default for UiState {
             params_filter: String::new(),
             save_name: "world".into(),
             show_saves: false,
+            confirm_load: None,
             saves: Vec::new(),
             saves_refreshed: -100.0,
             show_help: false,
@@ -227,6 +232,7 @@ impl Default for UiState {
             pause_asked: None,
             show_brain: false,
             brain_closed_for: None,
+            let_go: None,
             brain: BrainView::default(),
             sketches: Sketches::default(),
             reports: Default::default(),
@@ -352,13 +358,12 @@ fn shortcuts(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-/// While the world is held up (saving, loading, or anything else keeping new pictures of it from
-/// coming), says so across the top of the screen, so a still picture doesn't look like a broken
-/// app.
 /// Seconds after a first press of Space in which a second one pauses.
 const PAUSE_CONFIRM: f64 = 2.0;
 
+/// While the world is held up (saving, loading, or anything else keeping new pictures of it from
+/// coming), says so across the top of the screen, so a still picture doesn't look like a broken
+/// app.
 fn busy_banner(
     mut contexts: EguiContexts,
     link: Res<SimLink>,
@@ -419,27 +424,54 @@ fn ui_system(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
 
-    // Below the toolbar, or at the very top when the director has hidden it.
-    let top = if director.active && !director.panels { 10.0 } else { 56.0 };
-    clock(ctx, snap, top);
-    if snap.paused {
-        paused_badge(ctx, top + 34.0);
-    }
     if director.active {
         director_overlay(ctx, &mut director, &mut sound, &mut rec, now);
         if !director.panels {
+            clock(ctx, snap, 10.0);
             st.brain.ask(&link, None);
             return Ok(());
         }
     }
     toolbar(ctx, snap, &link, st, &mut tools, &mut view, &mut cam, &mut director, &mut sound, &mut rec, fps);
+    if st.confirm_new_world
+        && let Some(yes) = confirm(
+            ctx,
+            "new world",
+            "Start a new world?",
+            "This world and everything living in it will be gone (save it first to keep it). The new one is made from the current parameters.",
+            "Start over",
+        )
+    {
+        if yes {
+            link.0.send(Control::NewWorld(Box::new(st.params.clone())));
+        }
+        st.confirm_new_world = false;
+    }
     params_panel(ctx, &link, st, now);
     stats_panel(ctx, snap, st, fps, &link, &mut cam);
     events_panel(ctx, snap, rec.fresh_notice());
+    // Just below the toolbar, however many rows it takes.
+    clock(ctx, snap, ctx.available_rect().top() + 12.0);
     // The runner sketches the brain only while the brain view is open, to what it shows.
     let mut brain_wants = None;
-    if let Some(sel) = &snap.selected {
-        inspector(ctx, sel, &link, &mut cam, &mut st.show_brain, &mut st.show_genome);
+    // Closing the inspector lets the creature go, as Esc does; its windows stay shut until the
+    // world says it's gone.
+    if snap.selected.is_none() {
+        st.let_go = None;
+    }
+    if let Some(sel) = snap.selected.as_ref().filter(|s| st.let_go != Some(s.id)) {
+        // The brain view opens by itself while following, unless closed for this creature.
+        let brain_shown = st.show_brain || (cam.follow && st.brain_closed_for != Some(sel.id));
+        let mut show_brain = brain_shown;
+        if !inspector(ctx, sel, &link, &mut cam, &mut show_brain, &mut st.show_genome) {
+            link.cmd(Command::Select(None));
+            cam.follow = false;
+            st.let_go = Some(sel.id);
+        }
+        if show_brain != brain_shown {
+            st.show_brain = show_brain;
+            st.brain_closed_for = if show_brain { None } else { Some(sel.id) };
+        }
         if st.show_genome {
             crate::genome_view::genome_window(ctx, sel, &mut st.show_genome, &snap.params);
         }
@@ -486,9 +518,71 @@ fn toolbar(
                 "The simulation stopped with an error (the reason is in the terminal). Restart evolve to continue.",
             );
         }
+        // Right to left: the windows at the far right, then the world's files, then watching.
+        let mut right = |ui: &mut egui::Ui| {
+            window_toggle(ui, &mut st.show_help, "Help", "A guide to the controls and to how everything in the world works (H)");
+            window_toggle(
+                ui,
+                &mut st.show_settings,
+                "Settings",
+                "This computer's settings: low priority mode and graphics (the world's own are under Parameters)",
+            );
+            window_toggle(
+                ui,
+                &mut st.load.open,
+                "Computer",
+                "How much of the CPU, GPU and memory evolve uses against other programs, and how fast the world runs, over time",
+            );
+            window_toggle(
+                ui,
+                &mut st.reports.open,
+                "Reports",
+                "Graphs of how every world has done over time: travel, lifespans, births and sky spawns...",
+            );
+            window_toggle(
+                ui,
+                &mut st.show_zoo,
+                &format!("Zoo ({})", snap.zoo.len()),
+                "The best creatures from every world, kept across sessions",
+            );
+            ui.separator();
+            if ui
+                .button("New world…")
+                .on_hover_text("Start over with the current parameters (asks first)")
+                .clicked()
+            {
+                st.confirm_new_world = true;
+            }
+            if window_toggle(
+                ui,
+                &mut st.show_saves,
+                "Save / Load",
+                "Save this world, or load a saved one (F5 quick save, F9 quick load)",
+            ) {
+                st.saves_refreshed = -100.0;
+            }
+            ui.separator();
+            sound_controls(ui, sound);
+            record_button(ui, rec);
+            if ui
+                .selectable_label(director.active, "Director")
+                .on_hover_text("Watch hands-free: the camera finds fights, births, swimmers, sunsets and storms on its own (C)")
+                .clicked()
+            {
+                director.toggle();
+            }
+            ui.min_rect().width()
+        };
+        let right_id = egui::Id::new("toolbar right width");
+        let mut right_width = ui.ctx().data(|d| d.get_temp::<f32>(right_id)).unwrap_or(0.0);
+        let mut wrapped = false;
         ui.horizontal(|ui| {
-            let label = if snap.paused { "▶ Run" } else { "⏸ Pause" };
-            if ui.button(label).on_hover_text("Space").clicked() {
+            let (label, tip) = if snap.paused {
+                ("▶ Run", "Run the world (Space)")
+            } else {
+                ("⏸ Pause", "Pause the world (Space twice: one press only asks)")
+            };
+            if ui.button(label).on_hover_text(tip).clicked() {
                 link.0.send(Control::Pause(!snap.paused));
             }
             if ui.button("Step").on_hover_text("Advance one physics step (.)").clicked() {
@@ -499,7 +593,7 @@ fn toolbar(
             for (s, name) in SPEEDS {
                 if ui
                     .selectable_label(snap.speed == s, name)
-                    .on_hover_text("+ / - keys")
+                    .on_hover_text("How fast the world runs: Max is as fast as the computer can (+ and -)")
                     .clicked()
                 {
                     link.0.send(Control::Speed(s));
@@ -507,83 +601,38 @@ fn toolbar(
             }
             ui.separator();
             ui.label(format!(
-                "t = {}   {:.0} steps/s ({:.1}× real time)   {:.0} fps",
+                "{}   {:.1}× real time   {:.0} fps",
                 fmt_time(snap.time),
-                snap.steps_per_sec,
                 snap.steps_per_sec / 60.0,
                 fps
+            ))
+            .on_hover_text(format!(
+                "How long this world has run, in simulated time; how fast it runs now ({:.0} physics steps a second, 60 a simulated second); and frames drawn a second",
+                snap.steps_per_sec
             ));
             if let Some(low) = snap.low_priority.as_ref().filter(|s| s.share < 1.0 || s.gpu_given_back) {
-                ui.label(format!("low priority {:.0}%", low.share * 100.0)).on_hover_text(low.to_string());
+                ui.label(format!("Low priority {:.0}%", low.share * 100.0)).on_hover_text(low.to_string());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Help").clicked() {
-                    st.show_help = !st.show_help;
-                }
-                if ui
-                    .selectable_label(st.load.open, "Load")
-                    .on_hover_text("How much of the CPU, GPU and memory evolve uses against other programs, and how fast the world runs, over time")
-                    .clicked()
-                {
-                    st.load.open = !st.load.open;
-                }
-                if ui
-                    .selectable_label(st.show_settings, "Settings")
-                    .on_hover_text("This computer's settings: low priority mode and graphics (the world's own are under Parameters)")
-                    .clicked()
-                {
-                    st.show_settings = !st.show_settings;
-                }
-                if ui
-                    .selectable_label(st.reports.open, "Reports")
-                    .on_hover_text("Graphs of how every world has done over time: travel, lifespans, births and sky spawns...")
-                    .clicked()
-                {
-                    st.reports.open = !st.reports.open;
-                }
-                record_button(ui, rec);
-                sound_controls(ui, sound);
-                if ui
-                    .selectable_label(director.active, "Director")
-                    .on_hover_text("Watch hands-free: the camera finds fights, births, swimmers, sunsets and storms on its own (C)")
-                    .clicked()
-                {
-                    director.toggle();
-                }
-                if st.confirm_new_world {
-                    if ui.button("Cancel").clicked() {
-                        st.confirm_new_world = false;
-                    }
-                    if ui.button("Yes, start over").clicked() {
-                        link.0.send(Control::NewWorld(Box::new(st.params.clone())));
-                        st.confirm_new_world = false;
-                    }
-                    ui.label("Discard this world?");
-                } else if ui
-                    .button("New world")
-                    .on_hover_text("Start over with the current parameters")
-                    .clicked()
-                {
-                    st.confirm_new_world = true;
-                }
-                if ui
-                    .button(format!("Zoo ({})", snap.zoo.len()))
-                    .on_hover_text("The best creatures from every world, kept across sessions")
-                    .clicked()
-                {
-                    st.show_zoo = !st.show_zoo;
-                }
-                if ui.button("Save / Load").on_hover_text("F5 quick save, F9 quick load").clicked() {
-                    st.show_saves = !st.show_saves;
-                    st.saves_refreshed = -100.0;
-                }
-            });
+            // The rest goes at the right end of this row when it fits beside it, else on a row
+            // of its own below.
+            if ui.available_width() >= right_width {
+                right_width = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut right).inner + 8.0;
+            } else {
+                wrapped = true;
+            }
         });
+        if wrapped {
+            right_width = ui
+                .horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut right).inner)
+                .inner
+                + 8.0;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(right_id, right_width));
         ui.horizontal_wrapped(|ui| {
-            for t in Tool::ALL.into_iter().filter(|t| !t.is_power()) {
+            for (key, t) in Tool::ALL.into_iter().filter(|t| !t.is_power()).enumerate() {
                 if ui
                     .selectable_label(tools.tool == t, t.label())
-                    .on_hover_text(t.hint())
+                    .on_hover_text(format!("{} ({})", t.hint(), key + 1))
                     .clicked()
                 {
                     tools.tool = t;
@@ -623,10 +672,11 @@ fn toolbar(
             ui.separator();
             match tools.tool {
                 Tool::Plant | Tool::Raise | Tool::Lower => {
-                    ui.add(egui::Slider::new(&mut tools.brush, 0.5..=15.0).text("brush m"));
+                    ui.add(egui::Slider::new(&mut tools.brush, 0.5..=15.0).suffix(" m").text("Brush"))
+                        .on_hover_text("How wide a sweep of the tool reaches");
                 }
                 Tool::Rock | Tool::Boulder => {
-                    ui.add(egui::Slider::new(&mut tools.obstacle_size, 0.5..=10.0).text("size m"));
+                    ui.add(egui::Slider::new(&mut tools.obstacle_size, 0.5..=10.0).suffix(" m").text("Size"));
                 }
                 Tool::Totem => {
                     use evolve_sim::acts::TotemKind;
@@ -637,7 +687,8 @@ fn toolbar(
                 _ => {}
             }
             ui.separator();
-            egui::ComboBox::from_label("color")
+            ui.label("Color by");
+            egui::ComboBox::from_id_salt("color by")
                 .selected_text(view.color_mode.label())
                 .show_ui(ui, |ui| {
                     for m in ColorMode::ALL {
@@ -645,7 +696,7 @@ fn toolbar(
                     }
                 });
             ui.toggle_value(&mut cam.follow, "Follow selected")
-                .on_hover_text("F");
+                .on_hover_text("Keep the camera on the selected creature (F)");
             if let Some((_, name, count)) = &tools.zoo_place {
                 ui.separator();
                 ui.colored_label(
@@ -655,6 +706,50 @@ fn toolbar(
             }
         });
     });
+}
+
+/// A button that opens and closes a window, lit while the window is open. True when clicked.
+fn window_toggle(ui: &mut egui::Ui, open: &mut bool, label: &str, tip: &str) -> bool {
+    let clicked = ui.selectable_label(*open, label).on_hover_text(tip).clicked();
+    if clicked {
+        *open = !*open;
+    }
+    clicked
+}
+
+/// Asks before something that can't be undone, in a dialog over everything else: Some(true) once
+/// confirmed, Some(false) once cancelled (Cancel, Esc, or a click outside), None while it waits.
+fn confirm(ctx: &egui::Context, id: &str, title: &str, text: &str, yes: &str) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::new(id)).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        ui.heading(title);
+        ui.add_space(4.0);
+        ui.label(text);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(yes).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if answer.is_none() && modal.should_close() {
+        answer = Some(false);
+    }
+    answer
+}
+
+/// How long ago something was saved, from its age in seconds.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s} s ago"),
+        s if s < 7200 => format!("{} min ago", s / 60),
+        s if s < 2 * 86400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
 }
 
 fn fmt_time(t: f64) -> String {
@@ -680,7 +775,16 @@ fn param_label(info: &ParamInfo) -> String {
         Some("Seconds") => " (s)",
         _ => "",
     };
-    format!("{}{unit}", name.replace('_', " "))
+    format!("{}{unit}", capitalized(&name.replace('_', " ")))
+}
+
+/// `text` with a capital first letter: every control's label starts with one.
+pub(crate) fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn param_widget(ui: &mut egui::Ui, info: &ParamInfo, r: ParamRef<'_>, default: f64) -> bool {
@@ -723,7 +827,10 @@ fn params_panel(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
             ui.heading("Parameters");
             ui.horizontal(|ui| {
                 ui.label("Filter");
-                ui.text_edit_singleline(&mut st.params_filter);
+                ui.add(egui::TextEdit::singleline(&mut st.params_filter).hint_text("name or description").desired_width(180.0));
+                if !st.params_filter.is_empty() && ui.small_button("Clear").on_hover_text("Show every parameter").clicked() {
+                    st.params_filter.clear();
+                }
             });
             let mut changed = false;
             ui.horizontal(|ui| {
@@ -734,7 +841,7 @@ fn params_panel(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
                 {
                     link.cmd(Command::RegenerateTerrain);
                 }
-                if ui.button("Defaults").on_hover_text("Reset every parameter").clicked() {
+                if ui.button("Defaults").on_hover_text("Set every parameter back to its default").clicked() {
                     st.params = SimParams::default();
                     changed = true;
                 }
@@ -819,7 +926,7 @@ fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, open: &mut bool, s:
             ui,
             &mut s.give_way_below,
             0.0..=50.0,
-            "slow down when less is free",
+            "Slow down when less is free",
             "When less than this share of the CPU or of the GPU is free, and other programs are using some of it, \
              the worlds slow down. They speed up again once 15 points more than this is free.",
         );
@@ -827,40 +934,40 @@ fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, open: &mut bool, s:
             ui,
             &mut s.slowest,
             1.0..=100.0,
-            "the slowest it goes",
+            "Slowest pace",
             "The worlds never go slower than this share of their full pace, however busy the computer is.",
         );
-        ui.add(egui::Slider::new(&mut s.vram_free_gb, 0.25..=8.0).suffix(" GB").text("hand back GPU memory when less is free"))
+        ui.add(egui::Slider::new(&mut s.vram_free_gb, 0.25..=8.0).suffix(" GB").text("Hand back GPU memory when less is free"))
             .on_hover_text(
                 "When other programs leave less GPU memory free than this, brains move to the CPU (keeping what they learned) \
                  and their GPU memory is handed back. They return after 30 s with room for them.",
             );
         match &snap.low_priority {
-            Some(status) => ui.label(status.to_string()),
-            None => ui.weak("off now"),
+            Some(status) => ui.label(capitalized(&status.to_string())),
+            None => ui.weak("Off now"),
         };
-        if ui.small_button("Defaults").clicked() {
+        if ui.button("Defaults").on_hover_text("Set low priority mode back to its defaults").clicked() {
             *s = AppSettings::default();
         }
         ui.separator();
         ui.heading("Graphics");
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut gfx.clouds, "clouds");
-            ui.checkbox(&mut gfx.rain, "rain");
-            ui.checkbox(&mut gfx.lightning, "lightning");
-            ui.checkbox(&mut gfx.bloom, "bloom");
-            ui.checkbox(&mut gfx.sway, "swaying plants");
+            ui.checkbox(&mut gfx.clouds, "Clouds");
+            ui.checkbox(&mut gfx.rain, "Rain");
+            ui.checkbox(&mut gfx.lightning, "Lightning");
+            ui.checkbox(&mut gfx.bloom, "Bloom");
+            ui.checkbox(&mut gfx.sway, "Swaying plants");
         });
         ui.horizontal(|ui| {
-            ui.label("shadows");
-            for (q, name) in [(ShadowQuality::Off, "off"), (ShadowQuality::Low, "low"), (ShadowQuality::High, "high")] {
+            ui.label("Shadows");
+            for (q, name) in [(ShadowQuality::Off, "Off"), (ShadowQuality::Low, "Low"), (ShadowQuality::High, "High")] {
                 ui.selectable_value(&mut gfx.shadows, q, name);
             }
-            ui.checkbox(&mut gfx.soft_shadows, "soft (by weather)");
+            ui.checkbox(&mut gfx.soft_shadows, "Soft (by weather)");
         });
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut gfx.flow, "flowing water");
-            ui.checkbox(&mut gfx.lod_tint, "tint terrain detail levels")
+            ui.checkbox(&mut gfx.flow, "Flowing water");
+            ui.checkbox(&mut gfx.lod_tint, "Tint terrain detail levels")
                 .on_hover_text("Ground drawn coarser far away is tinted green, yellow, orange and red as its detail halves");
         });
         ui.separator();
@@ -881,7 +988,6 @@ fn stats_panel(
         .default_width(330.0)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("World");
                 let s = &snap.stats;
                 let n = snap.creatures.len();
                 let mean_gen = if n > 0 {
@@ -889,127 +995,139 @@ fn stats_panel(
                 } else {
                     0.0
                 };
-                egui::Grid::new("stats_grid").num_columns(2).striped(true).show(ui, |ui| {
-                    let mut row = |k: &str, v: String| {
-                        ui.label(k);
-                        ui.label(v);
-                        ui.end_row();
-                    };
-                    row("Creatures", format!("{n}  (rain below {}, cap {})", snap.params.min_population, snap.params.max_population));
-                    row("Plants", format!("{}", snap.plants.len()));
-                    row("Meat", format!("{}", snap.meat.len()));
-                    row("Obstacles", format!("{}", snap.obstacles.len()));
-                    row("Born / rained", format!("{} / {}", s.births, s.rained));
-                    row(
-                        "Deaths",
-                        format!(
-                            "{} starved, {} killed, {} old, {} drowned, {} thirst, {} other",
-                            s.deaths_starved,
-                            s.deaths_killed,
-                            s.deaths_old,
-                            s.deaths_drowned,
-                            s.deaths_thirst,
-                            s.deaths_other
-                        ),
-                    );
-                    row("Generation", format!("mean {mean_gen:.1}, max {}", s.max_generation));
-                    row("Species (approx.)", format!("{}", snap.history.last().map(|h| h.species).unwrap_or(0)));
-                    row("Gene pool", format!("{} genomes, best score {:.1}", snap.pool_size, snap.pool_best));
-                    row(
-                        "Recent lifetimes",
-                        format!(
-                            "{:.0} food, {:.0} m walked, {:.0} s, {:.2} children",
-                            s.life_food, s.life_distance, s.life_age, s.life_children
-                        ),
-                    );
+                section(ui, "world", "World", |ui| {
+                    egui::Grid::new("stats_grid").num_columns(2).striped(true).show(ui, |ui| {
+                        let mut row = |k: &str, v: String| {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        };
+                        row("Creatures", format!("{n}  (rain below {}, cap {})", snap.params.min_population, snap.params.max_population));
+                        row("Plants", format!("{}", snap.plants.len()));
+                        row("Meat", format!("{}", snap.meat.len()));
+                        row("Obstacles", format!("{}", snap.obstacles.len()));
+                        row("Born / rained", format!("{} / {}", s.births, s.rained));
+                        row(
+                            "Deaths",
+                            format!(
+                                "{} starved, {} killed, {} old, {} drowned, {} thirst, {} other",
+                                s.deaths_starved,
+                                s.deaths_killed,
+                                s.deaths_old,
+                                s.deaths_drowned,
+                                s.deaths_thirst,
+                                s.deaths_other
+                            ),
+                        );
+                        row("Generation", format!("mean {mean_gen:.1}, max {}", s.max_generation));
+                        row("Species (approx.)", format!("{}", snap.history.last().map(|h| h.species).unwrap_or(0)));
+                        row("Gene pool", format!("{} genomes, best score {:.1}", snap.pool_size, snap.pool_best));
+                        row(
+                            "Recent lifetimes",
+                            format!(
+                                "{:.0} food, {:.0} m walked, {:.0} s, {:.2} children",
+                                s.life_food, s.life_distance, s.life_age, s.life_children
+                            ),
+                        );
+                    });
                 });
-
-                ui.add_space(6.0);
                 species_list(ui, snap, link, cam);
                 leaders_list(ui, snap, link, cam);
                 if snap.worlds.len() > 1 {
-                    ui.add_space(6.0);
                     worlds_list(ui, snap);
                 }
-
-                ui.add_space(6.0);
-                ui.heading("History");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut st.plot, PlotKind::Population, "Population");
-                    ui.selectable_value(&mut st.plot, PlotKind::Progress, "Progress");
-                    ui.selectable_value(&mut st.plot, PlotKind::Traits, "Traits");
-                    ui.selectable_value(&mut st.plot, PlotKind::Generations, "Generations");
+                section(ui, "history", "History", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut st.plot, PlotKind::Population, "Population");
+                        ui.selectable_value(&mut st.plot, PlotKind::Progress, "Progress");
+                        ui.selectable_value(&mut st.plot, PlotKind::Traits, "Traits");
+                        ui.selectable_value(&mut st.plot, PlotKind::Generations, "Generations");
+                    });
+                    history_plot(ui, &snap.history, st.plot);
                 });
-                history_plot(ui, &snap.history, st.plot);
-
-                ui.add_space(6.0);
-                ui.heading("Performance");
-                let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-                let total_steps: f32 = snap.worlds.iter().map(|w| w.steps_per_sec).sum();
-                egui::Grid::new("perf_grid").num_columns(2).show(ui, |ui| {
-                    let p = &snap.perf;
-                    let mut row = |k: &str, v: String| {
-                        ui.label(k);
-                        ui.label(v);
-                        ui.end_row();
-                    };
-                    row("Render", format!("{fps:.0} fps"));
-                    row(
-                        "CPU",
-                        format!(
-                            "{:.0}% of one core ({:.0}% of all {cores})",
-                            snap.cpu_percent,
-                            snap.cpu_percent / cores as f32
-                        ),
+                section(ui, "performance", "Performance", |ui| {
+                    window_toggle(
+                        ui,
+                        &mut st.load.open,
+                        "Graphs over time",
+                        "The Computer window: CPU, GPU and memory, evolve against other programs, and how fast the world runs, over time",
                     );
-                    row(
-                        "All worlds",
-                        format!("{total_steps:.0} steps/s ({} worlds)", snap.worlds.len().max(1)),
-                    );
-                    row("This world", format!("{:.0} steps/s", snap.steps_per_sec));
-                    // Every phase of a step, so the slow parts show.
-                    for (name, ms) in evolve_sim::sim::PHASE_NAMES.iter().zip(&p.phases) {
-                        row(&format!("  {name}"), format!("{ms:.2} ms/step"));
-                    }
-                    row(
-                        "  physics worlds",
-                        format!("slowest {:.2} ms, all {:.1} ms", p.shard_slowest_ms, p.shard_total_ms),
-                    );
-                    row(
-                        "  for the screen",
-                        format!("snapshot {:.2} ms, terrain copy {:.2} ms", p.publish_ms, p.terrain_copy_ms),
-                    );
-                    row("Brains run on", snap.brain_backend.clone());
-                    if let Some(low) = &snap.low_priority {
-                        row("Low priority", low.to_string());
-                    }
-                    if snap.brain_memory_bytes > 0 {
-                        let all_busy: f32 = snap.worlds.iter().map(|w| w.gpu_busy).sum();
+                    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+                    let total_steps: f32 = snap.worlds.iter().map(|w| w.steps_per_sec).sum();
+                    egui::Grid::new("perf_grid").num_columns(2).show(ui, |ui| {
+                        let p = &snap.perf;
+                        let mut row = |k: &str, v: String| {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        };
+                        row("Render", format!("{fps:.0} fps"));
                         row(
-                            "  GPU busy (brains)",
+                            "CPU",
                             format!(
-                                "{:.0}% all worlds ({:.0}% this one, {:.2} ms per brain tick)",
-                                all_busy * 100.0,
-                                p.gpu_busy * 100.0,
-                                p.gpu_ms
+                                "{:.0}% of one core ({:.0}% of all {cores})",
+                                snap.cpu_percent,
+                                snap.cpu_percent / cores as f32
                             ),
                         );
-                        if snap.params.gpu_target > 0.0 {
+                        row(
+                            "All worlds",
+                            format!("{total_steps:.0} steps/s ({} worlds)", snap.worlds.len().max(1)),
+                        );
+                        row("This world", format!("{:.0} steps/s", snap.steps_per_sec));
+                        // Every phase of a step, so the slow parts show.
+                        for (name, ms) in evolve_sim::sim::PHASE_NAMES.iter().zip(&p.phases) {
+                            row(&format!("  {name}"), format!("{ms:.2} ms/step"));
+                        }
+                        row(
+                            "  physics worlds",
+                            format!("slowest {:.2} ms, all {:.1} ms", p.shard_slowest_ms, p.shard_total_ms),
+                        );
+                        row(
+                            "  for the screen",
+                            format!("snapshot {:.2} ms, terrain copy {:.2} ms", p.publish_ms, p.terrain_copy_ms),
+                        );
+                        row("Brains run on", snap.brain_backend.clone());
+                        if let Some(low) = &snap.low_priority {
+                            row("Low priority", low.to_string());
+                        }
+                        if snap.brain_memory_bytes > 0 {
+                            let all_busy: f32 = snap.worlds.iter().map(|w| w.gpu_busy).sum();
                             row(
-                                "  brain price",
+                                "  GPU busy (brains)",
                                 format!(
-                                    "×{:.2}, steering toward {:.0}% GPU at Max speed",
-                                    snap.brain_price,
-                                    snap.params.gpu_target * 100.0
+                                    "{:.0}% all worlds ({:.0}% this one, {:.2} ms per brain tick)",
+                                    all_busy * 100.0,
+                                    p.gpu_busy * 100.0,
+                                    p.gpu_ms
                                 ),
                             );
+                            if snap.params.gpu_target > 0.0 {
+                                row(
+                                    "  brain price",
+                                    format!(
+                                        "×{:.2}, steering toward {:.0}% GPU at Max speed",
+                                        snap.brain_price,
+                                        snap.params.gpu_target * 100.0
+                                    ),
+                                );
+                            }
+                            row("  waiting on GPU", format!("{:.2} ms per brain tick", p.gpu_wait_ms));
+                            row("  brain memory", format!("{:.0} MB", snap.brain_memory_bytes as f64 / 1e6));
                         }
-                        row("  waiting on GPU", format!("{:.2} ms per brain tick", p.gpu_wait_ms));
-                        row("  brain memory", format!("{:.0} MB", snap.brain_memory_bytes as f64 / 1e6));
-                    }
+                    });
                 });
             });
         });
+}
+
+/// A part of a side panel under its title, folded away with a click on the title. `id` keeps it
+/// folded or open while a count in the title changes.
+fn section(ui: &mut egui::Ui, id: &str, title: impl Into<String>, add: impl FnOnce(&mut egui::Ui)) {
+    egui::CollapsingHeader::new(egui::RichText::new(title.into()).heading())
+        .id_salt(id)
+        .default_open(true)
+        .show(ui, add);
 }
 
 fn history_plot(ui: &mut egui::Ui, h: &[Sample], kind: PlotKind) {
@@ -1061,26 +1179,22 @@ fn events_panel(ctx: &mut egui::Context, snap: &Snapshot, notice: Option<&str>) 
     });
 }
 
-fn value_color(v: f32) -> egui::Color32 {
-    let v = v.clamp(-1.0, 1.0);
-    let base = 70.0;
-    if v >= 0.0 {
-        egui::Color32::from_rgb((base + 185.0 * v) as u8, (base + 90.0 * v) as u8, base as u8)
-    } else {
-        let v = -v;
-        egui::Color32::from_rgb(base as u8, (base + 80.0 * v) as u8, (base + 185.0 * v) as u8)
-    }
-}
-
+/// A cell per value, in the brain view's colors.
 fn activity(ui: &mut egui::Ui, values: &[f32], label: impl Fn(usize) -> String) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
         for (i, v) in values.iter().enumerate() {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 2.0, value_color(*v));
+            ui.painter().rect_filled(rect, 2.0, signal_color(*v, 255));
             resp.on_hover_text(format!("{}: {:+.2}", label(i), v));
         }
     });
+}
+
+/// A bar for a share of a whole (0..1), read as a percentage.
+fn share_bar(ui: &mut egui::Ui, label: &str, share: f32) {
+    let share = share.clamp(0.0, 1.0);
+    ui.add(egui::ProgressBar::new(share).desired_height(14.0).text(format!("{label} {:.0}%", share * 100.0)));
 }
 
 fn bar(ui: &mut egui::Ui, label: &str, value: f32, max: f32) {
@@ -1099,11 +1213,13 @@ fn inspector(
     cam: &mut OrbitCam,
     show_brain: &mut bool,
     show_genome: &mut bool,
-) {
+) -> bool {
+    let mut open = true;
     egui::Window::new(format!("Creature #{}", c.id))
         .id(egui::Id::new("inspector"))
+        .open(&mut open)
         .default_pos([360.0, 90.0])
-        .default_width(320.0)
+        .default_width(340.0)
         .resizable(true)
         .show(ctx, |ui| {
             let origin = match c.parents {
@@ -1114,17 +1230,16 @@ fn inspector(
                 None => "placed by hand".to_string(),
             };
             ui.label(format!("Generation {}, {}, age {}", c.generation, origin, fmt_time(c.age as f64)));
-            bar(ui, "energy", c.energy, c.max_energy);
-            bar(ui, "health", c.health, c.max_health);
-            bar(ui, "breath %", c.oxygen * 100.0, 100.0);
-            bar(ui, "water %", c.hydration * 100.0, 100.0);
-            bar(ui, "mating drive %", c.mate_drive * 100.0, 100.0);
+            bar(ui, "Energy", c.energy, c.max_energy);
+            bar(ui, "Health", c.health, c.max_health);
+            share_bar(ui, "Breath", c.oxygen);
+            share_bar(ui, "Water", c.hydration);
+            share_bar(ui, "Mating drive", c.mate_drive);
             let calling = ((c.outputs.get(evolve_sim::brain::output::CALL).copied().unwrap_or(-1.0) - 0.2) / 0.8).max(0.0);
-            bar(ui, "calling %", calling * 100.0, 100.0);
-            ui.horizontal(|ui| {
-                if ui.button("Follow").clicked() {
-                    cam.follow = true;
-                }
+            share_bar(ui, "Calling", calling);
+            // Looking at it; doing things for it; the end of it.
+            ui.horizontal_wrapped(|ui| {
+                ui.toggle_value(&mut cam.follow, "Follow").on_hover_text("Keep the camera on it (F)");
                 if ui
                     .selectable_label(*show_brain, "Brain view")
                     .on_hover_text("A live picture of its neural network (opens by itself while following)")
@@ -1139,16 +1254,10 @@ fn inspector(
                 {
                     *show_genome = !*show_genome;
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Feed").on_hover_text("Fill energy and health").clicked() {
                     link.cmd(Command::FeedCreature(c.id));
-                }
-                let blessed = c.heaven.is_some();
-                let tip = match c.heaven {
-                    Some(left) => format!("Glows and can't die; changes (remade from a mutated copy of its genome) in {}. Click to lift the blessing.", crate::help::dur(left.max(0.0))),
-                    None => "It glows, can't die (but by Kill or Remove), and every hour of simulated time it's remade from a mutated copy of its genome (heaven_mutation_interval)".to_string(),
-                };
-                if ui.selectable_label(blessed, "Blessing of heaven").on_hover_text(tip).clicked() {
-                    link.cmd(Command::Heaven { id: c.id, on: !blessed });
                 }
                 if ui
                     .button("Clone")
@@ -1161,11 +1270,13 @@ fn inspector(
                         count: 1,
                     });
                 }
-                if ui.button("Kill").on_hover_text("Dies and leaves meat").clicked() {
-                    link.cmd(Command::KillCreature(c.id));
-                }
-                if ui.button("Remove").clicked() {
-                    link.cmd(Command::RemoveCreature(c.id));
+                let blessed = c.heaven.is_some();
+                let tip = match c.heaven {
+                    Some(left) => format!("Glows and can't die; changes (remade from a mutated copy of its genome) in {}. Click to lift the blessing.", crate::help::dur(left.max(0.0))),
+                    None => "It glows, can't die (but by Kill or Remove), and every hour of simulated time it's remade from a mutated copy of its genome (heaven_mutation_interval)".to_string(),
+                };
+                if ui.selectable_label(blessed, "Blessing of heaven").on_hover_text(tip).clicked() {
+                    link.cmd(Command::Heaven { id: c.id, on: !blessed });
                 }
                 if ui
                     .button("Add to zoo")
@@ -1173,6 +1284,13 @@ fn inspector(
                     .clicked()
                 {
                     link.0.send(Control::ZooAdd(c.id));
+                }
+                ui.separator();
+                if ui.button("Kill").on_hover_text("It dies where it stands and leaves meat").clicked() {
+                    link.cmd(Command::KillCreature(c.id));
+                }
+                if ui.button("Remove").on_hover_text("It's gone, leaving nothing behind (Delete)").clicked() {
+                    link.cmd(Command::RemoveCreature(c.id));
                 }
             });
             ui.separator();
@@ -1277,11 +1395,8 @@ fn inspector(
             activity(ui, &c.hidden[..c.hidden.len().min(SHOWN)], |i| format!("neuron {i}"));
             ui.label(egui::RichText::new("Actions").small());
             activity(ui, &c.outputs, output_label);
-            if ui.button("Deselect").clicked() {
-                link.cmd(Command::Select(None));
-                cam.follow = false;
-            }
         });
+    open
 }
 
 fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: f64) {
@@ -1301,15 +1416,22 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
         .show(ctx, |ui| {
             ui.label(egui::RichText::new(dir.display().to_string()).small().weak());
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut st.save_name);
-                if ui.button("Save").clicked() {
-                    let name: String = st
-                        .save_name
-                        .chars()
-                        .map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
-                        .collect();
-                    let name = if name.is_empty() { "world".to_string() } else { name };
-                    link.0.send(Control::Save(dir.join(format!("{name}.{}", save::EXTENSION))));
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut st.save_name).hint_text("world").desired_width(180.0));
+                let name: String = st
+                    .save_name
+                    .chars()
+                    .map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
+                    .collect();
+                let name = if name.is_empty() { "world".to_string() } else { name };
+                let path = dir.join(format!("{name}.{}", save::EXTENSION));
+                let (label, tip) = if st.saves.iter().any(|(p, ..)| *p == path) {
+                    ("Replace", format!("Save this world over the old {name}"))
+                } else {
+                    ("Save", format!("Save this world as {name} (F5 quick saves)"))
+                };
+                if ui.button(label).on_hover_text(tip).clicked() {
+                    link.0.send(Control::Save(path));
                     st.saves_refreshed = now - 1.5;
                 }
             });
@@ -1320,68 +1442,73 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for (path, modified, size) in &st.saves {
                     ui.horizontal(|ui| {
-                        if ui.button("Load").clicked() {
-                            link.0.send(Control::Load(path.clone()));
+                        if ui.button("Load…").on_hover_text("Replace the world on screen with this one (asks first)").clicked() {
+                            st.confirm_load = Some(path.clone());
                         }
                         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                         let age = SystemTime::now()
                             .duration_since(*modified)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        let age = if age < 120 {
-                            format!("{age}s ago")
-                        } else if age < 7200 {
-                            format!("{}m ago", age / 60)
-                        } else {
-                            format!("{}h ago", age / 3600)
-                        };
-                        ui.label(format!("{name}   {:.1} MB, {age}", *size as f64 / 1e6));
+                        ui.label(format!("{name}   {:.1} MB, {}", *size as f64 / 1e6, ago(age)));
                     });
                 }
             });
         });
     st.show_saves = open;
+    if let Some(path) = st.confirm_load.clone()
+        && let Some(yes) = confirm(
+            ctx,
+            "load world",
+            &format!("Load {}?", path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()),
+            "The world on screen will be replaced (save it first to keep it).",
+            "Load",
+        )
+    {
+        if yes {
+            link.0.send(Control::Load(path));
+        }
+        st.confirm_load = None;
+    }
 }
 
 fn species_list(ui: &mut egui::Ui, snap: &Snapshot, link: &SimLink, cam: &mut OrbitCam) {
-    egui::CollapsingHeader::new(format!("Species ({})", snap.species.len()))
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Creatures that can interbreed. Click one to follow its best-scoring member.")
-                    .small()
-                    .weak(),
-            );
-            egui::Grid::new("species_grid").num_columns(6).striped(true).show(ui, |ui| {
-                for h in ["", "alive", "gen", "meat", "limbs", "neurons"] {
-                    ui.label(egui::RichText::new(h).small().strong());
+    section(ui, "species", format!("Species ({})", snap.species.len()), |ui| {
+        ui.label(
+            egui::RichText::new("Creatures that can interbreed. Click one to follow its best-scoring member.")
+                .small()
+                .weak(),
+        );
+        egui::Grid::new("species_grid").num_columns(6).striped(true).show(ui, |ui| {
+            for h in ["", "alive", "gen", "meat", "limbs", "neurons"] {
+                ui.label(egui::RichText::new(h).small().strong());
+            }
+            ui.end_row();
+            for s in snap.species.iter().take(12) {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 14.0), egui::Sense::click());
+                let [r, g, b] = s.color.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
+                ui.painter().rect_filled(rect, 3.0, egui::Color32::from_rgb(r, g, b));
+                let resp = resp.on_hover_text(format!(
+                    "{:.0} kg on average, {} children among the living",
+                    s.mean_mass, s.births
+                ));
+                let clicked = resp.clicked()
+                    | ui.selectable_label(false, format!("{}", s.count)).clicked()
+                    | ui.selectable_label(false, format!("{}", s.max_generation)).clicked()
+                    | ui.selectable_label(false, format!("{:.0}%", s.mean_diet * 100.0)).clicked()
+                    | ui.selectable_label(false, format!("{:.1}", s.mean_limbs)).clicked()
+                    | ui.selectable_label(false, format!("{:.0}", s.mean_neurons)).clicked();
+                if clicked {
+                    link.cmd(Command::Select(Some(s.representative)));
+                    cam.follow = true;
                 }
                 ui.end_row();
-                for s in snap.species.iter().take(12) {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 14.0), egui::Sense::click());
-                    let [r, g, b] = s.color.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
-                    ui.painter().rect_filled(rect, 3.0, egui::Color32::from_rgb(r, g, b));
-                    let resp = resp.on_hover_text(format!(
-                        "{:.0} kg on average, {} children among the living",
-                        s.mean_mass, s.births
-                    ));
-                    let clicked = resp.clicked()
-                        | ui.selectable_label(false, format!("{}", s.count)).clicked()
-                        | ui.selectable_label(false, format!("{}", s.max_generation)).clicked()
-                        | ui.selectable_label(false, format!("{:.0}%", s.mean_diet * 100.0)).clicked()
-                        | ui.selectable_label(false, format!("{:.1}", s.mean_limbs)).clicked()
-                        | ui.selectable_label(false, format!("{:.0}", s.mean_neurons)).clicked();
-                    if clicked {
-                        link.cmd(Command::Select(Some(s.representative)));
-                        cam.follow = true;
-                    }
-                    ui.end_row();
-                }
-            });
-            if snap.species.len() > 12 {
-                ui.label(egui::RichText::new(format!("and {} smaller ones", snap.species.len() - 12)).small());
             }
         });
+        if snap.species.len() > 12 {
+            ui.label(egui::RichText::new(format!("and {} smaller ones", snap.species.len() - 12)).small());
+        }
+    });
 }
 
 /// Who's ahead right now, in each way a creature can stand out; click to go and follow it.
@@ -1403,7 +1530,7 @@ fn leaders_list(ui: &mut egui::Ui, snap: &Snapshot, link: &SimLink, cam: &mut Or
         ("Heaviest", |c| Some(c.mass), |v| format!("{v:.0} kg")),
         ("Best swimmer", |c| (c.in_water > 0.5 && !c.drowning).then_some(c.speed), |v| format!("{v:.2} m/s now")),
     ];
-    egui::CollapsingHeader::new("Leaders").default_open(true).show(ui, |ui| {
+    section(ui, "leaders", "Leaders", |ui| {
         ui.label(egui::RichText::new("Who's ahead right now. Click one to go and follow it.").small().weak());
         egui::Grid::new("leaders_grid").num_columns(3).striped(true).show(ui, |ui| {
             for (title, measure, show) in records {
@@ -1440,42 +1567,40 @@ fn leaders_list(ui: &mut egui::Ui, snap: &Snapshot, link: &SimLink, cam: &mut Or
 }
 
 fn worlds_list(ui: &mut egui::Ui, snap: &Snapshot) {
-    egui::CollapsingHeader::new(format!("Worlds ({})", snap.worlds.len()))
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "Background worlds evolve on spare cores; their best genomes migrate into this one's gene pool. Named ones are an experiment's arms, on settings of their own, trading with nobody.",
-                )
-                .small()
-                .weak(),
-            );
-            egui::Grid::new("worlds_grid").num_columns(6).striped(true).show(ui, |ui| {
-                for h in ["", "time", "alive", "max gen", "neurons", "steps/s"] {
-                    ui.label(egui::RichText::new(h).small().strong());
-                }
-                ui.end_row();
-                for w in &snap.worlds {
-                    ui.label(match (w.index, w.label.as_str()) {
-                        (0, _) => "this".to_string(),
-                        (k, "") => format!("#{k}"),
-                        (k, arm) => format!("#{k} {arm}"),
-                    });
-                    if w.stopped {
-                        ui.colored_label(egui::Color32::from_rgb(255, 110, 90), "stopped")
-                            .on_hover_text("This world's thread stopped with an error; the reason is in the terminal.");
-                        ui.end_row();
-                        continue;
-                    }
-                    ui.label(fmt_time(w.time));
-                    ui.label(format!("{}", w.population));
-                    ui.label(format!("{}", w.max_generation));
-                    ui.label(format!("{:.0}", w.mean_neurons));
-                    ui.label(format!("{:.0}", w.steps_per_sec));
+    section(ui, "worlds", format!("Worlds ({})", snap.worlds.len()), |ui| {
+        ui.label(
+            egui::RichText::new(
+                "Background worlds evolve on spare cores; their best genomes migrate into this one's gene pool. Named ones are an experiment's arms, on settings of their own, trading with nobody.",
+            )
+            .small()
+            .weak(),
+        );
+        egui::Grid::new("worlds_grid").num_columns(6).striped(true).show(ui, |ui| {
+            for h in ["", "time", "alive", "max gen", "neurons", "steps/s"] {
+                ui.label(egui::RichText::new(h).small().strong());
+            }
+            ui.end_row();
+            for w in &snap.worlds {
+                ui.label(match (w.index, w.label.as_str()) {
+                    (0, _) => "this".to_string(),
+                    (k, "") => format!("#{k}"),
+                    (k, arm) => format!("#{k} {arm}"),
+                });
+                if w.stopped {
+                    ui.colored_label(egui::Color32::from_rgb(255, 110, 90), "stopped")
+                        .on_hover_text("This world's thread stopped with an error; the reason is in the terminal.");
                     ui.end_row();
+                    continue;
                 }
-            });
+                ui.label(fmt_time(w.time));
+                ui.label(format!("{}", w.population));
+                ui.label(format!("{}", w.max_generation));
+                ui.label(format!("{:.0}", w.mean_neurons));
+                ui.label(format!("{:.0}", w.steps_per_sec));
+                ui.end_row();
+            }
         });
+    });
 }
 
 fn zoo_window(
@@ -1521,26 +1646,29 @@ fn zoo_window(
                         }
                         ui.selectable_value(&mut st.zoo_target, ZooTarget::All, label(ZooTarget::All));
                     });
-                ui.label("copies");
+                ui.label("Copies");
                 for n in [1u32, 5, 10] {
                     ui.selectable_value(&mut st.zoo_count, n, format!("{n}"))
                         .on_hover_text("Each copy is a slightly mutated variant; they can breed with each other");
                 }
                 ui.separator();
-                ui.selectable_value(&mut st.zoo_sort_newest, false, "best");
-                ui.selectable_value(&mut st.zoo_sort_newest, true, "newest");
+                ui.label("Sort by");
+                ui.selectable_value(&mut st.zoo_sort_newest, false, "Best");
+                ui.selectable_value(&mut st.zoo_sort_newest, true, "Newest");
                 ui.separator();
-                ui.label("keep");
+                let unpinned = snap.zoo.iter().filter(|e| !e.pinned).count();
+                let gone = unpinned.saturating_sub(st.zoo_keep as usize);
+                ui.label("Keep");
                 ui.add(egui::DragValue::new(&mut st.zoo_keep).range(1..=500));
-                if ui
-                    .button("Compact")
-                    .on_hover_text(
-                        "Cut the zoo down to this many of the most different kinds, the best of each: \
-                         the weaker of the two most alike goes, again and again (pinned ones always \
-                         stay); asks first",
-                    )
-                    .clicked()
-                {
+                let tip = if gone == 0 {
+                    format!("Nothing to delete: there are {unpinned} unpinned creatures, keeping {}", st.zoo_keep)
+                } else {
+                    "Cut the zoo down to this many of the most different kinds, the best of each: \
+                     the weaker of the two most alike goes, again and again (pinned ones always \
+                     stay); asks first"
+                        .to_string()
+                };
+                if ui.add_enabled(gone > 0, egui::Button::new("Compact…")).on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
                     st.confirm_compact = true;
                 }
             });
@@ -1548,30 +1676,17 @@ fn zoo_window(
                 let unpinned = snap.zoo.iter().filter(|e| !e.pinned).count();
                 let pinned = snap.zoo.len() - unpinned;
                 let gone = unpinned.saturating_sub(st.zoo_keep as usize);
-                ui.horizontal(|ui| {
-                    if gone == 0 {
-                        ui.label(format!("Nothing to delete: {unpinned} unpinned creatures, keeping {}.", st.zoo_keep));
-                        if ui.button("OK").clicked() {
-                            st.confirm_compact = false;
-                        }
-                        return;
-                    }
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 110, 90),
-                        format!(
-                            "Delete {gone} of {} creatures, keeping {} of the most different kinds (the best of each) and the {pinned} pinned? Their genomes go to the zoo's trash folder.",
-                            snap.zoo.len(),
-                            st.zoo_keep
-                        ),
-                    );
-                    if ui.button(format!("Delete {gone}")).clicked() {
+                let text = format!(
+                    "{gone} of its {} creatures will go, keeping {} of the most different kinds (the best of each) and the {pinned} pinned. Their genomes go to the zoo's trash folder.",
+                    snap.zoo.len(),
+                    st.zoo_keep
+                );
+                if let Some(yes) = confirm(ui.ctx(), "compact zoo", "Compact the zoo?", &text, &format!("Delete {gone}")) {
+                    if yes && gone > 0 {
                         link.0.send(Control::ZooKeepBest(st.zoo_keep as usize));
-                        st.confirm_compact = false;
                     }
-                    if ui.button("Cancel").clicked() {
-                        st.confirm_compact = false;
-                    }
-                });
+                    st.confirm_compact = false;
+                }
             }
             ui.separator();
             if snap.zoo.is_empty() {
@@ -1664,13 +1779,13 @@ fn zoo_window(
                                     }
                                     _ => {
                                         if ui
-                                            .small_button(if e.pinned { "unpin" } else { "pin" })
+                                            .small_button(if e.pinned { "Unpin" } else { "Pin" })
                                             .on_hover_text("Pinned creatures are never pruned")
                                             .clicked()
                                         {
                                             link.0.send(Control::ZooPin(e.id, !e.pinned));
                                         }
-                                        if ui.small_button("delete").on_hover_text("Its genome goes to the zoo's trash folder").clicked() {
+                                        if ui.small_button("Delete").on_hover_text("Its genome goes to the zoo's trash folder").clicked() {
                                             link.0.send(Control::ZooRemove(e.id));
                                         }
                                     }
@@ -1694,7 +1809,7 @@ fn zoo_window(
                             link.0.send(Control::ZooPin(e.id, !e.pinned));
                         }
                         if ui
-                            .button("Delete from the zoo")
+                            .button("Delete")
                             .on_hover_text("Its genome goes to the zoo's trash folder")
                             .clicked()
                         {
@@ -1745,15 +1860,7 @@ fn zoo_window(
                                 row("Brain", format!("{} neurons", e.neurons));
                                 row("Diet", format!("{:.0}% meat", e.diet * 100.0));
                                 row("Score", format!("{:.1}, generation {}", e.score, e.generation));
-                                let age = now.saturating_sub(e.saved_unix);
-                                let age = if age < 3600 {
-                                    format!("{} min ago", age / 60)
-                                } else if age < 86400 * 2 {
-                                    format!("{} h ago", age / 3600)
-                                } else {
-                                    format!("{} days ago", age / 86400)
-                                };
-                                row("From", format!("{}, saved {age}", e.source));
+                                row("From", format!("{}, saved {}", e.source, ago(now.saturating_sub(e.saved_unix))));
                             });
                         }
                         None => {
@@ -1876,41 +1983,46 @@ fn hull(mut pts: Vec<Vec2>) -> Vec<Vec2> {
 
 /// Starts or stops recording the window (with whatever panels are open) to a video file.
 fn record_button(ui: &mut egui::Ui, rec: &mut crate::recording::Recorder) {
-    let button = match rec.elapsed() {
+    let red = egui::Color32::from_rgb(230, 70, 60);
+    // The mark is drawn (the font has no circle or square): a red dot to start, a white square
+    // on red to stop.
+    let (button, recording) = match rec.elapsed() {
         Some(t) => {
             let secs = t.as_secs();
-            egui::Button::new(
-                egui::RichText::new(format!("■ Stop {}:{:02}", secs / 60, secs % 60)).color(egui::Color32::WHITE),
-            )
-            .fill(egui::Color32::from_rgb(190, 30, 30))
+            let text = egui::RichText::new(format!("     Stop {}:{:02}", secs / 60, secs % 60)).color(egui::Color32::WHITE);
+            (egui::Button::new(text).fill(egui::Color32::from_rgb(190, 30, 30)), true)
         }
-        None => egui::Button::new(egui::RichText::new("● Record").color(egui::Color32::from_rgb(230, 70, 60))),
+        None => (egui::Button::new(egui::RichText::new("     Record").color(red)), false),
     };
-    if ui
-        .add(button)
-        .on_hover_text("Record the window to a video in ~/Videos, panels and all, as you see it (R or F10)")
-        .clicked()
-    {
+    let resp = ui.add(button).on_hover_text("Record the window to a video in ~/Videos, panels and all, as you see it (R or F10)");
+    let at = resp.rect.left_center() + egui::vec2(12.0, 0.0);
+    if recording {
+        ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::vec2(9.0, 9.0)), 1.0, egui::Color32::WHITE);
+    } else {
+        ui.painter().circle_filled(at, 5.0, red);
+    }
+    if resp.clicked() {
         rec.toggle = true;
     }
 }
 
 fn sound_controls(ui: &mut egui::Ui, sound: &mut SoundSettings) {
     if let Some(e) = &sound.error {
-        ui.label(egui::RichText::new("no sound").weak()).on_hover_text(e.as_str());
+        ui.label(egui::RichText::new("No sound").weak()).on_hover_text(e.as_str());
         return;
     }
+    ui.spacing_mut().slider_width = 70.0;
     ui.add(egui::Slider::new(&mut sound.volume, 0.0..=1.0).show_value(false))
         .on_hover_text("Volume");
-    let label = if sound.muted { "Unmute" } else { "Mute" };
-    if ui.selectable_label(sound.muted, label).on_hover_text("M").clicked() {
-        sound.muted = !sound.muted;
-    }
+    ui.toggle_value(&mut sound.muted, "Mute").on_hover_text("Turn the sound off (M)");
 }
 
-/// While the director runs: what it's showing, and how to take over.
-/// The world's clock, in every view: the day (counting from the first) and the time of day.
+/// The world's clock, in every view: the day (counting from the first) and the time of day, with
+/// the paused badge under it while the world is paused.
 fn clock(ctx: &mut egui::Context, snap: &Snapshot, top: f32) {
+    if snap.paused {
+        paused_badge(ctx, top + 34.0);
+    }
     let t = snap.weather.time_of_day.rem_euclid(1.0) * 24.0;
     let (h, m) = (t as u32, (t.fract() * 60.0) as u32);
     egui::Area::new(egui::Id::new("clock"))
@@ -1949,6 +2061,7 @@ fn paused_badge(ctx: &mut egui::Context, top: f32) {
         });
 }
 
+/// While the director runs: what it's showing, and how to take over.
 fn director_overlay(
     ctx: &mut egui::Context,
     director: &mut Director,
@@ -1974,7 +2087,8 @@ fn director_overlay(
                         if ui.small_button("Stop").clicked() {
                             director.toggle();
                         }
-                        ui.checkbox(&mut director.panels, "panels");
+                        ui.checkbox(&mut director.panels, "Panels")
+                            .on_hover_text("Keep the toolbar and the panels on screen while the director runs");
                         record_button(ui, rec);
                         sound_controls(ui, sound);
                     });
@@ -2141,7 +2255,7 @@ fn brain_window(ctx: &mut egui::Context, c: &CreatureDetail, open: &mut bool, vi
                 if tab != BrainTab::ThreeD {
                     let mut n = limits.neurons.clamp(1, most_neurons.max(1));
                     if ui
-                        .add(egui::Slider::new(&mut n, 1..=most_neurons.max(1)).logarithmic(true).text("neurons"))
+                        .add(egui::Slider::new(&mut n, 1..=most_neurons.max(1)).logarithmic(true).text("Neurons"))
                         .on_hover_text("How many of its hidden neurons to show: those most strongly tied to its senses and actions first")
                         .changed()
                     {
@@ -2149,7 +2263,7 @@ fn brain_window(ctx: &mut egui::Context, c: &CreatureDetail, open: &mut bool, vi
                         limits.neurons = if n >= most_neurons { usize::MAX } else { n };
                     }
                 }
-                ui.add(egui::Slider::new(&mut limits.connections, 1..=most_links).logarithmic(true).text("connections"))
+                ui.add(egui::Slider::new(&mut limits.connections, 1..=most_links).logarithmic(true).text("Connections"))
                     .on_hover_text("How many connections to show, the strongest first: shared among senses into neurons, neurons into neurons, and neurons into actions by how many of each there are among the neurons shown");
             });
             let w = &*c.wiring;

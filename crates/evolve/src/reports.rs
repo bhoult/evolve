@@ -7,7 +7,7 @@ use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
 use evolve_sim::record::{self, Connection, METRICS, Point, WorldRow};
 
 /// How far back the graphs go, in hours of wall clock (None: everything).
-const RANGES: [(Option<f64>, &str); 5] = [(Some(6.0), "6 h"), (Some(24.0), "24 h"), (Some(48.0), "48 h"), (Some(168.0), "7 days"), (None, "all")];
+const RANGES: [(Option<f64>, &str); 5] = [(Some(6.0), "6 h"), (Some(24.0), "24 h"), (Some(48.0), "48 h"), (Some(168.0), "7 days"), (None, "All")];
 /// Simulated minutes per point.
 const BUCKETS: [(f64, &str); 5] = [(5.0, "5 min"), (15.0, "15 min"), (30.0, "30 min"), (60.0, "1 h"), (120.0, "2 h")];
 /// Real seconds between rereading the record while the window is open.
@@ -143,7 +143,7 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
         ui.label("World");
         let current = st.worlds.iter().find(|w| Some(w.id) == st.shown).map(world_text).unwrap_or_default();
         egui::ComboBox::from_id_salt("reports world").width(380.0).selected_text(current).show_ui(ui, |ui| {
-            dirty |= ui.selectable_value(&mut st.world, None, "the world on screen").changed();
+            dirty |= ui.selectable_value(&mut st.world, None, "The world on screen").changed();
             for w in &st.worlds {
                 dirty |= ui.selectable_value(&mut st.world, Some(w.id), world_text(w)).changed();
             }
@@ -161,14 +161,14 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
         }
         ui.label("of world time");
         ui.separator();
-        dirty |= ui.selectable_value(&mut st.by_clock, true, "by clock").changed();
-        dirty |= ui.selectable_value(&mut st.by_clock, false, "by world time").changed();
+        dirty |= ui.selectable_value(&mut st.by_clock, true, "By clock").changed();
+        dirty |= ui.selectable_value(&mut st.by_clock, false, "By world time").changed();
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Creatures");
         for &(g, label) in record::GROUPS {
             let mut on = st.groups.contains(&g);
-            let text = egui::RichText::new(label).color(group_color(g));
+            let text = egui::RichText::new(crate::ui::capitalized(label)).color(group_color(g));
             if ui.checkbox(&mut on, text).changed() {
                 st.groups.retain(|&x| x != g);
                 if on {
@@ -182,7 +182,7 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
         ui.horizontal_wrapped(|ui| {
             for m in METRICS {
                 let mut on = st.metrics.contains(&m.key);
-                if ui.checkbox(&mut on, m.label).changed() {
+                if ui.checkbox(&mut on, crate::ui::capitalized(m.label)).changed() {
                     st.metrics.retain(|&x| x != m.key);
                     if on {
                         // Keep the order of the list, so graphs don't jump about.
@@ -208,7 +208,7 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
             continue;
         };
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(m.label).strong());
+        ui.label(egui::RichText::new(crate::ui::capitalized(m.label)).strong());
         let near_event = |x: f64, span: f64| -> Option<&str> {
             marks.iter().filter(|(t, _)| (t - x).abs() < span).min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs())).map(|e| e.1)
         };
@@ -241,7 +241,7 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
                     continue;
                 }
                 let pts: PlotPoints = points.iter().map(|q| [if by_clock { q.wall } else { q.sim_min / 60.0 }, q.value]).collect();
-                let name = if *grp == "world" { m.label.to_string() } else { record::GROUPS.iter().find(|g| g.0 == *grp).map_or(*grp, |g| g.1).to_string() };
+                let name = crate::ui::capitalized(if *grp == "world" { m.label } else { record::GROUPS.iter().find(|g| g.0 == *grp).map_or(*grp, |g| g.1) });
                 let color = if *grp == "world" { egui::Color32::from_rgb(230, 230, 230) } else { group_color(grp) };
                 p.line(Line::new(name, pts).color(color));
             }

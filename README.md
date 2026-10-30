@@ -72,7 +72,14 @@ cargo run --release -p evolve-sim --bin evolve-headless -- --minutes 120 --repor
 | F12 | screenshot |
 | R or F10 | start / stop recording a video (also the Record button, in the toolbar and in the director's bar) |
 | H | help: a guide to the controls and to every dynamic of the world |
-| Delete, Esc | remove selected creature, deselect |
+| Delete, Esc | remove the selected creature; let it go (so does closing its inspector) |
+
+**The toolbar.** On the left: Pause, Step, Speed, and how long the world has run and how fast.
+On the right: Director, Record and the sound; Save / Load and New world… (both ask before they
+replace the world on screen); then the windows: Zoo, Reports, Computer, Settings and Help. A
+button that opens a window stays lit while it's open, and every control says what it does, and
+its key, when hovered. The second row holds the tools (keys 1 to 8), the Powers menu, the
+creature coloring and Follow selected.
 
 **The director** (toolbar button, C, or start with `--director`) is a camera for just watching.
 - *What it picks:* it looks for something worth seeing and frames it. Candidates are a kill, a
@@ -742,7 +749,7 @@ The Settings window holds what belongs to the computer rather than to a world (l
 the graphics toggles), kept in `~/.config/evolve/settings.json`; a world's own parameters are in
 the panel on the left and saved with it.
 
-The **Load** button graphs, over the last 2 minutes to 2 hours, how much of the CPU, the GPU, RAM
+The **Computer** button (or *Graphs over time* under Performance in the right panel) graphs, over the last 2 minutes to 2 hours, how much of the CPU, the GPU, RAM
 and GPU memory evolve uses against other programs (stacked: evolve in blue, everything else in
 orange on top), with the world's speed and low priority's pace below. It's read every second or two
 from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gives the same as CSV.

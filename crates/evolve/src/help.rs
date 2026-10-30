@@ -205,7 +205,13 @@ fn controls(ui: &mut egui::Ui) {
     bullet(ui, "F5 quick save, F9 quick load. Save / Load in the toolbar lists every saved world.");
     bullet(ui, "F12 takes a screenshot; R or F10 starts or stops recording a video, in the director's view too.");
     bullet(ui, "M mutes (the volume slider is in the toolbar). H opens this help.");
-    bullet(ui, "Delete removes the selected creature, Esc deselects.");
+    bullet(ui, "Delete removes the selected creature; Esc, or closing its inspector, lets it go.");
+    sub(ui, "Toolbar");
+    bullet(ui, "Pause, Step and Speed run the world. Beside them: how long it has run, how fast it runs against real time, and frames a second.");
+    bullet(ui, "Director hands the camera over, Record makes a video, and the slider and Mute set the sound.");
+    bullet(ui, "Save / Load lists every saved world; New world… starts over with the current parameters. Both ask before they replace the world on screen.");
+    bullet(ui, "Zoo keeps the best creatures from every world. Reports graphs how each world has done over the days. Computer graphs how much of the CPU, GPU and memory evolve uses against other programs. Settings holds this computer's own settings: low priority mode and graphics. Help is this guide.");
+    bullet(ui, "A button that opens a window stays lit while the window is open. Hover over any control to see what it does and its key.");
     sub(ui, "Panels");
     bullet(ui, "Left: every parameter. Those marked ⟳ shape the terrain and apply on Regenerate terrain, which keeps all the life; New world starts over.");
     bullet(ui, "Right: population, charts, species and leaders. Bottom: the event log.");

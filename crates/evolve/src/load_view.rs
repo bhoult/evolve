@@ -1,4 +1,4 @@
-//! The Load window: how much of the CPU, the GPU, RAM and GPU memory this program uses against
+//! The Computer window: how much of the CPU, the GPU, RAM and GPU memory this program uses against
 //! everything else, and how fast the world runs, over the last minutes or hours (from
 //! `evolve_sim::machine`, which looks every second or two).
 
@@ -40,7 +40,7 @@ pub fn load_window(ctx: &egui::Context, v: &mut LoadView) {
     }
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut open = v.open;
-    egui::Window::new("Load").open(&mut open).default_width(540.0).default_height(720.0).show(ctx, |ui| {
+    egui::Window::new("Computer").open(&mut open).default_width(540.0).default_height(720.0).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label("Last");
             for (minutes, name) in [(2.0, "2 min"), (10.0, "10 min"), (60.0, "1 hour"), (120.0, "2 hours")] {
@@ -142,10 +142,11 @@ impl Graph<'_> {
             .include_x(-self.span)
             .include_x(0.0)
             .include_y(0.0)
-            .x_axis_formatter(|mark, _| format!("{:.0}", -mark.value))
+            // (+ 0.0 so the right end reads 0, not -0.)
+            .x_axis_formatter(|mark, _| format!("{:.0}", -mark.value + 0.0))
             .label_formatter(move |name, p| {
                 let value = if unit == "×" { format!("{:.2}×", p.y) } else { format!("{:.1}{unit}", p.y) };
-                let at = format!("{:.1} min ago", -p.x);
+                let at = format!("{:.1} min ago", -p.x + 0.0);
                 if name.is_empty() { format!("{at}\n{value}") } else { format!("{name}\n{at}\n{value}") }
             });
         if let Some(t) = top {
