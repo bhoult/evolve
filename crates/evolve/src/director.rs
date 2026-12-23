@@ -365,14 +365,34 @@ fn frame(s: &CreatureView, o: Option<&CreatureView>) -> (Vec3, f32, f32) {
     (focus, distance, -fwd.z.atan2(fwd.x) + std::f32::consts::FRAC_PI_2)
 }
 
-/// How much tree or hill is left in the best view of a candidate's subjects near the one a shot
-/// would start from, m: 0 if some view is clear (a subject deep in a wood may have none).
+/// How deep under water a spot is, m (0 above it).
+fn sunk(snap: &Snapshot, at: Vec3) -> f32 {
+    let (t, sea) = (&snap.terrain, snap.params.water_level);
+    let surface = if t.res >= 3 { t.water_surface(at.x, at.z, sea) } else { sea };
+    (surface - at.y).max(0.0)
+}
+
+/// How much of a depth of water stands in the way like a tree or a hill would, m: the first
+/// meter and a half can be seen through, and beyond that a creature soon fades from sight.
+fn murk(depth: f32) -> f32 {
+    (depth - 1.5).max(0.0)
+}
+
+/// The lowest it may look at a spot under water from. From low down there's only the sky on the
+/// surface; the deeper it is, the more nearly from above it has to be seen.
+fn over_water(depth: f32) -> f32 {
+    if depth < 0.3 { 0.0 } else { (0.5 + 0.15 * depth).min(1.0) }
+}
+
+/// How much tree, hill or deep water is left in the best view of a candidate's subjects near the
+/// one a shot would start from, m: 0 if some view is clear (a subject deep in a wood may have
+/// none).
 fn hidden_by(snap: &Snapshot, c: &Candidate) -> f32 {
     let Some(s) = find(snap, c.subject) else {
         return 0.0;
     };
     let (focus, distance, yaw) = frame(s, find(snap, c.other));
-    best_view(snap, focus, &subject_points(snap, c.subject, c.other), yaw, 0.38, distance, false).0
+    best_view(snap, focus, &subject_points(snap, c.subject, c.other), yaw, 0.38, distance, false).0 + murk(sunk(snap, focus))
 }
 
 fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Candidate, now: f64) {
@@ -396,7 +416,8 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
             };
             let rate = if rate < 0.5 { -0.03 - 0.1 * rate } else { 0.1 * rate - 0.02 };
             // It creeps closer, or sometimes back.
-            (focus, distance * size, yaw, 0.18 + 0.24 * tilt + lift, rate, 0.1 - 0.3 * dolly)
+            let pitch = (0.18 + 0.24 * tilt + lift).max(over_water(sunk(snap, focus)));
+            (focus, distance * size, yaw, pitch, rate, 0.1 - 0.3 * dolly)
         }
         None => {
             let reach = snap.terrain.size * 0.5 * snap.params.island_size;
@@ -537,9 +558,9 @@ const STEER: f32 = 1.8;
 const ORBIT_EASE: f32 = 1.0;
 /// How far ahead round its circle it looks for a tree coming between, seconds.
 const LOOK_AHEAD: f32 = 2.5;
-/// How long a shot stays on a subject that trees hide from every view, seconds.
+/// How long a shot stays on a subject hidden from every view, seconds.
 const HIDDEN_FOR: f64 = 5.0;
-/// Meters of tree or hill in the best view of a subject that halve its worth as a shot.
+/// Meters of tree, hill or murky water in the best view of a subject that halve its worth as a shot.
 const HIDDEN_HALVES: f32 = 2.0;
 
 /// What a shot keeps in view: its subject and the other one, if any.
@@ -769,7 +790,7 @@ fn keep_trees_out(shot: &mut Shot, snap: &Snapshot, subjects: &[Vec3], now: f64,
     let crowd = |yaw: f32, pitch: f32, closer: f32| crowding(&trees, eye(snap, focus, yaw, pitch, spread * closer), focus);
     let good = |yaw: f32, pitch: f32, closer: f32| cover(yaw, pitch, closer) <= CLEAR && crowd(yaw, pitch, closer) <= CROWDED;
     if !subjects.is_empty() {
-        let covered = cover(shot.yaw, shot.pitch, shot.closer);
+        let covered = cover(shot.yaw, shot.pitch, shot.closer) + murk(sunk(snap, focus));
         if covered <= HIDDEN {
             shot.hidden = None;
         } else if shot.aim.is_none() {
@@ -1263,5 +1284,37 @@ mod tests {
         assert!(d.novelty(Kind::Call, None) < d.novelty(Kind::Star, None));
         assert!(d.novelty(Kind::Star, None) < d.novelty(Kind::Vista, None));
         assert!(d.novelty(Kind::Vista, Some(7)) < 0.1);
+    }
+
+    #[test]
+    fn a_creature_under_water_is_seen_from_above_or_left_alone() {
+        let mut snap = world(Vec::new());
+        snap.creatures.push(crate::tools::tests::creature(1, Vec3::ZERO));
+        let pitch = |snap: &Snapshot, seed: u64| {
+            let mut d = Director { rng: seed, ..default() };
+            let sky = Sky { sun: Vec3::Y, rain: 0.0, storm: 0.0, time_of_day: 0.5 };
+            let c = Candidate {
+                kind: Kind::Drowning,
+                subject: Some(1),
+                other: None,
+                place: Vec3::ZERO,
+                score: 1.0,
+                title: String::new(),
+                detail: String::new(),
+            };
+            let hidden = hidden_by(snap, &c);
+            start_shot(&mut d, &OrbitCam::default(), snap, sky, c, 0.0);
+            (d.shot.unwrap().pitch, hidden)
+        };
+        for seed in 1..20 {
+            snap.params.water_level = -5.0;
+            let (p, hidden) = pitch(&snap, seed * 0x9E37_79B9);
+            assert!(p < 0.6 && hidden == 0.0, "on land {p}, {hidden}");
+            snap.params.water_level = 1.0;
+            let (p, hidden) = pitch(&snap, seed * 0x9E37_79B9);
+            assert!(p > 0.6 && hidden == 0.0, "a meter down {p}, {hidden}");
+            snap.params.water_level = 6.0;
+            assert!(pitch(&snap, seed * 0x9E37_79B9).1 > 2.0 * HIDDEN_HALVES, "too deep to show");
+        }
     }
 }

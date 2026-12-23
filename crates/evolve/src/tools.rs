@@ -578,11 +578,12 @@ fn pick_test(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use evolve_sim::snapshot::PartView;
 
-    fn creature(id: u64, at: Vec3) -> CreatureView {
+    /// A creature of one part, for tests here and elsewhere.
+    pub fn creature(id: u64, at: Vec3) -> CreatureView {
         CreatureView {
             id,
             color: [1.0; 3],
