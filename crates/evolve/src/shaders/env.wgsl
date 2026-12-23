@@ -13,12 +13,12 @@ struct Env {
     moon: vec4<f32>,
     // rgb moonlight in display units, w night (how much the stars show).
     moon_color: vec4<f32>,
-    // xyz toward the light that casts shadows (sun or moon), w twilight glow after sunset.
+    // xyz toward the light that casts shadows (sun or moon), w unused.
     light: vec4<f32>,
     zenith: vec4<f32>,
     // rgb horizon and fog color, w fog density (exponential squared).
     horizon: vec4<f32>,
-    // rgb ambient light in display units, w lightning flash.
+    // rgb ambient light in display units, averaged over all directions; w lightning flash.
     ambient: vec4<f32>,
     // cloud cover, rain, storm, wetness of the ground.
     weather: vec4<f32>,
@@ -39,6 +39,8 @@ struct Env {
     // xyz how far the rain has fallen (wrapped to its box), w seconds of rain for the streaks'
     // extra speeds (wrapped).
     rain: vec4<f32>,
+    // rgb the glow low in the sky around a rising or setting sun, w how near the sun is to that.
+    dusk: vec4<f32>,
     // per wave: direction xy, wavenumber, phase.
     waves: array<vec4<f32>, 8>,
     wave_amp: array<vec4<f32>, 2>,
@@ -47,6 +49,9 @@ struct Env {
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<storage, read> env: Env;
 
 const CLOUD_Y: f32 = 1500.0;
+/// How tall the tallest clouds stand above their flat bases, and how wide they are, m.
+const CLOUD_TALL: f32 = 1300.0;
+const CLOUD_SCALE: f32 = 2100.0;
 const TAU: f32 = 6.2831853;
 
 fn hash_u(x: u32) -> u32 {
@@ -125,7 +130,7 @@ fn fbm(p0: vec2<f32>, octaves: i32) -> f32 {
     for (var o = 0; o < octaves; o++) {
         sum += amp * vnoise(p);
         norm += amp;
-        p = vec2<f32>(p.x * 1.6 - p.y * 1.2, p.x * 1.2 + p.y * 1.6) + vec2<f32>(17.3, -9.1);
+        p = next_octave(p);
         amp *= 0.5;
     }
     return sum / norm;
@@ -139,25 +144,53 @@ fn fog_factor(dist: f32) -> f32 {
 /// Fog color seen along `dir`, including the glow toward the sun.
 fn fog_color(dir: vec3<f32>) -> vec3<f32> {
     let s = pow(max(dot(dir, env.light.xyz), 0.0), env.fog_sun.w);
-    return env.horizon.rgb + env.fog_sun.rgb * s;
+    return env.horizon.rgb + env.fog_sun.rgb * s + dusk_glow(dir);
+}
+
+/// The colour at the horizon at dawn and dusk: strong toward the sun, almost none behind.
+fn dusk_glow(dir: vec3<f32>) -> vec3<f32> {
+    if (env.dusk.w < 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let az = normalize(env.sun.xz + vec2<f32>(1e-4, 0.0));
+    let toward = 0.5 + 0.5 * dot(normalize(dir.xz + vec2<f32>(0.0, 1e-4)), az);
+    let t2 = toward * toward;
+    return env.dusk.rgb * (0.06 + 0.94 * t2 * t2);
+}
+
+/// Where a point on the cloud layer falls in the clouds' noise.
+fn cloud_coord(p: vec2<f32>) -> vec2<f32> {
+    let q = (p + env.wind.zw) * (1.0 / CLOUD_SCALE);
+    // Warp the domain a little so the shapes look less like blobs.
+    let w = vec2<f32>(vnoise(q * 0.7 + vec2<f32>(3.1, 7.7)), vnoise(q * 0.7 + vec2<f32>(11.4, 2.3)));
+    return q + (w - 0.5) * 0.9;
+}
+
+/// How high the noise must rise to make a cloud.
+fn cloud_threshold() -> f32 {
+    return 0.66 - 0.54 * env.weather.x;
+}
+
+/// The two broadest octaves of `fbm`, which give a cloud its bulk.
+fn cloud_bulk(p: vec2<f32>) -> f32 {
+    return 0.5 * vnoise(p) + 0.25 * vnoise(next_octave(p));
+}
+
+fn next_octave(p: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(p.x * 1.6 - p.y * 1.2, p.x * 1.2 + p.y * 1.6) + vec2<f32>(17.3, -9.1);
 }
 
 /// Cloud cover at a point on the cloud layer (x, 0..1) and how thick it is there (y, 0..1).
 fn cloud_field(p: vec2<f32>, octaves: i32) -> vec2<f32> {
-    let q = (p + env.wind.zw) * (1.0 / 1100.0);
-    // Warp the domain a little so the shapes look less like blobs.
-    let w = vec2<f32>(vnoise(q * 0.7 + vec2<f32>(3.1, 7.7)), vnoise(q * 0.7 + vec2<f32>(11.4, 2.3)));
-    let f = fbm(q + (w - 0.5) * 0.9, octaves);
+    let f = fbm(cloud_coord(p), octaves);
     let cover = env.weather.x;
-    let th = 0.70 - 0.58 * cover;
-    return vec2<f32>(smoothstep(th, th + 0.22 - 0.1 * cover, f), clamp((f - th) * 3.0, 0.0, 1.0));
+    let th = cloud_threshold();
+    return vec2<f32>(smoothstep(th, th + 0.18 - 0.06 * cover, f), clamp((f - th) * 3.0, 0.0, 1.0));
 }
 
 fn cloud_density(p: vec2<f32>, octaves: i32) -> f32 {
     return cloud_field(p, octaves).x;
 }
-
-const TWILIGHT: vec3<f32> = vec3<f32>(1.0, 0.42, 0.14);
 
 /// Fraction of direct light reaching a world point through the clouds.
 fn cloud_shadow(p: vec3<f32>) -> f32 {
@@ -184,32 +217,29 @@ fn stars(dir: vec3<f32>) -> vec3<f32> {
     let r = hash3i(cell);
     let center = vec3<f32>(cell) + 0.25 + 0.5 * r;
     let dist = length(p - center);
-    let bright = select(0.0, pow(r.x, 6.0), r.y > 0.85);
-    let star = bright * (1.0 - smoothstep(0.0, 0.16, dist));
+    let bright = select(0.0, pow(r.x, 4.0), r.y > 0.85);
+    let star = bright * (1.0 - smoothstep(0.0, 0.2, dist));
     let tint = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(1.0, 0.9, 0.75), r.z);
     // A faint band of milky way.
     let across = dot(d, normalize(vec3<f32>(0.3, 0.2, 0.93))) * 4.0;
     let band = exp(-across * across);
-    let milky = band * (0.5 + fbm(vec2<f32>(atan2(d.z, d.x), d.y) * 6.0, 3)) * 0.012;
-    return tint * star * 2.5 + vec3<f32>(0.75, 0.8, 1.0) * milky;
+    let milky = band * (0.5 + fbm(vec2<f32>(atan2(d.z, d.x), d.y) * 6.0, 3)) * 0.02;
+    return tint * star * 3.5 + vec3<f32>(0.75, 0.8, 1.0) * milky;
 }
 
 /// The clear sky along `dir` without clouds: gradient, glow around the sun, sun and moon disks,
 /// stars at night.
 fn sky_clear(dir: vec3<f32>, disks: bool) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
-    let h = pow(1.0 - up, 4.0);
+    // Deep overhead, paling gradually on the way down, with a band of haze low over the horizon.
+    let low = 1.0 - up;
+    let h = 0.75 * low * low * low + 0.25 * exp(-16.0 * up);
     var col = mix(env.zenith.rgb, env.horizon.rgb, h);
     let cs = dot(dir, env.sun.xyz);
     // Glow around the sun, broad near the horizon like the fog's.
     col += env.fog_sun.rgb * pow(max(dot(dir, env.light.xyz), 0.0), env.fog_sun.w) * (0.35 + 0.65 * h);
     col += env.sun_color.rgb * (0.025 * pow(max(cs, 0.0), 64.0) + 0.12 * pow(max(cs, 0.0), 900.0));
-    // Afterglow low over where the sun went down.
-    if (env.light.w > 0.0) {
-        let az = normalize(vec3<f32>(env.sun.x, 0.0, env.sun.z) + vec3<f32>(1e-4, 0.0, 0.0));
-        let toward = max(dot(normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(0.0, 0.0, 1e-4)), az), 0.0);
-        col += TWILIGHT * env.light.w * (0.15 + 0.85 * pow(toward, 3.0)) * pow(1.0 - up, 6.0) * 0.6;
-    }
+    col += dusk_glow(dir) * exp(-6.0 * up);
     let night = env.moon_color.w;
     if (night > 0.01) {
         col += stars(dir) * night * smoothstep(0.0, 0.15, dir.y);
@@ -231,50 +261,101 @@ fn sky_clear(dir: vec3<f32>, disks: bool) -> vec3<f32> {
             col += vec3<f32>(1.0, 0.97, 0.9) * 1.4 * maria * disk * env.moon.w;
             col += env.moon_color.rgb * 0.05 * pow(max(cm, 0.0), 2500.0) * env.moon.w;
         }
+        col += env.moon_color.rgb * 0.02 * pow(max(cm, 0.0), 150.0) * env.moon.w;
     }
     return col;
 }
 
-/// Clouds along `dir` from `origin`: premultiplied rgb and coverage.
+/// Clouds along `dir` from `origin`: premultiplied rgb and coverage. A few steps up through a
+/// layer of flat-bottomed heaps, so they show sides and bright tops; only their bulk is looked up
+/// at each step, the fine detail once. Unlit (for reflections) takes just two steps.
 fn clouds(origin: vec3<f32>, dir: vec3<f32>, octaves: i32, lit: bool) -> vec4<f32> {
     if (env.misc.x < 0.5 || dir.y < 0.003 || octaves <= 0) {
         return vec4<f32>(0.0);
     }
     let t = (CLOUD_Y - origin.y) / dir.y;
-    let p = origin.xz + dir.xz * t;
-    let field = cloud_field(p, octaves);
-    var d = field.x;
-    // Fade into the haze far away.
-    let haze = 1.0 - exp(-t / 14000.0);
-    d *= 1.0 - smoothstep(0.55, 1.0, haze) * 0.85;
-    if (d < 0.002) {
+    let haze = 1.0 - exp(-t / 22000.0);
+    let q = cloud_coord(origin.xz + dir.xz * t);
+    let cover = env.weather.x;
+    let storm = env.weather.z;
+    let warm = env.dusk.w;
+    let th = cloud_threshold();
+
+    // Far off, detail squashed flat by the slant would streak and shimmer: it fades to its
+    // average, the finest first.
+    let sharp = 1.0 - 0.9 * smoothstep(3500.0, 12000.0, t);
+    let coarse = 1.0 - 0.45 * smoothstep(5000.0, 14000.0, t);
+    var detail = 0.0;
+    var amp = 0.125;
+    var dq = next_octave(next_octave(q));
+    for (var o = 2; o < 5; o++) {
+        var v = 0.5;
+        if (o < octaves) {
+            v = mix(0.5, vnoise(dq), select(sharp, coarse, o == 2));
+            dq = next_octave(dq);
+        }
+        detail += amp * v;
+        amp *= 0.5;
+    }
+
+    let steps = select(2, 10, lit);
+    let inv = 1.0 / f32(steps);
+    // Low down, steps so far apart would show as stacked layers: there the clouds stand less tall.
+    let along = dir.xz * (CLOUD_TALL / (max(dir.y, 0.2) * CLOUD_SCALE));
+    let soft = 0.13 - 0.03 * cover;
+    var through = 1.0;
+    var height = 0.0;
+    var first = 0.0;
+    for (var i = 0; i < steps; i++) {
+        let h = (f32(i) + 0.5) * inv;
+        let f = (cloud_bulk(q + along * h) + detail) / 0.96875;
+        if (i == 0) {
+            first = f;
+        }
+        let a = 1.0 - exp(-5.5 * inv * smoothstep(0.0, soft, f - th - 0.2 * h * sqrt(h)));
+        height += through * a * h;
+        through *= 1.0 - a;
+        if (through < 0.02) {
+            break;
+        }
+    }
+    let solid = 1.0 - through;
+    if (solid < 0.002) {
         return vec4<f32>(0.0);
     }
-    let storm = env.weather.z;
-    let cover = env.weather.x;
-    var light = 0.6;
+    let top = smoothstep(0.05, 0.55, height / solid);
+
+    var open = 0.6;
     if (lit) {
         // Light reaching this point from the sun: thinner toward the sun means brighter.
         let l = env.light.xyz;
-        let off = l.xz / max(l.y, 0.12) * 120.0;
-        let ds = cloud_density(p + off, max(octaves - 2, 2));
-        light = exp(-ds * (1.6 + 2.5 * cover));
+        let off = l.xz / max(l.y, 0.25) * (260.0 / CLOUD_SCALE);
+        let f = (cloud_bulk(q + off) + detail) / 0.96875;
+        open = exp(-smoothstep(0.0, 0.3, f - th) * (1.5 + cover));
     }
-    // Thick parts are darker underneath, so even a full overcast has shape.
-    let base = mix(0.78, 0.32, storm) * (1.0 - field.y * mix(0.25, 0.6, cover));
+    // Lit from above by day; a low sun shines in under them and lights their thin edges.
+    let by_day = (0.12 + 0.88 * top) * (0.3 + 0.7 * open);
+    let by_dusk = 1.3 * (1.0 - 0.75 * smoothstep(0.0, 0.25, first - th)) * (0.4 + 0.6 * open);
+    let light = mix(by_day, by_dusk, warm * 0.85);
+    // Thick parts of an overcast are darker underneath, so it has shape too.
+    let overcast = smoothstep(0.45, 1.0, cover);
+    let base = 1.0 - smoothstep(0.35, 0.72, first) * overcast * mix(0.3, 0.72, storm);
+    // Thin edges in front of the sun shine.
     let cs = max(dot(dir, env.sun.xyz), 0.0);
-    let silver = pow(cs, 8.0) * 1.6 * (1.0 - d) + pow(cs, 60.0) * 1.5;
-    let sun_part = env.sun_color.rgb * (0.07 + 0.22 * light + silver * 0.12) * base;
-    let moon_part = env.moon_color.rgb * (0.06 + 0.12 * light) * base;
-    let amb = (env.ambient.rgb * 1.1 + env.zenith.rgb * 0.35) * mix(1.0, 0.55, storm * d);
-    var col = sun_part + moon_part + amb * base * 1.3 + TWILIGHT * env.light.w * 0.35 * base;
+    let silver = (pow(cs, 10.0) * through * 0.1 + pow(cs, 60.0) * (1.0 - 0.7 * solid) * 0.12) * (1.0 - 0.4 * warm);
+    var col = env.sun_color.rgb * (0.02 + mix(0.20, 0.085, warm) * light + silver);
+    let cm = max(dot(dir, env.moon.xyz), 0.0);
+    col += env.moon_color.rgb * (0.01 + 0.06 * by_day + 0.12 * pow(cm, 40.0) * through);
+    col += (env.ambient.rgb * 0.75 + env.zenith.rgb * 0.35) * (0.6 + 0.5 * top) * mix(1.0, 0.62, storm);
+    col *= base;
     // Lightning lights the clouds from inside.
     let flash = env.ambient.w;
     if (flash > 0.0) {
         let fd = max(dot(dir, env.flash_dir.xyz), 0.0);
-        col += vec3<f32>(0.75, 0.8, 1.0) * flash * (0.6 + 4.0 * pow(fd, 6.0)) * d;
+        col += vec3<f32>(0.75, 0.8, 1.0) * flash * (0.6 + 4.0 * pow(fd, 6.0)) * solid;
     }
     col = mix(col, fog_color(dir), haze);
+    let d = solid * (1.0 - 0.85 * smoothstep(0.6, 1.0, haze));
     return vec4<f32>(col * d, d);
 }
 

@@ -389,8 +389,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
     let ndv = max(dot(pbr.N, pbr.V), 0.0001);
-    let lost = col * (1.0 - shade) * F_AB(1.0, ndv).x * lights.ambient_color.rgb * pbr.diffuse_occlusion;
-    out.color = vec4<f32>(out.color.rgb + lost * view.exposure, out.color.a);
+    let lost = col * (1.0 - shade) * F_AB(1.0, ndv).x * env.ambient.rgb * pbr.diffuse_occlusion;
+    out.color = vec4<f32>(out.color.rgb + lost, out.color.a);
     // Water on the ground mirrors the sky, unless it's deep enough to have a surface of its own
     // above (then this is its bed).
     let open = cover * (1.0 - smoothstep(0.1, 0.25, water));

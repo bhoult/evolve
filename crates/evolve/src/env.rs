@@ -4,12 +4,15 @@
 
 use std::str::FromStr;
 
-use bevy::asset::embedded_asset;
-use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap};
+use bevy::asset::{RenderAssetUsages, embedded_asset};
+use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, ShaderType, encase};
+use bevy::render::render_resource::{
+    Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, Extent3d, ShaderType, TextureDimension, TextureFormat,
+    TextureViewDescriptor, TextureViewDimension, encase,
+};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::view::ColorGrading;
 use bevy::shader::load_shader_library;
@@ -219,6 +222,7 @@ pub struct EnvUniform {
     fog_sun: Vec4,
     misc: Vec4,
     rain: Vec4,
+    dusk: Vec4,
     waves: [Vec4; 8],
     wave_amp: [Vec4; 2],
 }
@@ -240,7 +244,7 @@ impl Plugin for EnvPlugin {
         embedded_asset!(app, "shaders/rain.wgsl");
         app.init_resource::<Env>()
             .init_resource::<VisualOverride>()
-            .add_systems(PreStartup, (create_env_buffer, init_settings))
+            .add_systems(PreStartup, (create_env_buffer, create_sky_fill, init_settings))
             .add_systems(Startup, spawn_light)
             .add_systems(
                 Update,
@@ -265,6 +269,84 @@ fn create_env_buffer(mut commands: Commands, device: Res<RenderDevice>) {
         mapped_at_creation: false,
     });
     commands.insert_resource(EnvGpu { buffer });
+}
+
+/// The light of the sky by direction: brighter and bluer from above than from below, and warm from
+/// where the sun is rising or setting. A tiny cubemap on the camera, so every material gets it;
+/// the ambient light on top is what comes from all around, the ground included.
+#[derive(Resource)]
+pub struct SkyFill {
+    image: Handle<Image>,
+    drawn: [Vec3; 3],
+}
+
+impl SkyFill {
+    /// The camera's component that lights the scene with it.
+    pub fn light(&self) -> EnvironmentMapLight {
+        EnvironmentMapLight {
+            diffuse_map: self.image.clone(),
+            specular_map: self.image.clone(),
+            ..default()
+        }
+    }
+}
+
+/// Texels along a side of the sky fill's faces.
+const FILL_RES: u32 = 8;
+
+fn create_sky_fill(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let drawn = [Vec3::ONE, Vec3::ZERO, Vec3::X];
+    let mut image = Image::new(
+        Extent3d {
+            width: FILL_RES,
+            height: FILL_RES,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        fill_texels(drawn),
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::default(),
+    );
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    commands.insert_resource(SkyFill {
+        image: images.add(image),
+        drawn,
+    });
+}
+
+/// The sky fill falling on a surface facing `n`, from the sky's colour, the dusk glow's and the
+/// level direction toward that glow.
+fn fill_toward(n: Vec3, [sky, glow, toward]: [Vec3; 3]) -> Vec3 {
+    sky * (0.5 + 0.5 * n.y) + glow * n.dot(toward).max(0.0)
+}
+
+fn fill_texels(light: [Vec3; 3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((FILL_RES * FILL_RES * 6 * 8) as usize);
+    for face in 0..6 {
+        for y in 0..FILL_RES {
+            for x in 0..FILL_RES {
+                let u = (x as f32 + 0.5) / FILL_RES as f32 * 2.0 - 1.0;
+                let v = (y as f32 + 0.5) / FILL_RES as f32 * 2.0 - 1.0;
+                let d = match face {
+                    0 => Vec3::new(1.0, -v, -u),
+                    1 => Vec3::new(-1.0, -v, u),
+                    2 => Vec3::new(u, 1.0, v),
+                    3 => Vec3::new(u, -1.0, -v),
+                    4 => Vec3::new(u, -v, 1.0),
+                    _ => Vec3::new(-u, -v, -1.0),
+                };
+                // Cubemaps are left-handed: Bevy looks them up with z flipped.
+                let c = fill_toward((d * Vec3::new(1.0, 1.0, -1.0)).normalize(), light);
+                for k in [c.x, c.y, c.z, 1.0] {
+                    out.extend_from_slice(&half::f16::from_f32(k).to_le_bytes());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The graphics settings from the settings file (settings.rs), or the defaults, with the command
@@ -375,10 +457,12 @@ fn update_env(
     mut last_light: Local<f64>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut clear: ResMut<ClearColor>,
-    view: Single<(&mut DistanceFog, &mut ColorGrading), With<MainCamera>>,
+    view: Single<(&mut DistanceFog, &mut ColorGrading, &mut EnvironmentMapLight), With<MainCamera>>,
+    mut fill: ResMut<SkyFill>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let _cost = crate::FrameCost::start("update_env");
-    let (mut fog, mut grading) = view.into_inner();
+    let (mut fog, mut grading, mut fill_light) = view.into_inner();
     let env = &mut *env;
     let dt = time.delta_secs().min(0.1);
     let w = &snap.0.weather;
@@ -448,13 +532,16 @@ fn update_env(
 
     // Sun and moon.
     let (tint, sun_lum) = sun_tint(elev);
+    // How near sunrise or sunset it is. A low sun is a deeper orange than the air alone makes it.
+    let warm = (1.0 - smoothstep(0.02, 0.4, elev)) * smoothstep(-0.2, -0.02, elev);
+    let tint = tint.powf(1.0 + 0.4 * warm);
     let sun_vis = smoothstep(-0.03, 0.1, elev);
     let cloud_dim = (1.0 - 0.85 * env.cloud.powf(1.6)) * (1.0 - 0.5 * storm);
-    let sun_lux = 9_000.0 * sun_vis * (0.3 + 0.7 * sun_lum) * cloud_dim;
+    let sun_lux = 8_800.0 * sun_vis * (0.3 + 0.7 * sun_lum) * cloud_dim;
     let moon = -sun;
     let moon_vis = smoothstep(0.03, 0.2, moon.y);
     let moon_tint = Vec3::new(0.62, 0.72, 1.0);
-    let moon_lux = 1_400.0 * moon_vis * (1.0 - 0.7 * env.cloud.powf(1.5));
+    let moon_lux = 1_900.0 * moon_vis * (1.0 - 0.7 * env.cloud.powf(1.5));
     let use_sun = elev > -0.03;
     let (ldir, lcolor, lux) = if use_sun { (sun, tint, sun_lux) } else { (moon, moon_tint, moon_lux) };
     let (mut dl, mut tf, mut casc) = light.into_inner();
@@ -499,49 +586,66 @@ fn update_env(
 
     // Sky colors, in display units. The sky stays lit a while after sunset.
     let sky_day = smoothstep(-0.2, 0.12, elev);
-    let warm = (1.0 - smoothstep(0.02, 0.4, elev)) * smoothstep(-0.2, -0.02, elev);
-    let day_z = Vec3::new(0.11, 0.27, 0.72);
-    let day_h = Vec3::new(0.58, 0.70, 0.86);
-    let dusk_z = Vec3::new(0.19, 0.24, 0.52);
-    let dusk_h = Vec3::new(0.98, 0.56, 0.38);
-    let night_z = Vec3::new(0.004, 0.007, 0.018);
-    let night_h = Vec3::new(0.016, 0.024, 0.045);
+    let day_z = Vec3::new(0.065, 0.20, 0.64);
+    let day_h = Vec3::new(0.46, 0.66, 0.92);
+    let dusk_z = Vec3::new(0.09, 0.13, 0.38);
+    let dusk_h = Vec3::new(0.34, 0.20, 0.29);
+    let night_z = Vec3::new(0.003, 0.006, 0.020);
+    let night_h = Vec3::new(0.017, 0.028, 0.055);
     let clear_z = mix3(night_z, mix3(day_z, dusk_z, warm), sky_day);
     let clear_h = mix3(night_h, mix3(day_h, dusk_h, warm), sky_day);
-    let grey_day = Vec3::new(0.58, 0.61, 0.66) * (1.0 - 0.72 * storm);
+    let grey_day = mix3(Vec3::new(0.56, 0.61, 0.68), Vec3::new(0.17, 0.20, 0.245), storm);
     let grey = mix3(night_h * 0.8, grey_day, sky_day);
-    let mut zenith = mix3(clear_z, grey * 0.8, overcast);
+    let mut zenith = mix3(clear_z, grey * (0.7 - 0.28 * storm), overcast);
     let mut horizon = mix3(clear_h, grey, overcast);
+    let dusk = Vec3::new(0.98, 0.25, 0.025) * warm * (1.0 - overcast);
     let flash_light = Vec3::new(0.55, 0.6, 0.8) * flash * 0.6;
     zenith += flash_light;
     horizon += flash_light;
-    let twilight = smoothstep(-0.2, -0.04, elev) * (1.0 - smoothstep(-0.01, 0.12, elev)) * (1.0 - overcast);
     let night = (1.0 - smoothstep(-0.2, 0.0, elev)) * (1.0 - overcast);
 
-    // Ambient: bright sky by day, dim blue by night, never black.
-    let day_amb = 360.0 * (1.0 + 0.25 * env.cloud) * (1.0 - 0.5 * storm);
-    let night_amb = 110.0;
-    let amb = night_amb + (day_amb - night_amb) * daylight + flash * 2500.0;
-    let amb_day_col = mix3(Vec3::new(0.80, 0.88, 1.0), Vec3::new(0.86, 0.88, 0.92), overcast);
-    let amb_day_col = mix3(amb_day_col, Vec3::new(1.0, 0.85, 0.78), warm * (1.0 - overcast));
-    let amb_col = mix3(Vec3::new(0.5, 0.6, 1.0), amb_day_col, daylight);
-    ambient.color = Color::linear_rgb(amb_col.x, amb_col.y, amb_col.z);
-    ambient.brightness = amb;
+    // Ambient: a little from all around (bounced off the ground), and more from the sky above, so
+    // shadows are filled with blue and undersides stay darker than tops. Dim by night, never black.
+    let open_sky = 1.0 - overcast;
+    let around_day = 230.0 * (1.0 + 0.2 * env.cloud) * (1.0 - 0.45 * storm);
+    let around = 50.0 + (around_day - 50.0) * daylight + flash * 2500.0;
+    let around_col = mix3(Vec3::new(1.0, 0.96, 0.84), Vec3::new(0.95, 0.78, 0.74), warm * open_sky);
+    let around_col = mix3(Vec3::new(0.45, 0.6, 1.0), around_col, daylight);
+    ambient.color = Color::linear_rgb(around_col.x, around_col.y, around_col.z);
+    ambient.brightness = around;
+    let above_day = 620.0 * (1.0 + 0.15 * env.cloud) * (1.0 - 0.6 * storm);
+    let above = 110.0 + (above_day - 110.0) * daylight;
+    let above_col = mix3(Vec3::new(0.58, 0.78, 1.12), Vec3::new(0.70, 0.66, 0.95), warm);
+    let above_col = mix3(above_col, Vec3::new(0.80, 0.87, 1.0), overcast);
+    let above_col = mix3(Vec3::new(0.42, 0.6, 1.05), above_col, daylight);
+    fill_light.intensity = above;
+    let drawn = [
+        above_col,
+        Vec3::new(1.0, 0.48, 0.2) * (0.6 * warm * open_sky),
+        Vec3::new(sun.x, 0.0, sun.z).normalize_or(Vec3::X),
+    ];
+    // Redrawn only when it would show.
+    let moved = drawn.iter().zip(&fill.drawn).any(|(a, b)| (*a - *b).abs().max_element() > 0.01);
+    if moved && let Some(image) = images.get_mut(&fill.image) {
+        image.data = Some(fill_texels(drawn));
+        fill.drawn = drawn;
+    }
 
     // Fog: hazy far off, thick in rain and storms.
     let vis = 4500.0 * (1.0 - 0.5 * env.cloud) * (1.0 - 0.5 * env.rain) * (1.0 - 0.45 * storm);
     let density = 1.7308 / vis.max(80.0);
-    let glow_k = (0.09 + 0.3 * warm) * (1.0 - overcast) * if use_sun { 1.0 } else { 0.5 };
-    let glow_exp = 6.0 + 20.0 * smoothstep(0.0, 0.5, ldir.y);
-    fog.color = Color::linear_rgb(horizon.x, horizon.y, horizon.z);
+    let glow_k = (0.05 - 0.01 * warm) * (1.0 - overcast) * if use_sun { 1.0 } else { 0.5 };
+    let glow_exp = 8.0 + 20.0 * smoothstep(0.0, 0.5, ldir.y);
+    let haze = horizon + dusk * 0.25;
+    fog.color = Color::linear_rgb(haze.x, haze.y, haze.z);
     fog.falloff = FogFalloff::ExponentialSquared { density };
     fog.directional_light_color = Color::linear_rgba(glow_k, glow_k, glow_k, 1.0);
     fog.directional_light_exponent = glow_exp;
     clear.0 = Color::linear_rgb(horizon.x, horizon.y, horizon.z);
 
-    // Moonlight reads blue and colorless; storms look washed out.
+    // Moonlight reads blue and pale; storms look a little washed out, clear days rich.
     let dark = 1.0 - smoothstep(-0.25, -0.04, elev);
-    grading.global.post_saturation = (1.0 - 0.45 * dark) * (1.0 - 0.2 * storm);
+    grading.global.post_saturation = (1.06 + 0.08 * warm - 0.42 * dark) * (1.0 - 0.15 * storm);
     grading.global.temperature = -0.15 * dark;
 
     // Waves: longer and steeper with the wind, phases advancing in wall time.
@@ -576,14 +680,14 @@ fn update_env(
     let sun_disp = tint * sun_lux * exposure;
     let moon_disp = moon_tint * moon_lux * exposure;
     let light_disp = lcolor * lux * exposure;
-    let amb_disp = amb_col * amb * exposure;
+    let amb_disp = (around_col * around + above_col * above * 0.5) * exposure;
     let t = &snap.0.terrain;
     let u = EnvUniform {
         sun: sun.extend(sun_vis),
         sun_color: sun_disp.extend(daylight),
         moon: moon.extend(moon_vis),
         moon_color: moon_disp.extend(night),
-        light: ldir.extend(twilight),
+        light: ldir.extend(0.0),
         zenith: zenith.extend(0.0),
         horizon: horizon.extend(density),
         ambient: amb_disp.extend(flash),
@@ -596,6 +700,7 @@ fn update_env(
         fog_sun: (light_disp * glow_k).extend(glow_exp),
         misc: Vec4::new(settings.clouds as u32 as f32, settings.sway as u32 as f32, 0.0, env.time),
         rain: env.rain_fall.as_vec3().extend(env.rain_time as f32),
+        dusk: dusk.extend(warm * (1.0 - overcast)),
         waves,
         wave_amp: [
             Vec4::new(amps[0], amps[1], amps[2], amps[3]),
@@ -626,5 +731,31 @@ fn apply_settings(
     let size = if settings.shadows == ShadowQuality::Low { 2048 } else { 4096 };
     if map.size != size {
         map.size = size;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sky fill is brightest from above, and each cube face faces the way Bevy looks it up.
+    #[test]
+    fn sky_fill_faces() {
+        let light = [Vec3::splat(0.5), Vec3::ONE, Vec3::Z];
+        let texels = fill_texels(light);
+        assert_eq!(texels.len(), (FILL_RES * FILL_RES * 6 * 8) as usize);
+        let mean = |face: usize| {
+            let n = (FILL_RES * FILL_RES) as usize;
+            (0..n)
+                .map(|i| {
+                    let at = (face * n + i) * 8;
+                    half::f16::from_le_bytes([texels[at], texels[at + 1]]).to_f32()
+                })
+                .sum::<f32>()
+                / n as f32
+        };
+        // +y over -y; and world +z, which is the cube's -z face (5), toward the glow.
+        assert!(mean(2) > mean(3) + 0.2);
+        assert!(mean(5) > mean(4) + 0.4);
     }
 }

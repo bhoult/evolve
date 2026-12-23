@@ -61,7 +61,7 @@ impl Plugin for CameraPlugin {
     }
 }
 
-fn spawn_camera(mut commands: Commands, args: Res<Args>, mut cam: ResMut<OrbitCam>) {
+fn spawn_camera(mut commands: Commands, args: Res<Args>, fill: Res<crate::env::SkyFill>, mut cam: ResMut<OrbitCam>) {
     if let Some([x, z, d, yaw, pitch]) = args.camera {
         *cam = OrbitCam {
             focus: Vec3::new(x, 0.0, z),
@@ -93,6 +93,7 @@ fn spawn_camera(mut commands: Commands, args: Res<Args>, mut cam: ResMut<OrbitCa
             falloff: FogFalloff::ExponentialSquared { density: 0.0004 },
             ..default()
         },
+        fill.light(),
         MainCamera,
     ));
 }
