@@ -1343,9 +1343,9 @@ impl HistoryLines {
 
 fn history_plot(ui: &mut egui::Ui, h: &[Sample], kind: PlotKind, lines: &mut HistoryLines) {
     lines.update(h, kind);
+    theme::line_names(ui, lines.lines.iter().map(|&(name, color, _)| (name.into(), color)));
     Plot::new(("history", kind as u8))
         .height(200.0)
-        .legend(theme::legend())
         .allow_scroll(false)
         .x_axis_label("minutes")
         .show(ui, |p| {
@@ -1366,7 +1366,8 @@ fn events_panel(ctx: &mut egui::Context, snap: &Snapshot, notice: Option<&str>) 
             ui.label(egui::RichText::new(n).small().strong());
         }
         for e in snap.events.iter().rev().take(if notice.is_some() { 1 } else { 2 }) {
-            theme::note(ui, e);
+            // A line each: a long one is cut short, and read whole by hovering it.
+            ui.add(egui::Label::new(egui::RichText::new(e).small().color(theme::DIM)).truncate());
         }
     });
 }
@@ -1599,7 +1600,7 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
     theme::window(ctx, "Save / Load", Place::Middle, egui::vec2(420.0, 0.0))
         .open(&mut open)
         .show(ctx, |ui| {
-            theme::note(ui, dir.display().to_string());
+            theme::note(ui, format!("Worlds are kept in {}", dir.display()));
             ui.horizontal(|ui| {
                 ui.weak("Name");
                 ui.add(egui::TextEdit::singleline(&mut st.save_name).hint_text("world").desired_width(180.0));
@@ -1688,7 +1689,8 @@ fn species_list(ui: &mut egui::Ui, snap: &Snapshot, link: &SimLink, cam: &mut Or
             }
         });
         if snap.species.len() > 12 {
-            theme::note(ui, format!("and {} smaller ones", snap.species.len() - 12));
+            let more = snap.species.len() - 12;
+            theme::note(ui, format!("and {more} smaller one{}", if more == 1 { "" } else { "s" }));
         }
     });
 }

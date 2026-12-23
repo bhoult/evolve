@@ -358,6 +358,20 @@ pub fn clock_row(ui: &mut egui::Ui, time: f32, day: impl std::fmt::Display, paus
     ui.label(RichText::new(format!("{:02}:{:02}", minutes / 60, minutes % 60)).size(19.0).color(BRIGHT));
 }
 
+/// What a graph's lines are, over the graph: a legend inside it hides the lines it names.
+pub fn line_names<'a>(ui: &mut egui::Ui, names: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, Color32)>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.spacing_mut().interact_size.y = 14.0;
+        for (name, color) in names {
+            let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+            ui.painter().line_segment([rect.left_center(), rect.right_center()], Stroke::new(3.0, color));
+            ui.label(RichText::new(name).small());
+            ui.add_space(8.0);
+        }
+    });
+}
+
 /// A graph's legend: small, in the graph's own order, and at the left, clear of the latest values.
 pub fn legend() -> Legend {
     Legend::default().text_style(TextStyle::Small).position(Corner::LeftTop).follow_insertion_order(true).background_alpha(0.85)
