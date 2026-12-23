@@ -20,7 +20,7 @@
     mesh_view_bindings::{lights, view},
 }
 #endif
-#import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow, sky_clear}
+#import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow, sky_clear, sky_over}
 
 // Water depth and soil moisture at each grid point, two half floats per u32 (scene.rs).
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage, read> surface: array<u32>;
@@ -316,12 +316,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         rr.y = abs(rr.y);
         let incoming = env.ambient.rgb * 1.2 + env.sun_color.rgb * max(env.sun.y, 0.0) * 0.35
             + env.moon_color.rgb * max(env.moon.y, 0.0) * 0.35;
-        let body = mix(vec3<f32>(0.03, 0.17, 0.18), vec3<f32>(0.006, 0.035, 0.055), smoothstep(0.5, 4.0, water)) * incoming;
+        let body = mix(vec3<f32>(0.03, 0.2, 0.2), vec3<f32>(0.006, 0.04, 0.065), smoothstep(0.3, 4.0, water)) * incoming;
+        // The sun glitters off facets that tilt just right, as on the sea (water.wgsl), more
+        // spread out where the ripples are too fine to draw.
         let hs = normalize(v + env.sun.xyz);
-        let glint = pow(max(dot(wn_, hs), 0.0), 400.0) * 18.0 * step(0.0, env.sun.y) * cloud_shadow(p);
+        let tilt = wn_.xz / max(wn_.y, 0.1) - hs.xz / max(hs.y, 0.05);
+        let facets = 0.002 + 0.004 * (1.0 - band(px, 2.3));
+        let mirror = 0.02 + 0.98 * pow(1.0 - max(dot(v, hs), 0.0), 5.0);
+        let sparkle = mirror * exp(-dot(tilt, tilt) / (2.0 * facets)) / (6.2831853 * facets) / (4.0 * max(v.y, 0.1));
+        let glint = sparkle / (1.0 + sparkle / 14.0) * smoothstep(-0.02, 0.03, env.sun.y) * cloud_shadow(p);
+        // Clouds show in it, softly.
+        let clear = sky_clear(rr, false);
+        let mirrored = mix(clear, sky_over(clear, p, rr, 2, false), 0.6);
+        // The deeper the water looked through, the less of its bed shows.
+        let trans = exp(-water / max(v.y, 0.15) * 0.7);
         let foam = clamp(stirred.z, 0.0, 1.0);
-        let lake_col = mix(body * (1.0 - fres) + sky_clear(rr, false) * fres + env.sun_color.rgb * glint, incoming * 0.8, foam * 0.8);
-        let alpha = max(smoothstep(0.1, 0.35, water) * clamp(0.55 + 0.35 * smoothstep(0.3, 3.0, water) + fres, 0.0, 0.97), foam * 0.9);
+        let through = max(1.0 - trans * (1.0 - fres), 0.05);
+        let seen = (body * (1.0 - trans) * (1.0 - fres) + mirrored * fres + env.sun_color.rgb * glint) / through;
+        let lake_col = mix(seen, incoming * 0.8, foam * 0.8);
+        let alpha = max(smoothstep(0.1, 0.35, water) * min(through, 0.98), foam * 0.9);
         var surface_out: FragmentOutput;
         surface_out.color = main_pass_post_lighting_processing(pbr, vec4<f32>(lake_col, alpha));
         return surface_out;
