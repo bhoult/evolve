@@ -1,0 +1,1810 @@
+//! The synth: turns ambience levels and one-shot sound events into samples.
+//!
+//! It runs inside the audio device's callback, so nothing here allocates, locks or waits once
+//! it's made. It works in short blocks: filters and envelopes are worked out once a block and
+//! every loudness glides between blocks, so nothing clicks and little costs much.
+//!
+//! Each one-shot is made in stereo, dulled and panned by where it happened, and sent to a shared
+//! reverb that a far sound feeds more of itself than a near one. Everything then goes through a
+//! limiter that sees peaks coming.
+
+use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sfx {
+    Bite,
+    Kill,
+    Birth,
+    Record,
+    Splash,
+    Bubbles,
+    /// `near` thunder cracks before it rumbles.
+    Thunder { near: bool },
+    /// A body hitting the ground: a thud, deeper for heavier parts (see `SoundEvent::pitch`).
+    Impact,
+    /// A creature calling, in its voice (`SoundEvent::voice`) at a pitch its brain picked.
+    Call,
+    /// A miracle: a choir's chord swelling in, with bells (feeding by the hand of god).
+    Blessing,
+    /// A shimmer rising away (a creature taken out of the world).
+    Ascend,
+    /// A meteor's roar as it comes down.
+    Whoosh,
+    /// A meteor's impact: a crack, a deep thump and a long rumble.
+    Explosion,
+    /// An earthquake: a deep, shuddering rumble with the ground cracking in it.
+    Rumble,
+}
+
+impl Sfx {
+    /// Loudness trim per sound so they sit together in the mix, checked by `the_mix_is_balanced`
+    /// (targets in LUFS at gain 1, close up).
+    fn trim(self) -> f32 {
+        match self {
+            Sfx::Bite => 0.483,
+            Sfx::Kill => 1.286,
+            Sfx::Birth => 0.496,
+            Sfx::Record => 0.359,
+            Sfx::Splash => 0.973,
+            Sfx::Bubbles => 0.425,
+            Sfx::Thunder { near: true } => 1.495,
+            Sfx::Thunder { near: false } => 1.387,
+            Sfx::Impact => 1.526,
+            Sfx::Call => 0.465,
+            Sfx::Blessing => 0.636,
+            Sfx::Ascend => 0.831,
+            Sfx::Whoosh => 0.579,
+            Sfx::Explosion => 1.842,
+            Sfx::Rumble => 2.143,
+        }
+    }
+
+    /// How much of it the reverb gets, close up. Chimes and miracles aren't quite of this world,
+    /// so they ring in a bigger space; long rumbles are their own echo.
+    fn space(self) -> f32 {
+        match self {
+            Sfx::Birth | Sfx::Record | Sfx::Blessing | Sfx::Ascend => 0.35,
+            Sfx::Call => 0.16,
+            Sfx::Thunder { .. } | Sfx::Explosion => 0.2,
+            Sfx::Rumble | Sfx::Whoosh => 0.08,
+            _ => 0.12,
+        }
+    }
+
+    /// How far a meter of air counts for its highs. Thunder and explosions are built to be heard
+    /// from afar and already have their distance in them.
+    fn air(self) -> f32 {
+        match self {
+            Sfx::Thunder { .. } => 0.1,
+            Sfx::Explosion | Sfx::Rumble | Sfx::Whoosh => 0.3,
+            _ => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SoundEvent {
+    pub sfx: Sfx,
+    pub gain: f32,
+    /// -1 left .. 1 right.
+    pub pan: f32,
+    /// Meters from the listener: far sounds lose their highs and echo more (`gain` already has
+    /// the loss of loudness in it).
+    pub dist: f32,
+    /// Pitch multiplier (1 normal).
+    pub pitch: f32,
+    /// A caller's voice genes (see `Traits::voice`); unused by other sounds.
+    pub voice: [f32; 4],
+}
+
+/// Loudness trims for the ambience, at full intensity (see `Sfx::trim`).
+const WIND_TRIM: f32 = 0.324;
+const RAIN_TRIM: f32 = 0.413;
+const SURF_TRIM: f32 = 0.957;
+
+/// Ambience levels, 0..1, written by Bevy and read by the synth.
+#[derive(Default)]
+pub struct Levels {
+    pub master: AtomicU32,
+    pub wind: AtomicU32,
+    pub rain: AtomicU32,
+    pub surf: AtomicU32,
+    /// How much foliage there is around for the wind to rustle.
+    pub leaves: AtomicU32,
+    /// How far off the ground is: rain and surf are heard dulled from high above.
+    pub far: AtomicU32,
+    /// Where the surf is, -1 left .. 1 right.
+    pub surf_pan: AtomicU32,
+}
+
+pub fn store(a: &AtomicU32, v: f32) {
+    a.store(v.to_bits(), Ordering::Relaxed);
+}
+
+fn load(a: &AtomicU32) -> f32 {
+    let v = f32::from_bits(a.load(Ordering::Relaxed));
+    if v.is_finite() { v.clamp(-2.0, 2.0) } else { 0.0 }
+}
+
+// ── Building blocks ────────────────────────────────────────────────────
+
+/// Frames worked out at a time (1.3 ms at 48 kHz).
+const BLOCK: usize = 64;
+type Buf = [f32; BLOCK];
+
+/// Below this a filter's or echo's leftovers count as silence. Left to fade on, they become
+/// denormal numbers, which are many times slower to work with.
+const SILENT: f32 = 1e-15;
+
+fn settle(x: f32) -> f32 {
+    if x.abs() < SILENT { 0.0 } else { x }
+}
+
+struct Noise(u32);
+
+impl Noise {
+    #[inline(always)]
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 as i32 as f32 * (1.0 / 2_147_483_648.0)
+    }
+
+    fn unit(&mut self) -> f32 {
+        self.next() * 0.5 + 0.5
+    }
+
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.unit()
+    }
+}
+
+/// A sine of `x` turns, within 0.1% (much cheaper than `sin`).
+#[inline(always)]
+fn sin1(x: f32) -> f32 {
+    let x = x - x as i32 as f32;
+    // Fold -1..1 into -0.5..0.5.
+    let x = if x > 0.5 {
+        x - 1.0
+    } else if x < -0.5 {
+        x + 1.0
+    } else {
+        x
+    };
+    let y = 8.0 * x - 16.0 * x * x.abs();
+    0.225 * (y * y.abs() - y) + y
+}
+
+/// Moves a phase on by `inc` turns (less than one).
+#[inline(always)]
+fn turn(phase: &mut f32, inc: f32) -> f32 {
+    *phase += inc;
+    if *phase >= 1.0 {
+        *phase -= 1.0;
+    }
+    *phase
+}
+
+/// A value gliding over a block, from where the last block left it.
+#[derive(Clone, Copy)]
+struct Ramp {
+    v: f32,
+    d: f32,
+}
+
+impl Ramp {
+    fn to(state: &mut f32, target: f32) -> Self {
+        let r = Self { v: *state, d: (target - *state) * (1.0 / BLOCK as f32) };
+        *state = target;
+        r
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> f32 {
+        self.v += self.d;
+        self.v
+    }
+}
+
+/// One-pole low-pass, its coefficient from `Lp::coef`.
+#[derive(Default, Clone, Copy)]
+struct Lp(f32);
+
+impl Lp {
+    fn coef(cutoff: f32, rate: f32) -> f32 {
+        1.0 - (-TAU * cutoff / rate).exp()
+    }
+
+    #[inline(always)]
+    fn run(&mut self, x: f32, a: f32) -> f32 {
+        self.0 += a * (x - self.0);
+        self.0
+    }
+}
+
+/// A resonant two-pole filter (a trapezoidal state-variable filter, which stays stable however
+/// its cutoff moves).
+#[derive(Default, Clone, Copy)]
+struct Svf(f32, f32);
+
+#[derive(Clone, Copy)]
+struct Tune {
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    k: f32,
+}
+
+impl Tune {
+    fn new(freq: f32, q: f32, rate: f32) -> Self {
+        let g = (PI * (freq / rate).clamp(0.0002, 0.45)).tan();
+        let k = 1.0 / q;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        Self { a1, a2: g * a1, a3: g * g * a1, k }
+    }
+}
+
+impl Svf {
+    /// (low, band, high); the band peaks at gain 1.
+    #[inline(always)]
+    fn run(&mut self, x: f32, c: &Tune) -> (f32, f32, f32) {
+        let v3 = x - self.1;
+        let v1 = c.a1 * self.0 + c.a2 * v3;
+        let v2 = self.1 + c.a2 * self.0 + c.a3 * v3;
+        self.0 = 2.0 * v1 - self.0;
+        self.1 = 2.0 * v2 - self.1;
+        let band = c.k * v1;
+        (v2, band, x - band - v2)
+    }
+
+    fn settle(&mut self) {
+        self.0 = settle(self.0);
+        self.1 = settle(self.1);
+    }
+}
+
+/// A smooth random wander within 0..1: eases to a new spot, then picks another.
+#[derive(Default, Clone, Copy)]
+struct Drift {
+    from: f32,
+    to: f32,
+    t: f32,
+    len: f32,
+}
+
+impl Drift {
+    /// Moves on by `dt` seconds, taking `lo..hi` seconds from each spot to the next.
+    fn next(&mut self, n: &mut Noise, dt: f32, lo: f32, hi: f32) -> f32 {
+        self.t += dt;
+        if self.t >= self.len {
+            self.t = 0.0;
+            self.len = n.range(lo, hi);
+            self.from = self.to;
+            self.to = n.unit();
+        }
+        let u = self.t / self.len.max(1e-6);
+        self.from + (self.to - self.from) * u * u * (3.0 - 2.0 * u)
+    }
+}
+
+/// A ping that dies away: a bubble, a raindrop, a tooth's click, a pebble.
+#[derive(Default, Clone, Copy)]
+struct Ping {
+    phase: f32,
+    inc: f32,
+    /// Change of `inc` a sample (bubbles rise in pitch as they shrink).
+    rise: f32,
+    amp: f32,
+    fade: f32,
+    left: f32,
+    right: f32,
+}
+
+/// Starts a ping if one is free (they're many and short, so one missed isn't missed). `rise` is
+/// how much its pitch grows in a second, `decay` the seconds it takes to fade to a third.
+#[allow(clippy::too_many_arguments)]
+fn ping(pool: &mut [Ping], rate: f32, freq: f32, rise: f32, decay: f32, amp: f32, pan: f32) {
+    if let Some(p) = pool.iter_mut().find(|p| p.amp == 0.0) {
+        let inc = (freq / rate).min(0.4);
+        let a = (pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * PI;
+        // The sine starts from zero, so it needs no attack.
+        *p = Ping {
+            phase: 0.0,
+            inc,
+            rise: inc * rise / rate,
+            amp,
+            fade: (-1.0 / (decay * rate)).exp(),
+            left: a.cos() * std::f32::consts::SQRT_2,
+            right: a.sin() * std::f32::consts::SQRT_2,
+        };
+    }
+}
+
+fn run_pings(pool: &mut [Ping], l: &mut Buf, r: &mut Buf) {
+    for p in pool.iter_mut().filter(|p| p.amp != 0.0) {
+        for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+            let s = sin1(turn(&mut p.phase, p.inc)) * p.amp;
+            p.amp *= p.fade;
+            *l += s * p.left;
+            *r += s * p.right;
+        }
+        p.inc = (p.inc + p.rise * BLOCK as f32).clamp(0.0, 0.45);
+        if p.amp < 1e-4 {
+            p.amp = 0.0;
+        }
+    }
+}
+
+// ── One-shot sounds ────────────────────────────────────────────────────
+
+/// The chimes' notes, all of one scale (A major pentatonic), so that any of them can ring over
+/// any other, and over the choir's A major chord.
+const A4: f32 = 440.0;
+const B4: f32 = 493.9;
+const CS5: f32 = 554.4;
+const E5: f32 = 659.3;
+const FS5: f32 = 740.0;
+const A5: f32 = 880.0;
+
+/// A one-shot sound in progress.
+struct Voice {
+    sfx: Sfx,
+    t: f32,
+    gain: f32,
+    /// What each side gets of it, and how much of its highs (`Lp::coef`).
+    sides: [f32; 2],
+    dull: [f32; 2],
+    dull_lp: [Lp; 2],
+    /// How much of it goes to the reverb.
+    send: f32,
+    /// Per-voice randomness (pitch, timing).
+    seed: f32,
+    n: Noise,
+    pitch: f32,
+    voice: [f32; 4],
+    /// Oscillators' phases, and the loudness each was left at.
+    phase: [f32; 16],
+    amp: [f32; 16],
+    /// Other loudnesses in glide.
+    env: [f32; 6],
+    filter: [Svf; 6],
+    drift: [Drift; 3],
+    pings: [Ping; 6],
+    /// Bursts so far, when the next is due, and what's left of the last one.
+    bursts: u32,
+    due: f32,
+    burst: f32,
+    /// The edge fade, and how loud it has been lately.
+    edge: f32,
+    loud: f32,
+    /// Stolen by a louder sound: fading out over a few milliseconds.
+    stolen: bool,
+}
+
+impl Voice {
+    fn new(e: &SoundEvent, seed: u32, rate: f32) -> Self {
+        let ok = |x: f32, lo: f32, hi: f32, or: f32| if x.is_finite() { x.clamp(lo, hi) } else { or };
+        let mut n = Noise(seed | 1);
+        let pan = ok(e.pan, -1.0, 1.0, 0.0);
+        let dist = ok(e.dist, 0.0, 5000.0, 0.0);
+        let a = (pan + 1.0) * 0.25 * PI;
+        // Air soaks up the highs with distance, and the head shades the far ear.
+        let air = 18_000.0 / (1.0 + dist * e.sfx.air() / 45.0);
+        let dull = [pan, -pan].map(|away| Lp::coef(air.min(20_000.0 * 0.2f32.powf(away.max(0.0))), rate));
+        Self {
+            sfx: e.sfx,
+            t: 0.0,
+            gain: ok(e.gain, 0.0, 4.0, 0.0),
+            // A little reaches the far ear however far to one side it is.
+            sides: [a.cos().max(0.12), a.sin().max(0.12)],
+            dull,
+            dull_lp: [Lp::default(); 2],
+            // Its own sound falls off faster with distance than its echoes do.
+            send: e.sfx.space() * (1.0 + 5.0 * dist / (dist + 70.0)),
+            // (The first number out of the generator follows its seed too closely to use.)
+            seed: (n.unit(), n.unit()).1,
+            n,
+            pitch: ok(e.pitch, 0.1, 8.0, 1.0),
+            voice: e.voice.map(|g| ok(g, 0.0, 1.0, 0.5)),
+            phase: [0.0; 16],
+            amp: [0.0; 16],
+            env: [0.0; 6],
+            filter: [Svf::default(); 6],
+            drift: [Drift::default(); 3],
+            pings: [Ping::default(); 6],
+            bursts: 0,
+            due: 0.0,
+            burst: 0.0,
+            edge: 1.0,
+            loud: 0.0,
+            stolen: false,
+        }
+    }
+
+    fn length(&self) -> f32 {
+        match self.sfx {
+            Sfx::Bite => 0.3,
+            Sfx::Kill => 0.75,
+            Sfx::Birth => 1.8,
+            Sfx::Record => 2.0,
+            Sfx::Splash => 1.2,
+            Sfx::Bubbles => 1.1,
+            Sfx::Thunder { near: true } => 8.0,
+            Sfx::Thunder { near: false } => 9.0,
+            Sfx::Impact => 0.45,
+            // Steady voices hold a note; warbling ones chirp.
+            Sfx::Call => 0.55 - 0.3 * self.voice[3],
+            Sfx::Blessing => 3.6,
+            Sfx::Ascend => 2.2,
+            Sfx::Whoosh => 1.9,
+            Sfx::Explosion => 6.0,
+            Sfx::Rumble => 6.5,
+        }
+    }
+
+    /// How loud it is now, roughly, for deciding which to steal. A new one hasn't shown yet.
+    fn loudness(&self) -> f32 {
+        if self.t < 0.1 { self.loud.max(self.gain * 0.3) } else { self.loud }
+    }
+
+    /// Adds a sine, gliding to loudness `amp` (each side times its share).
+    #[allow(clippy::too_many_arguments)]
+    fn sine(&mut self, k: usize, freq: f32, amp: f32, share: [f32; 2], rate: f32, l: &mut Buf, r: &mut Buf) {
+        if self.amp[k] == 0.0 && amp < 1e-5 {
+            return;
+        }
+        let mut a = Ramp::to(&mut self.amp[k], if amp < 1e-5 { 0.0 } else { amp });
+        let inc = (freq / rate).clamp(0.0, 0.45);
+        let p = &mut self.phase[k];
+        for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+            let s = sin1(turn(p, inc)) * a.next();
+            *l += s * share[0];
+            *r += s * share[1];
+        }
+    }
+
+    /// A struck bar, `u` seconds after it's hit: two strings a hair apart, one to each side, and
+    /// a little of the octave and of the mallet's knock. Uses sines `k` to `k + 3`.
+    #[allow(clippy::too_many_arguments)]
+    fn chime(&mut self, k: usize, freq: f32, u: f32, amp: f32, hold: f32, rate: f32, l: &mut Buf, r: &mut Buf) {
+        if u <= 0.0 {
+            return;
+        }
+        let rise = 1.0 - (-u * 350.0).exp();
+        let a = amp * rise * (-u / hold).exp();
+        self.sine(k, freq * 0.9988, a, [1.0, 0.45], rate, l, r);
+        self.sine(k + 1, freq * 1.0012, a, [0.45, 1.0], rate, l, r);
+        self.sine(k + 2, freq * 2.001, a * 0.3 * (-u / hold).exp(), [1.0; 2], rate, l, r);
+        self.sine(k + 3, freq * 3.93, amp * 0.22 * rise * (-u * 26.0).exp(), [1.0; 2], rate, l, r);
+    }
+
+    /// Fills a block.
+    fn block(&mut self, rate: f32, l: &mut Buf, r: &mut Buf) {
+        l.fill(0.0);
+        r.fill(0.0);
+        let dt = BLOCK as f32 / rate;
+        self.t += dt;
+        let t = self.t;
+        let len = self.length();
+        match self.sfx {
+            Sfx::Bite => {
+                // Teeth meet, then grind shut through something wet, over the jaw's knock.
+                let close = 0.035 + 0.03 * self.seed;
+                if (self.bursts == 0) || (self.bursts == 1 && t >= close) {
+                    let first = self.bursts == 0;
+                    for _ in 0..2 {
+                        let (f, pan) = (self.n.range(1500.0, 3200.0), self.n.next() * 0.3);
+                        ping(&mut self.pings, rate, f, 0.0, 0.004, if first { 0.5 } else { 0.35 }, pan);
+                    }
+                    self.bursts += 1;
+                    self.burst = if first { 0.8 } else { 1.0 };
+                }
+                let wet = self.burst * self.n.range(0.35, 1.0);
+                self.burst *= (-dt * 26.0).exp();
+                let mut g = Ramp::to(&mut self.env[0], wet * 3.0);
+                let c = Tune::new(500.0 + 1500.0 * self.burst, 0.9, rate);
+                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                    let s = self.filter[0].run(self.n.next(), &c).1 * g.next();
+                    *l += s;
+                    *r += s;
+                }
+                let knock = (-t * 24.0).exp();
+                self.sine(0, 85.0 + 110.0 * (-t * 30.0).exp(), knock * 0.65, [1.0; 2], rate, l, r);
+                self.sine(1, 190.0 + 160.0 * (-t * 30.0).exp(), knock * 0.4, [1.0; 2], rate, l, r);
+            }
+            Sfx::Kill => {
+                // Bones giving way at uneven moments, flesh, and the weight behind it.
+                if self.bursts < 7 && t >= self.due {
+                    let hit = if self.bursts == 0 { 1.0 } else { self.n.range(0.35, 0.9) };
+                    for _ in 0..2 {
+                        let (f, d, pan) = (self.n.range(450.0, 2100.0), self.n.range(0.005, 0.014), self.n.next() * 0.35);
+                        ping(&mut self.pings, rate, f, 0.0, d, hit * 0.45, pan);
+                    }
+                    self.burst = self.burst.max(hit);
+                    self.bursts += 1;
+                    self.due = t + self.n.range(0.012, 0.07);
+                }
+                let crunch = self.burst * self.n.range(0.4, 1.0);
+                self.burst *= (-dt * 38.0).exp();
+                let mut g = Ramp::to(&mut self.env[0], crunch * 2.4);
+                let mut flesh = Ramp::to(&mut self.env[1], (-t * 9.0).exp() * self.n.range(0.7, 1.0) * 2.0);
+                let (hi, lo) = (Tune::new(1300.0, 0.7, rate), Tune::new(260.0 + 300.0 * (-t * 14.0).exp(), 0.7, rate));
+                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                    let (g, f) = (g.next(), flesh.next());
+                    let body = self.filter[2].run(self.n.next(), &lo).0 * f;
+                    *l += self.filter[0].run(self.n.next(), &hi).1 * g + body;
+                    *r += self.filter[1].run(self.n.next(), &hi).1 * g + body;
+                }
+                let thud = (-t * 8.0).exp();
+                let f = 58.0 + 75.0 * (-t * 18.0).exp();
+                self.sine(0, f, thud * 0.7, [1.0; 2], rate, l, r);
+                self.sine(1, f * 2.02, thud * 0.4, [1.0; 2], rate, l, r);
+            }
+            Sfx::Birth => {
+                // Two soft notes, a different pair each time but always of the one scale, with a
+                // low note swelling under them.
+                let (a, b) = [(A4, E5), (CS5, A5), (B4, FS5), (E5, A5), (A4, CS5)][((self.seed * 5.0) as usize).min(4)];
+                self.chime(0, a, t, 0.4, 0.42, rate, l, r);
+                self.chime(4, b, t - 0.15, 0.34, 0.5, rate, l, r);
+                let warm = (1.0 - (-t * 9.0).exp()) * (-t * 2.6).exp();
+                self.sine(8, a * 0.5, warm * 0.22, [1.0; 2], rate, l, r);
+            }
+            Sfx::Record => {
+                // A rising arpeggio, its last note left to ring.
+                for (k, f) in [A4, CS5, E5].into_iter().enumerate() {
+                    self.chime(k * 4, f, t - k as f32 * 0.1, 0.3, 0.32, rate, l, r);
+                }
+                self.chime(12, A5, t - 0.3, 0.36, 0.6, rate, l, r);
+            }
+            Sfx::Splash => {
+                // The slap, the hole it makes in the water, the spray thrown up, then bubbles
+                // and the spray falling back in.
+                let slap = (-t * 38.0).exp();
+                let spray = (1.0 - (-t * 45.0).exp()) * (-t * 6.0).exp();
+                let mut low = Ramp::to(&mut self.env[0], slap * 1.6 + spray * 1.3);
+                let flutter = self.n.range(0.75, 1.0);
+                let mut high = Ramp::to(&mut self.env[1], (slap * 0.8 + spray * 1.0) * flutter);
+                let (lo, hi) = (Tune::new(320.0 + 1500.0 * (-t * 9.0).exp(), 0.7, rate), Tune::new(2600.0, 0.6, rate));
+                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                    let (a, b) = (low.next(), high.next());
+                    let (x, y) = (self.n.next(), self.n.next());
+                    *l += self.filter[0].run(x, &lo).0 * a + self.filter[2].run(x, &hi).2 * b * 0.5;
+                    *r += self.filter[1].run(y, &lo).0 * a + self.filter[3].run(y, &hi).2 * b * 0.5;
+                }
+                let plunge = (1.0 - (-t * 60.0).exp()) * (-t * 13.0).exp();
+                self.sine(0, 95.0 + 130.0 * (-t * 16.0).exp(), plunge * 0.4, [1.0; 2], rate, l, r);
+                let busy = if t < 0.08 { 0.0 } else { 45.0 * (-(t - 0.08) * 3.2).exp() };
+                if self.n.unit() < busy * dt {
+                    let small = self.n.unit();
+                    let (f, pan) = (380.0 + 1700.0 * small * small, self.n.next() * 0.7);
+                    let (amp, rise) = (self.n.range(0.1, 0.34) * (1.0 - 0.5 * small), self.n.range(3.0, 11.0));
+                    ping(&mut self.pings, rate, f, rise, 0.028 - 0.018 * small, amp, pan);
+                }
+            }
+            Sfx::Bubbles => {
+                // Air glugging up: strings of bubbles, each rising in pitch as it nears the top.
+                if t >= self.due && t < len - 0.15 {
+                    self.bursts += 1;
+                    let gap = if self.bursts.is_multiple_of(4) { self.n.range(0.12, 0.2) } else { self.n.range(0.035, 0.08) };
+                    self.due = t + gap;
+                    let (f, d) = (self.n.range(260.0, 820.0), self.n.range(0.018, 0.04));
+                    let (amp, rise, pan) = (self.n.range(0.25, 0.6), self.n.range(6.0, 16.0), self.n.next() * 0.4);
+                    ping(&mut self.pings, rate, f, rise, d, amp, pan);
+                    self.burst = 1.0;
+                }
+                self.burst *= (-dt * 22.0).exp();
+                let mut g = Ramp::to(&mut self.env[0], self.burst * 0.35);
+                let c = Tune::new(330.0 + 250.0 * self.seed, 2.5, rate);
+                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                    let s = self.filter[0].run(self.n.next(), &c).1 * g.next();
+                    *l += s;
+                    *r += s;
+                }
+            }
+            Sfx::Thunder { near } => {
+                // Close by, a handful of cracks tearing across the sky and a boom; then claps
+                // rolling in from different parts of the bolt, ever duller. There's enough
+                // midrange in it to carry on small speakers, not just sub-bass.
+                if near {
+                    if self.bursts < 8 && t >= self.due {
+                        self.burst = if self.bursts == 0 { 1.0 } else { self.n.range(0.3, 0.9) * (1.0 - 0.08 * self.bursts as f32) };
+                        self.bursts += 1;
+                        self.due = t + self.n.range(0.02, 0.11);
+                    }
+                    let mut crack = Ramp::to(&mut self.env[0], self.burst * 1.2);
+                    self.burst *= (-dt * 32.0).exp();
+                    let rough = self.n.range(0.5, 1.0);
+                    let mut tear = Ramp::to(&mut self.env[1], (-t * 4.2).exp() * rough * 2.3);
+                    let (hi, mid) = (Tune::new(2000.0, 0.7, rate), Tune::new(500.0 + 1300.0 * (-t * 5.0).exp(), 0.6, rate));
+                    for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                        let (c, e) = (crack.next(), tear.next());
+                        let (x, y) = (self.n.next(), self.n.next());
+                        *l += self.filter[2].run(x, &hi).2 * c + self.filter[4].run(x, &mid).1 * e;
+                        *r += self.filter[3].run(y, &hi).2 * c + self.filter[5].run(y, &mid).1 * e;
+                    }
+                    let boom = (1.0 - (-t * 30.0).exp()) * (-t * 2.6).exp();
+                    self.sine(0, 44.0 + 26.0 * (-t * 5.0).exp(), boom * 0.4, [1.0; 2], rate, l, r);
+                }
+                let shared = self.drift[0].next(&mut self.n, dt, 0.25, 0.7);
+                let (rise, fall, bright) = if near { (14.0, 0.5, 420.0) } else { (1.6, 0.42, 260.0) };
+                let swell = (1.0 - (-t * rise).exp()) * (-t * fall).exp();
+                let cut = 120.0 + bright * (0.7 + 0.6 * self.seed) * (-t * 0.45).exp();
+                for (side, out) in [&mut *l, &mut *r].into_iter().enumerate() {
+                    let own = self.drift[1 + side].next(&mut self.n, dt, 0.2, 0.6);
+                    let roll = 0.6 * shared + 0.4 * own;
+                    let mut g = Ramp::to(&mut self.env[2 + side], swell * (0.4 + 1.4 * roll * roll) * 4.5);
+                    let c = Tune::new(cut * (0.75 + 0.6 * roll), 0.6, rate);
+                    let f = &mut self.filter[side];
+                    for x in out.iter_mut() {
+                        let (low, band, _) = f.run(self.n.next(), &c);
+                        *x += (low + 0.35 * band) * g.next();
+                    }
+                }
+            }
+            Sfx::Call => {
+                // An FM tone: odd timbre genes give inharmonic, metallic or bubbling sounds. It
+                // wavers by the warble gene, has noise in it by the rasp gene, and glides up for a
+                // high call and down for a low one. A throat shapes it: two resonances, placed by
+                // the genes, that open and close with the mouth; and breath and small slips of
+                // pitch and strength keep it from sounding like a machine.
+                let [vp, timbre, rasp, warble] = self.voice;
+                let u = (t / len).min(1.0);
+                let base = 110.0 * 10f32.powf(vp) * self.pitch;
+                let glide = 1.0 + 0.5 * self.pitch.log2() * u;
+                let waver = 1.0 + (0.02 + 0.12 * warble) * (TAU * (2.0 + 26.0 * warble) * t).sin();
+                let slip = self.drift[0].next(&mut self.n, dt, 0.02, 0.07) - 0.5;
+                // It scoops up into the note as the throat opens.
+                let scoop = 1.0 - 0.05 * (-t * 45.0).exp();
+                let f = (base * glide * waver * scoop * (1.0 + slip * (0.012 + 0.03 * rasp))).min(rate * 0.2);
+                let ratio = 0.5 + 3.2 * timbre;
+                // As deep as fits under half the sample rate, beyond which it would fold back.
+                let room = ((0.45 * rate - f) / (f * ratio) - 1.0).max(0.0);
+                let depth = ((0.5 + 5.0 * timbre) * (1.0 - 0.6 * u)).min(room) / TAU;
+                let mut depth = Ramp::to(&mut self.env[0], depth);
+                let shake = self.drift[1].next(&mut self.n, dt, 0.015, 0.05);
+                let growl = 1.0 - rasp * 0.55 * (0.5 + 0.5 * (TAU * (38.0 + 30.0 * self.seed) * t).sin());
+                let env = (1.0 - (-t * 130.0).exp()) * (1.0 - u).powf(0.7) * (0.85 + 0.3 * shake) * growl;
+                let mut env = Ramp::to(&mut self.env[1], env);
+                let mut breath = Ramp::to(&mut self.env[2], 0.12 + 0.9 * (-t * 55.0).exp() + 3.0 * rasp);
+                let open = (PI * (u * (1.25 - 0.4 * self.seed)).min(1.0)).sin();
+                let size = 0.7 + 0.8 * vp;
+                let f1 = ((330.0 + 260.0 * warble + 520.0 * open) * size).max(f * 1.02);
+                let f2 = ((950.0 + 1100.0 * timbre + 700.0 * open) * size).max(f * 2.03);
+                let (c1, c2) = (Tune::new(f1, 3.5, rate), Tune::new(f2, 5.0, rate));
+                let (inc, inc2) = (f / rate, f * ratio / rate);
+                let (clean, wide) = (1.0 - 0.7 * rasp, 0.25);
+                let [p, p2, ..] = &mut self.phase;
+                let [t1, t2, ..] = &mut self.filter;
+                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                    let tone = sin1(turn(p, inc) + sin1(turn(p2, inc2.min(0.45))) * depth.next());
+                    // A buzz at the same pitch gives the throat overtones to work on.
+                    let buzz = sin1(*p + 0.17 * sin1(*p) + 0.05 * tone);
+                    let x = (0.55 * tone + 0.6 * buzz) * clean + self.n.next() * breath.next();
+                    let (a, b) = (t1.run(x, &c1).1, t2.run(x, &c2).1);
+                    let e = env.next();
+                    let mid = 0.5 * tone * clean + 0.8 * a + 0.55 * b;
+                    *l += (mid + wide * a) * e;
+                    *r += (mid + wide * b) * e;
+                }
+            }
+            Sfx::Blessing => {
+                // A soft "ah" on a major chord, each note two voices a little out of tune with
+                // each other and gently wavering, swelling in and dying away, with high bells.
+                let swell = (t / 0.7).min(1.0).powf(1.5) * ((len - t) / 1.8).clamp(0.0, 1.0);
+                let mut choir = [[0.0; BLOCK]; 2];
+                for (k, f) in [220.0f32, 277.2, 329.6, 440.0, 554.4].into_iter().enumerate() {
+                    for (side, out) in choir.iter_mut().enumerate() {
+                        let d = side as f32 * 2.0 - 1.0;
+                        let waver = 1.0 + 0.004 * (TAU * (4.6 + 0.4 * k as f32 + 0.3 * d) * t + k as f32).sin();
+                        let inc = f * (1.0 + d * 0.003) * waver / rate;
+                        let p = &mut self.phase[k * 2 + side];
+                        for x in out.iter_mut() {
+                            // Overtones 2 and 3 by the sum formulas.
+                            let s = sin1(turn(p, inc));
+                            let c = sin1(*p + 0.25);
+                            *x += s + 0.9 * s * c + 0.3 * s * (3.0 - 4.0 * s * s);
+                        }
+                    }
+                }
+                let mut g = Ramp::to(&mut self.env[0], swell * 0.1);
+                let mut air = Ramp::to(&mut self.env[1], swell * 0.5);
+                let (ah1, ah2) = (Tune::new(780.0, 2.0, rate), Tune::new(1180.0, 3.0, rate));
+                for i in 0..BLOCK {
+                    let (g, air) = (g.next(), air.next());
+                    for (side, out) in [&mut *l, &mut *r].into_iter().enumerate() {
+                        let x = choir[side][i] + self.n.next() * air;
+                        let (low, a, _) = self.filter[side].run(x, &ah1);
+                        let b = self.filter[2 + side].run(x, &ah2).1;
+                        out[i] += (0.75 * low + 1.1 * a + 0.8 * b) * g;
+                    }
+                }
+                for (k, f) in [1760.0f32, 2217.5, 2637.0, 3520.0].into_iter().enumerate() {
+                    let u = t - 0.15 - k as f32 * 0.22;
+                    if u > 0.0 {
+                        let a = 0.1 * (1.0 - (-u * 250.0).exp()) * (-u * 2.3).exp();
+                        self.sine(10 + k, f, a, if k % 2 == 0 { [1.0, 0.5] } else { [0.5, 1.0] }, rate, l, r);
+                    }
+                }
+            }
+            Sfx::Ascend => {
+                // Bell partials gliding up an octave as they fade, over a breath of rising air,
+                // with sparks flying off.
+                let u = (t / len).min(1.0);
+                let env = (t / 0.04).min(1.0) * (1.0 - u).powf(1.5);
+                let up = 2f32.powf(u);
+                for (k, f) in [660.0f32, 990.0, 1320.0, 1980.0].into_iter().enumerate() {
+                    let a = env * 0.2 / (k as f32 + 1.0);
+                    self.sine(k * 2, f * up * 0.998, a, [1.0, 0.3], rate, l, r);
+                    self.sine(k * 2 + 1, f * up * 1.002, a, [0.3, 1.0], rate, l, r);
+                }
+                if self.n.unit() < 16.0 * (1.0 - u) * dt {
+                    let f = [E5, A5, CS5 * 2.0, E5 * 2.0][(self.n.unit() * 3.99) as usize] * 2.0;
+                    let pan = self.n.next();
+                    ping(&mut self.pings, rate, f, 0.0, 0.07, 0.09 * (1.0 - u), pan);
+                }
+                let mut g = Ramp::to(&mut self.env[0], env * (1.0 - u) * 0.5);
+                let c = Tune::new(1800.0 + 3500.0 * u, 0.8, rate);
+                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                    let g = g.next();
+                    *l += self.filter[0].run(self.n.next(), &c).1 * g;
+                    *r += self.filter[1].run(self.n.next(), &c).1 * g;
+                }
+            }
+            Sfx::Whoosh => {
+                // Roaring noise, louder and brighter as it comes, cut off by the impact.
+                let u = (t / len).min(1.0);
+                let come = (0.05 + u * u) * ((len - t) / 0.05).clamp(0.0, 1.0);
+                let cut = 220.0 + 2000.0 * u * u;
+                let (roar, deep) = (Tune::new(cut, 0.9, rate), Tune::new(90.0 + 130.0 * u, 0.7, rate));
+                for (side, out) in [&mut *l, &mut *r].into_iter().enumerate() {
+                    let flutter = 0.6 + 0.7 * self.drift[side].next(&mut self.n, dt, 0.015, 0.05);
+                    let mut g = Ramp::to(&mut self.env[side], come * flutter * 2.0);
+                    for x in out.iter_mut() {
+                        let w = self.n.next();
+                        *x += (self.filter[side].run(w, &roar).1 + 2.2 * self.filter[2 + side].run(w, &deep).0) * g.next();
+                    }
+                }
+            }
+            Sfx::Explosion => {
+                // A crack, a thump in the chest, a roar closing down, and what it threw up
+                // pattering back to earth.
+                let crack = Ramp::to(&mut self.env[0], (-t * 26.0).exp() * 1.3);
+                let hi = Tune::new(2600.0, 0.7, rate);
+                let swell = (1.0 - (-t * 60.0).exp()) * (0.6 * (-t * 1.4).exp() + 0.4 * (-t * 0.65).exp());
+                for (side, out) in [&mut *l, &mut *r].into_iter().enumerate() {
+                    let roll = 0.55 + 0.8 * self.drift[side].next(&mut self.n, dt, 0.08, 0.35);
+                    let mut g = Ramp::to(&mut self.env[1 + side], swell * roll * 4.0);
+                    let c = Tune::new(150.0 + 1900.0 * (-t * 1.7).exp(), 0.6, rate);
+                    let mut crack = crack;
+                    for x in out.iter_mut() {
+                        let w = self.n.next();
+                        let (low, band, _) = self.filter[side].run(w, &c);
+                        *x += self.filter[2 + side].run(w, &hi).2 * crack.next() + (low + 0.7 * band) * g.next();
+                    }
+                }
+                let thump = (1.0 - (-t * 250.0).exp()) * (-t * 3.2).exp();
+                let f = 30.0 + 45.0 * (-t * 7.0).exp();
+                self.sine(0, f, thump * 1.0, [1.0; 2], rate, l, r);
+                self.sine(1, f * 2.01, thump * 0.6, [1.0; 2], rate, l, r);
+                let falling = if t < 0.5 { 0.0 } else { 38.0 * (-(t - 0.5) * 1.1).exp() };
+                if self.n.unit() < falling * dt {
+                    let (f, d, amp, pan) = (self.n.range(180.0, 1500.0), self.n.range(0.004, 0.012), self.n.range(0.05, 0.3), self.n.next());
+                    ping(&mut self.pings, rate, f, 0.0, d, amp, pan);
+                }
+            }
+            Sfx::Rumble => {
+                let env = (t / 0.3).min(1.0) * ((len - t) / 2.0).clamp(0.0, 1.0);
+                let shudder = 0.6 + 0.4 * (t * 9.0).sin() * (t * 3.1 + self.seed).sin();
+                let c = Tune::new(105.0, 0.8, rate);
+                // Cracks: sharp bursts at uneven moments.
+                if t >= self.due {
+                    if self.due > 0.0 {
+                        self.burst = self.n.range(0.4, 1.0);
+                        let (f, pan) = (self.n.range(250.0, 900.0), self.n.next() * 0.8);
+                        ping(&mut self.pings, rate, f, 0.0, 0.012, 0.5 * env, pan);
+                    }
+                    self.due = t + self.n.range(0.12, 0.6);
+                }
+                let crack = Ramp::to(&mut self.env[2], self.burst * env * 1.1);
+                self.burst *= (-dt * 42.0).exp();
+                let hi = Tune::new(1100.0, 0.6, rate);
+                for (side, out) in [&mut *l, &mut *r].into_iter().enumerate() {
+                    let own = 0.7 + 0.6 * self.drift[side].next(&mut self.n, dt, 0.06, 0.2);
+                    let mut g = Ramp::to(&mut self.env[side], env * shudder * own * 7.0);
+                    let mut crack = crack;
+                    for x in out.iter_mut() {
+                        let w = self.n.next();
+                        let (low, band, _) = self.filter[side].run(w, &c);
+                        *x += (low + 0.25 * band) * g.next() + self.filter[2 + side].run(w, &hi).1 * crack.next();
+                    }
+                }
+            }
+            Sfx::Impact => {
+                // A body's weight landing: a low knock that sags, the slap of skin over it, and a
+                // little grit thrown up. `pitch` drops for heavy parts.
+                let p = self.pitch;
+                let f = (62.0 + 95.0 * (-t * 32.0).exp()) * p;
+                let knock = (1.0 - (-t * 500.0).exp()) * (-t * 17.0).exp();
+                self.sine(0, f, knock, [1.0; 2], rate, l, r);
+                self.sine(1, f * 2.03, knock * 0.5, [1.0; 2], rate, l, r);
+                let mut slap = Ramp::to(&mut self.env[0], (-t * 42.0).exp() * 1.6);
+                let mut thud = Ramp::to(&mut self.env[1], (-t * 20.0).exp() * 1.8);
+                let (hi, lo) = (Tune::new(750.0 * p, 0.8, rate), Tune::new(210.0 * p, 0.7, rate));
+                for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                    let w = self.n.next();
+                    let s = self.filter[0].run(w, &hi).1 * slap.next() + self.filter[1].run(w, &lo).0 * thud.next();
+                    *l += s;
+                    *r += s;
+                }
+                if t < 0.25 && self.n.unit() < 55.0 * dt {
+                    let (f, amp, pan) = (self.n.range(900.0, 3200.0), self.n.range(0.03, 0.13), self.n.next() * 0.6);
+                    ping(&mut self.pings, rate, f, 0.0, 0.003, amp, pan);
+                }
+            }
+        }
+        run_pings(&mut self.pings, l, r);
+        for f in &mut self.filter {
+            f.settle();
+        }
+    }
+
+    /// Makes a block and mixes it into the output and the reverb's input. False once it's over.
+    fn mix(&mut self, rate: f32, out: &mut [Buf; 2], send: &mut [Buf; 2]) -> bool {
+        let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+        self.block(rate, &mut l, &mut r);
+        // Whatever is left of a sound at its end fades out: long ones ebb away, short ones and the
+        // whoosh (which the impact cuts off) just don't click.
+        let len = self.length();
+        let left = len - self.t;
+        let ebb = if len > 1.5 && self.sfx != Sfx::Whoosh { 0.3 * len } else { 0.012 };
+        let mut edge = (left / ebb).clamp(0.0, 1.0);
+        if self.stolen {
+            edge = edge.min((self.edge - BLOCK as f32 / (0.006 * rate)).max(0.0));
+        }
+        let mut edge = Ramp::to(&mut self.edge, edge);
+        let gain = self.gain * self.sfx.trim();
+        let mut peak = 0.0f32;
+        for i in 0..BLOCK {
+            let g = edge.next() * gain;
+            let pair = [l[i], r[i]];
+            for side in 0..2 {
+                let x = self.dull_lp[side].run(pair[side] * g, self.dull[side]) * self.sides[side];
+                out[side][i] += x;
+                send[side][i] += x * self.send;
+                peak = peak.max(x.abs());
+            }
+        }
+        for lp in &mut self.dull_lp {
+            lp.0 = settle(lp.0);
+        }
+        self.loud = peak.max(self.loud * 0.97);
+        left > 0.0 && !(self.stolen && self.edge <= 0.0)
+    }
+}
+
+// ── Ambience ───────────────────────────────────────────────────────────
+
+/// One wave coming in: it swells, breaks, and its foam hisses back down the beach.
+#[derive(Default, Clone, Copy)]
+struct Wave {
+    /// Seconds since it began (`WAVE` and up: none).
+    age: f32,
+    size: f32,
+    /// How far the right side runs behind the left, seconds: it breaks along the beach.
+    skew: f32,
+    low: [Svf; 2],
+    foam: [Svf; 2],
+    env: [[f32; 2]; 2],
+}
+
+/// How long a wave lasts, and when in that it breaks.
+const WAVE: f32 = 11.0;
+const BREAK: f32 = 3.0;
+
+/// Wind, rain and surf. Each side has noise of its own, so they surround the listener.
+struct Ambience {
+    n: Noise,
+    /// Gusts and waves take their timing from here.
+    pace: Noise,
+    gust: Drift,
+    squall: [Drift; 2],
+    /// The gust the leaves are still answering.
+    leaf_gust: [f32; 2],
+    tune: [Drift; 2],
+    flutter: [Drift; 2],
+    wind: [[Svf; 3]; 2],
+    leaf_lp: [Lp; 2],
+    wind_env: [[f32; 3]; 2],
+    sheet: [Drift; 2],
+    rain: [[Svf; 2]; 2],
+    rain_lp: [Lp; 2],
+    rain_env: [[f32; 2]; 2],
+    drops: [Ping; 24],
+    waves: [Wave; 3],
+    next_wave: f32,
+    bed: [Svf; 2],
+    bed_env: f32,
+    pan: [f32; 2],
+    dull: [Lp; 2],
+}
+
+impl Ambience {
+    fn new() -> Self {
+        Self {
+            n: Noise(0x1234_5678),
+            pace: Noise(0x0bad_5eed),
+            gust: Drift::default(),
+            squall: [Drift::default(); 2],
+            leaf_gust: [0.0; 2],
+            tune: [Drift::default(); 2],
+            flutter: [Drift::default(); 2],
+            wind: [[Svf::default(); 3]; 2],
+            leaf_lp: [Lp::default(); 2],
+            wind_env: [[0.0; 3]; 2],
+            sheet: [Drift::default(); 2],
+            rain: [[Svf::default(); 2]; 2],
+            rain_lp: [Lp::default(); 2],
+            rain_env: [[0.0; 2]; 2],
+            drops: [Ping::default(); 24],
+            waves: [Wave { age: WAVE, ..Wave::default() }; 3],
+            next_wave: 0.0,
+            bed: [Svf::default(); 2],
+            bed_env: 0.0,
+            pan: [1.0; 2],
+            dull: [Lp::default(); 2],
+        }
+    }
+
+    fn wind(&mut self, wind: f32, leaves: f32, rate: f32, out: &mut [Buf; 2]) {
+        let dt = BLOCK as f32 / rate;
+        let gust = self.gust.next(&mut self.pace, dt, 1.4, 4.5);
+        let hiss = Tune::new(2600.0, 0.6, rate);
+        let top = Lp::coef(6500.0, rate);
+        for (side, out) in out.iter_mut().enumerate() {
+            let squall = self.squall[side].next(&mut self.pace, dt, 0.4, 1.6);
+            let gust = 0.6 * gust + 0.4 * squall;
+            // Leaves take a moment to stir and longer to settle.
+            let leaf_gust = &mut self.leaf_gust[side];
+            *leaf_gust += (gust - *leaf_gust) * (dt / if gust > *leaf_gust { 0.25 } else { 0.9 }).min(1.0);
+            let blow = wind * (0.5 + 0.9 * gust);
+            let loud = wind * wind * (0.35 + 1.3 * gust * gust) * WIND_TRIM;
+            // The hollow note in it slides about with the gusts, differently on each side.
+            let tune = self.tune[side].next(&mut self.pace, dt, 1.2, 3.5);
+            let flutter = self.flutter[side].next(&mut self.pace, dt, 0.03, 0.14);
+            let body = Tune::new(100.0 + 210.0 * blow, 0.5, rate);
+            let howl = Tune::new(260.0 * 2f32.powf(0.9 * blow + 1.1 * tune), 5.0, rate);
+            let [e0, e1, e2] = &mut self.wind_env[side];
+            let mut a = Ramp::to(e0, loud * 1.6);
+            let mut b = Ramp::to(e1, loud * (0.3 + 1.5 * tune) * 0.9);
+            let leaf = leaves * wind * (0.1 + 1.6 * *leaf_gust * *leaf_gust) * (0.35 + 0.9 * flutter);
+            let mut c = Ramp::to(e2, leaf * 0.055 * WIND_TRIM);
+            let [f0, f1, f2] = &mut self.wind[side];
+            let lp = &mut self.leaf_lp[side];
+            for x in out.iter_mut() {
+                let (w, v) = (self.n.next(), self.n.next());
+                *x += f0.run(w, &body).1 * a.next() + f1.run(w, &howl).1 * b.next() + lp.run(f2.run(v, &hiss).2, top) * c.next();
+            }
+            lp.0 = settle(lp.0);
+            self.wind[side].iter_mut().for_each(Svf::settle);
+        }
+    }
+
+    fn rain(&mut self, rain: f32, rate: f32, out: &mut [Buf; 2]) {
+        let dt = BLOCK as f32 / rate;
+        // The wash: countless drops too far off to tell apart, in sheets.
+        let (hi, low) = (Tune::new(1900.0, 0.6, rate), Tune::new(650.0, 0.5, rate));
+        let top = Lp::coef(9000.0, rate);
+        for (side, out) in out.iter_mut().enumerate() {
+            let sheet = 0.8 + 0.4 * self.sheet[side].next(&mut self.pace, dt, 0.5, 2.0);
+            let [e0, e1] = &mut self.rain_env[side];
+            let mut a = Ramp::to(e0, rain * sheet * 0.12 * RAIN_TRIM);
+            let mut b = Ramp::to(e1, rain * rain * sheet * 0.13 * RAIN_TRIM);
+            let [f0, f1] = &mut self.rain[side];
+            let lp = &mut self.rain_lp[side];
+            for x in out.iter_mut() {
+                let w = self.n.next();
+                *x += lp.run(f0.run(w, &hi).2, top) * a.next() + f1.run(w, &low).1 * b.next();
+            }
+            lp.0 = settle(lp.0);
+            self.rain[side].iter_mut().for_each(Svf::settle);
+        }
+        // Over it, the ones close enough to hear land: ticks on the ground, plinks and the odd
+        // fat drop, most of them faint.
+        for _ in 0..2 {
+            if self.n.unit() >= (15.0 + 110.0 * rain) * dt * 0.5 {
+                continue;
+            }
+            let kind = self.n.unit();
+            let (f, rise, d, amp) = if kind < 0.84 {
+                (self.n.range(1800.0, 6000.0), 0.0, self.n.range(0.0006, 0.0022), 0.9)
+            } else if kind < 0.96 {
+                (self.n.range(750.0, 2000.0), 6.0, self.n.range(0.004, 0.009), 0.4)
+            } else {
+                (self.n.range(320.0, 700.0), 9.0, self.n.range(0.01, 0.018), 0.5)
+            };
+            let near = self.n.unit();
+            let loud = (0.12 + near * near * near) * amp * 0.34 * (0.3 + 0.7 * rain) * rain.min(0.2) * 5.0 * RAIN_TRIM;
+            let pan = self.n.next();
+            ping(&mut self.drops, rate, f, rise, d, loud, pan);
+        }
+    }
+
+    fn surf(&mut self, surf: f32, pan: f32, rate: f32, out: &mut [Buf; 2]) {
+        let dt = BLOCK as f32 / rate;
+        self.next_wave -= dt;
+        if self.next_wave <= 0.0
+            && let Some(w) = self.waves.iter_mut().find(|w| w.age >= WAVE)
+        {
+            self.next_wave = self.pace.range(4.8, 8.0);
+            *w = Wave { size: self.pace.range(0.6, 1.0), skew: self.pace.next() * 0.5, ..Wave::default() };
+        }
+        let a = (pan.clamp(-1.0, 1.0) * 0.75 + 1.0) * 0.25 * PI;
+        let sides = [a.cos(), a.sin()].map(|x| x * std::f32::consts::SQRT_2);
+        // The sea beyond, always there.
+        let low = Tune::new(240.0, 0.5, rate);
+        let mut g = Ramp::to(&mut self.bed_env, surf * 0.3 * SURF_TRIM);
+        let mut pans = [0, 1].map(|s| Ramp::to(&mut self.pan[s], sides[s]));
+        let mut sum = [[0.0f32; BLOCK]; 2];
+        for i in 0..BLOCK {
+            let g = g.next();
+            for (sum, f) in sum.iter_mut().zip(&mut self.bed) {
+                sum[i] = f.run(self.n.next(), &low).1 * g;
+            }
+        }
+        self.bed.iter_mut().for_each(Svf::settle);
+        for w in self.waves.iter_mut().filter(|w| w.age < WAVE) {
+            w.age += dt;
+            for (side, sum) in sum.iter_mut().enumerate() {
+                let t = (w.age - w.skew * (side as f32 - 0.5)).max(0.0);
+                let x = t - BREAK;
+                let rise = (t / BREAK).min(1.0);
+                let swell = rise * rise * rise * if x > 0.0 { (-x * 1.3).exp() } else { 1.0 };
+                let (crash, foam) = if x > 0.0 {
+                    let y = (x - 0.3).max(0.0);
+                    ((1.0 - (-x * 6.0).exp()) * (-x * 1.15).exp(), (1.0 - (-y * 2.2).exp()) * (-y * 0.6).exp())
+                } else {
+                    (0.0, 0.0)
+                };
+                // Out by the end, however slowly it ebbs.
+                let end = ((WAVE - 0.6 - w.age) / 2.0).clamp(0.0, 1.0);
+                let size = surf * w.size * end * SURF_TRIM;
+                // Foam fizzes unevenly as it drains through the sand.
+                let fizz = 0.8 + 0.4 * self.n.unit();
+                let mut a = Ramp::to(&mut w.env[side][0], (0.75 * swell + 0.8 * crash) * size);
+                let mut b = Ramp::to(&mut w.env[side][1], foam * fizz * size * 0.16);
+                let roll = Tune::new(150.0 + 170.0 * swell + 3200.0 * crash * crash, 0.6, rate);
+                let hiss = Tune::new(4600.0 - 2300.0 * (x / 6.0).clamp(0.0, 1.0), 0.6, rate);
+                let (f0, f1) = (&mut w.low[side], &mut w.foam[side]);
+                for s in sum.iter_mut() {
+                    let n = self.n.next();
+                    *s += f0.run(n, &roll).0 * a.next() + f1.run(n, &hiss).1 * b.next();
+                }
+                f0.settle();
+                f1.settle();
+            }
+        }
+        for ((out, sum), pan) in out.iter_mut().zip(&sum).zip(&mut pans) {
+            for (o, s) in out.iter_mut().zip(sum) {
+                *o += s * pan.next();
+            }
+        }
+    }
+
+    /// Adds a block of everything. `levels` are wind, rain, surf, leaves, height and surf's side.
+    fn mix(&mut self, levels: &[f32; 6], rate: f32, out: &mut [Buf; 2], send: &mut [Buf; 2]) {
+        let [wind, rain, surf, leaves, far, pan] = *levels;
+        if wind > 1e-3 {
+            self.wind(wind, leaves, rate, out);
+        }
+        // What comes from the ground.
+        let mut low = [[0.0f32; BLOCK]; 2];
+        if rain > 1e-3 {
+            self.rain(rain, rate, &mut low);
+        }
+        let [l, r] = &mut low;
+        run_pings(&mut self.drops, l, r);
+        if surf > 1e-3 {
+            self.surf(surf, pan, rate, &mut low);
+        }
+        let dull = Lp::coef(18_000.0 * 0.07f32.powf(far.clamp(0.0, 1.0)), rate);
+        for side in 0..2 {
+            for i in 0..BLOCK {
+                let x = self.dull[side].run(low[side][i], dull);
+                out[side][i] += x;
+                send[side][i] += x * 0.12;
+            }
+            self.dull[side].0 = settle(self.dull[side].0);
+        }
+    }
+}
+
+// ── The space around it ────────────────────────────────────────────────
+
+/// The highest sample rate the reverb's delays are sized for (higher ones only shorten it).
+const MAX_RATE: f32 = 192_000.0;
+/// Early echoes off the ground, slopes and trunks: (seconds, loudness) for each side.
+const ECHOES: [[(f32, f32); 4]; 2] = [
+    [(0.0113, 0.5), (0.0231, 0.4), (0.0379, 0.32), (0.0533, 0.24)],
+    [(0.0137, 0.5), (0.0197, 0.4), (0.0413, 0.32), (0.0599, 0.24)],
+];
+/// The late reverb's delays, seconds, unrelated so that no pitch rings.
+const DELAYS: [f32; 8] = [0.0312, 0.0370, 0.0428, 0.0500, 0.0565, 0.0648, 0.0739, 0.0831];
+/// How long it takes to die away (by 60 dB), seconds: open country with hills, not a hall.
+const REVERB_TIME: f32 = 1.5;
+
+/// A light outdoor reverb: a few separate echoes, then a soft tail (eight delays feeding each
+/// other).
+struct Reverb {
+    early: [Vec<f32>; 2],
+    early_at: usize,
+    taps: [[(usize, f32); 4]; 2],
+    lines: [Vec<f32>; 8],
+    at: [usize; 8],
+    len: [usize; 8],
+    keep: [f32; 8],
+    damp: [Lp; 8],
+    damp_coef: f32,
+    cut: [Lp; 2],
+    cut_coef: f32,
+    /// Blocks since anything was heard in it; it rests once it has emptied.
+    quiet: u32,
+    rest_after: u32,
+}
+
+impl Reverb {
+    fn new(rate: f32) -> Self {
+        let room = |secs: f32| vec![0.0; (secs * MAX_RATE) as usize + 2 * BLOCK];
+        let mut s = Self {
+            early: [room(0.06), room(0.06)],
+            early_at: 0,
+            taps: [[(0, 0.0); 4]; 2],
+            lines: DELAYS.map(room),
+            at: [0; 8],
+            len: [BLOCK; 8],
+            keep: [0.0; 8],
+            damp: [Lp::default(); 8],
+            damp_coef: 0.0,
+            cut: [Lp::default(); 2],
+            cut_coef: 0.0,
+            quiet: 0,
+            rest_after: 0,
+        };
+        s.set_rate(rate);
+        s
+    }
+
+    fn set_rate(&mut self, rate: f32) {
+        let r = rate.min(MAX_RATE);
+        self.clear();
+        self.taps = ECHOES.map(|side| side.map(|(secs, g)| ((secs * r) as usize, g)));
+        for k in 0..8 {
+            // Never shorter than a block, so a block can be read before it's written.
+            self.len[k] = ((DELAYS[k] * r) as usize).max(BLOCK);
+            self.at[k] = 0;
+            self.keep[k] = 10f32.powf(-3.0 * self.len[k] as f32 / r / REVERB_TIME);
+        }
+        self.damp_coef = Lp::coef(3800.0, rate);
+        self.cut_coef = Lp::coef(140.0, rate);
+        self.rest_after = (0.15 * rate / BLOCK as f32) as u32;
+    }
+
+    fn clear(&mut self) {
+        self.early.iter_mut().chain(&mut self.lines).for_each(|b| b.fill(0.0));
+        self.damp = [Lp::default(); 8];
+        self.cut = [Lp::default(); 2];
+        self.quiet = u32::MAX;
+    }
+
+    /// Adds the echoes of `send` to `out`.
+    fn run(&mut self, send: &mut [Buf; 2], out: &mut [Buf; 2]) {
+        let loudest = |b: &[Buf; 2]| b.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        if loudest(send) > 1e-6 {
+            self.quiet = 0;
+        } else if self.quiet > self.rest_after {
+            return;
+        }
+        // The deepest lows stay dry, or thunder would turn to mud.
+        for (b, lp) in send.iter_mut().zip(&mut self.cut) {
+            for x in b.iter_mut() {
+                *x -= lp.run(*x, self.cut_coef);
+            }
+            lp.0 = settle(lp.0);
+        }
+        let mut wet = [[0.0f32; BLOCK]; 2];
+        let size = self.early[0].len();
+        for i in 0..BLOCK {
+            let at = (self.early_at + i) % size;
+            self.early[0][at] = send[0][i];
+            self.early[1][at] = send[1][i];
+        }
+        for side in 0..2 {
+            for (k, &(delay, g)) in self.taps[side].iter().enumerate() {
+                // Every other echo comes from across.
+                let from = &self.early[(side + k) % 2];
+                let mut at = (self.early_at + size - delay) % size;
+                for w in wet[side].iter_mut() {
+                    *w += from[at] * g;
+                    at += 1;
+                    if at == size {
+                        at = 0;
+                    }
+                }
+            }
+        }
+        self.early_at = (self.early_at + BLOCK) % size;
+
+        let mut d = [[0.0f32; BLOCK]; 8];
+        for (k, d) in d.iter_mut().enumerate() {
+            let (line, mut at) = (&self.lines[k][..self.len[k]], self.at[k]);
+            for x in d.iter_mut() {
+                *x = line[at];
+                at += 1;
+                if at == line.len() {
+                    at = 0;
+                }
+            }
+        }
+        for k in 0..8 {
+            let g = if k < 4 { 0.42 } else { -0.42 };
+            for (w, x) in wet[k % 2].iter_mut().zip(&d[k]) {
+                *w += x * g;
+            }
+        }
+        // Mix the lines into each other without gaining or losing anything (a Hadamard matrix).
+        for step in [1, 2, 4] {
+            for k in (0..8).filter(|k| k & step == 0) {
+                let (a, b) = d.split_at_mut(k + step);
+                for (x, y) in a[k].iter_mut().zip(b[0].iter_mut()) {
+                    (*x, *y) = (*x + *y, *x - *y);
+                }
+            }
+        }
+        for (k, d) in d.iter().enumerate() {
+            let line = &mut self.lines[k][..self.len[k]];
+            let (g, lp) = (self.keep[k] * 0.353_553_4, &mut self.damp[k]);
+            // It's fed by the later echoes' source, so it builds up behind them.
+            let input = &send[k % 2];
+            let mut at = self.at[k];
+            for (x, s) in d.iter().zip(input) {
+                line[at] = settle(lp.run(x * g + s * 0.5, self.damp_coef));
+                at += 1;
+                if at == line.len() {
+                    at = 0;
+                }
+            }
+            lp.0 = settle(lp.0);
+            self.at[k] = at;
+        }
+        self.quiet = if loudest(&wet) > 1e-6 { 0 } else { self.quiet.saturating_add(1) };
+        for (o, w) in out.iter_mut().flatten().zip(wet.iter().flatten()) {
+            *o += w;
+        }
+    }
+}
+
+// ── The limiter ────────────────────────────────────────────────────────
+
+/// Peaks below this pass untouched.
+const KNEE: f32 = 0.55;
+/// None ever gets past this.
+const CEILING: f32 = 0.97;
+
+/// How much to turn a peak down: not at all below the knee, then ever more, so that louder
+/// always stays louder but never reaches the ceiling.
+fn duck(peak: f32) -> f32 {
+    if peak <= KNEE {
+        1.0
+    } else {
+        let room = CEILING - KNEE;
+        (KNEE + room * (1.0 - (-(peak - KNEE) / room).exp())) / peak
+    }
+}
+
+/// Turns both sides down together ahead of a peak and eases back after it. Unlike clipping, it
+/// changes the loudness for a moment rather than the shape of the wave. It works two blocks
+/// behind (3 ms) to see peaks coming.
+struct Limiter {
+    held: [[Buf; 2]; 2],
+    need: [f32; 2],
+    gain: f32,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Self { held: [[[0.0; BLOCK]; 2]; 2], need: [1.0; 2], gain: 1.0 }
+    }
+
+    fn run(&mut self, io: &mut [Buf; 2], rate: f32) {
+        let peak = io.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        let coming = duck(peak);
+        let [now, next] = self.need;
+        // By the end of this block: low enough for it and the next, halfway for the one after,
+        // otherwise back up over a fifth of a second.
+        let ease = self.gain + (1.0 - self.gain) * (BLOCK as f32 / (0.2 * rate)).min(1.0);
+        let target = ease.min(now).min(next).min(0.5 * (self.gain + coming).max(2.0 * coming));
+        let mut g = Ramp::to(&mut self.gain, target);
+        let [mut out, after] = self.held;
+        self.held = [after, *io];
+        self.need = [next, coming];
+        for i in 0..BLOCK {
+            let g = g.next();
+            out[0][i] *= g;
+            out[1][i] *= g;
+        }
+        *io = out;
+    }
+}
+
+// ── All of it ──────────────────────────────────────────────────────────
+
+/// Most one-shot sounds playing at once, and most of those that are calls (a crowd calling at
+/// once could otherwise take every voice). Past that, a new sound takes the quietest one's place.
+const MAX_VOICES: usize = 24;
+const MAX_CALLS: usize = 8;
+/// Room for stolen voices still fading out.
+const MAX_FADING: usize = 8;
+
+pub struct Synth {
+    rate: f32,
+    seeds: Noise,
+    levels: Arc<Levels>,
+    events: Receiver<SoundEvent>,
+    voices: Vec<Voice>,
+    /// Smoothed copies of the levels (master first), so nothing jumps when they change.
+    smooth: [f32; 7],
+    ambience: Ambience,
+    reverb: Reverb,
+    /// Takes out what's too low to hear, which would only eat headroom.
+    sub: [Lp; 2],
+    limiter: Limiter,
+    /// The block being played, and how much of it has been.
+    out: [Buf; 2],
+    played: usize,
+}
+
+impl Synth {
+    pub fn new(rate: f32, levels: Arc<Levels>, events: Receiver<SoundEvent>) -> Self {
+        Self {
+            rate,
+            seeds: Noise(0x2468_ace1),
+            levels,
+            events,
+            voices: Vec::with_capacity(MAX_VOICES + MAX_FADING),
+            smooth: [0.0; 7],
+            ambience: Ambience::new(),
+            reverb: Reverb::new(rate),
+            sub: [Lp::default(); 2],
+            limiter: Limiter::new(),
+            out: [[0.0; BLOCK]; 2],
+            played: BLOCK,
+        }
+    }
+
+    /// Changes the sample rate, to suit a device.
+    pub fn set_rate(&mut self, rate: f32) {
+        if rate != self.rate {
+            self.rate = rate;
+            self.reverb.set_rate(rate);
+        }
+    }
+
+    /// Starts a sound, in the place of the quietest if there are too many, unless it's quieter.
+    fn start(&mut self, e: &SoundEvent) {
+        let seed = (self.seeds.unit() * u32::MAX as f32) as u32;
+        let new = Voice::new(e, seed, self.rate);
+        let playing = |v: &&mut Voice| !v.stolen;
+        let calls = self.voices.iter().filter(|v| !v.stolen && v.sfx == Sfx::Call).count();
+        let all = self.voices.iter().filter(|v| !v.stolen).count();
+        let crowd = e.sfx == Sfx::Call && calls >= MAX_CALLS;
+        if crowd || all >= MAX_VOICES {
+            let quietest = self
+                .voices
+                .iter_mut()
+                .filter(playing)
+                .filter(|v| !crowd || v.sfx == Sfx::Call)
+                .min_by(|a, b| a.loudness().total_cmp(&b.loudness()));
+            match quietest {
+                Some(v) if v.loudness() < new.loudness() => v.stolen = true,
+                _ => return,
+            }
+        }
+        // Never grows past the room set aside: this is the audio thread.
+        if self.voices.len() < self.voices.capacity() {
+            self.voices.push(new);
+        }
+    }
+
+    /// Works out the next block into `out`.
+    fn block(&mut self) {
+        while let Ok(e) = self.events.try_recv() {
+            self.start(&e);
+        }
+        let rate = self.rate;
+        let l = &self.levels;
+        let target = [&l.master, &l.wind, &l.rain, &l.surf, &l.leaves, &l.far, &l.surf_pan].map(load);
+        let before = self.smooth[0];
+        let step = 1.0 - (-(BLOCK as f32) / (0.052 * rate)).exp();
+        for (s, t) in self.smooth.iter_mut().zip(target) {
+            *s += (t - *s) * step;
+            // Land on the target rather than creeping towards it forever.
+            if (t - *s).abs() < 1e-5 {
+                *s = t;
+            }
+        }
+        let [master, ambience @ ..] = self.smooth;
+        let mut out = [[0.0; BLOCK]; 2];
+        if before.max(master) > 0.0 {
+            let mut send = [[0.0; BLOCK]; 2];
+            self.ambience.mix(&ambience, rate, &mut out, &mut send);
+            self.voices.retain_mut(|v| v.mix(rate, &mut out, &mut send));
+            self.reverb.run(&mut send, &mut out);
+            let sub = Lp::coef(24.0, rate);
+            for (out, lp) in out.iter_mut().zip(&mut self.sub) {
+                let mut from = before;
+                let mut g = Ramp::to(&mut from, master);
+                for x in out.iter_mut() {
+                    *x = (*x - lp.run(*x, sub)) * g.next();
+                }
+                lp.0 = settle(lp.0);
+            }
+        } else {
+            // Muted: sounds pass unheard, and leave no echoes to come back to.
+            let dt = BLOCK as f32 / rate;
+            self.voices.retain_mut(|v| {
+                v.t += dt;
+                v.t < v.length()
+            });
+            if self.reverb.quiet != u32::MAX {
+                self.reverb.clear();
+                self.sub = [Lp::default(); 2];
+                self.ambience.drops = [Ping::default(); 24];
+                self.ambience.dull = [Lp::default(); 2];
+            }
+        }
+        self.limiter.run(&mut out, rate);
+        self.out = out;
+        self.played = 0;
+    }
+
+    /// Fills interleaved frames of `channels` channels (stereo in the first two).
+    pub fn render(&mut self, out: &mut [f32], channels: usize) {
+        let channels = channels.max(1);
+        for frame in out.chunks_mut(channels) {
+            if self.played == BLOCK {
+                self.block();
+            }
+            let (l, r) = (self.out[0][self.played], self.out[1][self.played]);
+            self.played += 1;
+            match frame {
+                [one] => *one = (l + r) * 0.5,
+                [a, b, rest @ ..] => {
+                    (*a, *b) = (l, r);
+                    rest.fill(0.0);
+                }
+                [] => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, SyncSender};
+
+    const ALL: [Sfx; 15] = [
+        Sfx::Bite,
+        Sfx::Kill,
+        Sfx::Birth,
+        Sfx::Record,
+        Sfx::Splash,
+        Sfx::Bubbles,
+        Sfx::Thunder { near: true },
+        Sfx::Thunder { near: false },
+        Sfx::Impact,
+        Sfx::Call,
+        Sfx::Blessing,
+        Sfx::Ascend,
+        Sfx::Whoosh,
+        Sfx::Explosion,
+        Sfx::Rumble,
+    ];
+
+    fn event(sfx: Sfx) -> SoundEvent {
+        SoundEvent { sfx, gain: 1.0, pan: 0.0, dist: 0.0, pitch: 1.0, voice: [0.5; 4] }
+    }
+
+    /// A synth at these levels (master, wind, rain, surf), and what sends it sounds.
+    fn synth(rate: f32, levels: [f32; 4]) -> (Synth, SyncSender<SoundEvent>) {
+        let lv = Arc::new(Levels::default());
+        for (a, v) in [&lv.master, &lv.wind, &lv.rain, &lv.surf].into_iter().zip(levels) {
+            store(a, v);
+        }
+        store(&lv.leaves, 0.6);
+        let (tx, rx) = mpsc::sync_channel(256);
+        (Synth::new(rate, lv, rx), tx)
+    }
+
+    fn play(s: &mut Synth, seconds: f32) -> Vec<f32> {
+        let mut out = vec![0.0; (s.rate * seconds) as usize * 2];
+        // An odd size, so that it doesn't line up with the synth's blocks.
+        for chunk in out.chunks_mut(1000) {
+            s.render(chunk, 2);
+        }
+        out
+    }
+
+    fn peak(out: &[f32]) -> f32 {
+        assert!(out.iter().all(|x| x.is_finite()), "not a number");
+        out.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn everything_at_once_stays_finite_and_never_clips() {
+        let (mut s, tx) = synth(48_000.0, [1.0; 4]);
+        for gain in [1.0, 4.0] {
+            for sfx in ALL {
+                tx.send(SoundEvent { gain, pan: 0.3, ..event(sfx) }).unwrap();
+            }
+        }
+        let out = play(&mut s, 10.0);
+        assert!(peak(&out) <= CEILING + 1e-4, "peak {}", peak(&out));
+        let rms = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
+        assert!(rms > 0.02, "should be audible: rms {rms}");
+    }
+
+    #[test]
+    fn nonsense_in_does_not_break_the_sound() {
+        let (mut s, tx) = synth(48_000.0, [f32::NAN, 1.0, f32::INFINITY, 0.5]);
+        for sfx in ALL {
+            tx.send(SoundEvent { sfx, gain: f32::NAN, pan: f32::INFINITY, dist: f32::NAN, pitch: 0.0, voice: [f32::NAN; 4] }).unwrap();
+            tx.send(SoundEvent { sfx, gain: 1.0, pan: -9.0, dist: 1e9, pitch: 1e9, voice: [7.0, -3.0, 9.0, 1.0] }).unwrap();
+        }
+        peak(&play(&mut s, 1.0));
+        store(&s.levels.master, 1.0);
+        assert!(peak(&play(&mut s, 1.0)) > 0.01);
+    }
+
+    #[test]
+    fn each_sound_makes_a_sound() {
+        for sfx in ALL {
+            let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0]);
+            play(&mut s, 0.5);
+            tx.send(event(sfx)).unwrap();
+            let p = peak(&play(&mut s, 1.5));
+            assert!(p > 0.05, "{sfx:?} is too quiet: peak {p}");
+        }
+        for k in 1..4 {
+            let mut lv = [1.0, 0.0, 0.0, 0.0];
+            lv[k] = 1.0;
+            let p = peak(&play(&mut synth(48_000.0, lv).0, 12.0));
+            assert!(p > 0.01, "ambience {k} is silent: peak {p}");
+        }
+    }
+
+    #[test]
+    fn muting_silences_everything_and_leaves_no_echo() {
+        let (mut s, tx) = synth(48_000.0, [0.0, 1.0, 1.0, 1.0]);
+        tx.send(event(Sfx::Kill)).unwrap();
+        assert_eq!(peak(&play(&mut s, 2.0)), 0.0);
+        // Muted in the middle of things: down smoothly, then nothing at all.
+        store(&s.levels.master, 1.0);
+        tx.send(event(Sfx::Thunder { near: true })).unwrap();
+        assert!(peak(&play(&mut s, 1.0)) > 0.1);
+        store(&s.levels.master, 0.0);
+        play(&mut s, 1.0);
+        assert_eq!(peak(&play(&mut s, 1.0)), 0.0);
+        // Back on once it's all over: what was playing is gone.
+        for a in [&s.levels.wind, &s.levels.rain, &s.levels.surf] {
+            store(a, 0.0);
+        }
+        play(&mut s, 9.0);
+        store(&s.levels.master, 1.0);
+        let p = peak(&play(&mut s, 1.0));
+        assert!(p < 1e-3, "an echo from before: {p}");
+    }
+
+    #[test]
+    fn every_sound_dies_away_to_true_silence() {
+        for sfx in ALL {
+            let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0]);
+            tx.send(event(sfx)).unwrap();
+            play(&mut s, 13.0);
+            assert!(s.voices.is_empty());
+            // The reverb has come to rest rather than working on ever smaller numbers.
+            assert!(s.reverb.quiet > s.reverb.rest_after, "{sfx:?} still echoing");
+            let p = peak(&play(&mut s, 0.5));
+            assert!(p < 1e-6, "{sfx:?} left {p}");
+        }
+    }
+
+    #[test]
+    fn tones_start_and_end_without_a_click() {
+        // Smooth sounds only: noise jumps about by nature.
+        for (sfx, most) in [(Sfx::Birth, 0.06), (Sfx::Record, 0.06), (Sfx::Blessing, 0.12), (Sfx::Bubbles, 0.06)] {
+            let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0]);
+            play(&mut s, 0.5);
+            tx.send(event(sfx)).unwrap();
+            let out = play(&mut s, 5.0);
+            let step = out.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(step < most, "{sfx:?} jumps by {step}");
+        }
+        // Nor does turning the volume right down in the middle of one.
+        let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0]);
+        play(&mut s, 0.5);
+        tx.send(event(Sfx::Blessing)).unwrap();
+        play(&mut s, 1.5);
+        store(&s.levels.master, 0.0);
+        let out = play(&mut s, 0.5);
+        assert!(out.windows(3).all(|w| (w[2] - w[0]).abs() < 0.12));
+    }
+
+    #[test]
+    fn a_louder_sound_takes_the_quietest_ones_place() {
+        let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0]);
+        for k in 0..MAX_VOICES {
+            tx.send(SoundEvent { gain: 0.2 + 0.01 * k as f32, ..event(Sfx::Blessing) }).unwrap();
+        }
+        play(&mut s, 0.01);
+        let quietest = |s: &Synth| s.voices.iter().filter(|v| !v.stolen).map(|v| v.gain).fold(9.0, f32::min);
+        tx.send(SoundEvent { gain: 0.1, ..event(Sfx::Impact) }).unwrap();
+        play(&mut s, 0.01);
+        assert_eq!((s.voices.len(), quietest(&s)), (MAX_VOICES, 0.2), "a quieter one is left out");
+        tx.send(SoundEvent { gain: 1.0, ..event(Sfx::Impact) }).unwrap();
+        play(&mut s, 0.02);
+        assert_eq!((s.voices.len(), quietest(&s)), (MAX_VOICES, 0.2 + 0.01));
+        // However many come at once, there's never more than there was room for.
+        let room = s.voices.capacity();
+        for k in 0..200 {
+            tx.send(SoundEvent { gain: 1.0 + 0.01 * k as f32, ..event(if k % 2 == 0 { Sfx::Call } else { Sfx::Bite }) }).unwrap();
+        }
+        play(&mut s, 0.002);
+        assert_eq!(s.voices.capacity(), room);
+        let calls = s.voices.iter().filter(|v| !v.stolen && v.sfx == Sfx::Call).count();
+        assert!(calls <= MAX_CALLS && s.voices.iter().filter(|v| !v.stolen).count() <= MAX_VOICES);
+    }
+
+    #[test]
+    fn far_sounds_lose_their_highs_and_echo_more() {
+        // Brightness (how much it changes from sample to sample for its loudness), and the share
+        // of its energy that comes after the sound itself has ended.
+        let hear = |dist: f32| {
+            let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0]);
+            play(&mut s, 0.5);
+            tx.send(SoundEvent { dist, ..event(Sfx::Bite) }).unwrap();
+            let out = play(&mut s, 2.0);
+            let power = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>();
+            let change: Vec<f32> = out.windows(3).map(|w| w[2] - w[0]).collect();
+            (power(&change) / power(&out), power(&out[(0.35 * 96_000.0) as usize..]) / power(&out))
+        };
+        let (near, far) = (hear(3.0), hear(150.0));
+        assert!(far.0 < near.0 * 0.6, "brightness {} near, {} far", near.0, far.0);
+        assert!(far.1 > near.1 * 3.0, "echo {} near, {} far", near.1, far.1);
+    }
+
+    #[test]
+    fn plays_at_any_rate_and_number_of_channels() {
+        for rate in [8_000.0, 44_100.0, 96_000.0, 192_000.0, 384_000.0] {
+            for channels in [1usize, 2, 6] {
+                let (mut s, tx) = synth(48_000.0, [1.0; 4]);
+                s.set_rate(rate);
+                for sfx in ALL {
+                    tx.send(event(sfx)).unwrap();
+                }
+                let mut out = vec![9.0; rate as usize / 2 * channels];
+                for c in out.chunks_mut(441 * channels) {
+                    s.render(c, channels);
+                }
+                let p = peak(&out);
+                assert!((0.05..=1.0).contains(&p), "{rate} Hz, {channels} channels: peak {p}");
+                assert!(channels < 3 || out.chunks(channels).all(|f| f[2..].iter().all(|x| *x == 0.0)));
+            }
+        }
+    }
+
+    /// Loudness in LUFS (ITU-R BS.1770 K-weighting, 48 kHz coefficients), over the whole buffer.
+    fn lufs(out: &[f32]) -> f32 {
+        let mut ms = 0.0f64;
+        for ch in 0..2 {
+            let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0, 0.0, 0.0);
+            let (mut u1, mut u2, mut z1, mut z2) = (0.0f64, 0.0, 0.0, 0.0);
+            let mut sum = 0.0;
+            let mut n = 0;
+            for f in out.chunks(2) {
+                let x = f[ch] as f64;
+                let y = 1.53512485958697 * x - 2.69169618940638 * x1 + 1.19839281085285 * x2
+                    + 1.69065929318241 * y1
+                    - 0.73248077421585 * y2;
+                x2 = x1;
+                x1 = x;
+                y2 = y1;
+                y1 = y;
+                let z = y - 2.0 * u1 + u2 + 1.99004745483398 * z1 - 0.99007225036621 * z2;
+                u2 = u1;
+                u1 = y;
+                z2 = z1;
+                z1 = z;
+                sum += z * z;
+                n += 1;
+            }
+            ms += sum / n.max(1) as f64;
+        }
+        (-0.691 + 10.0 * ms.max(1e-12).log10()) as f32
+    }
+
+    /// How loud a sound is over `seconds`, on average over a few of it, as no two are the same.
+    /// The master volume is up before it starts: measured while that fades in, short sounds seem
+    /// quieter than they are.
+    fn loudness(e: SoundEvent, seconds: f32) -> f32 {
+        let one = |skip| {
+            let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0]);
+            for _ in 0..skip {
+                s.seeds.next();
+            }
+            play(&mut s, 0.5);
+            tx.send(e).unwrap();
+            lufs(&play(&mut s, seconds))
+        };
+        (0..6).map(one).sum::<f32>() / 6.0
+    }
+
+    #[test]
+    fn voices_vary_without_any_being_much_louder() {
+        let mut levels = Vec::new();
+        for voice in [[0.0; 4], [1.0; 4], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 1.0, 0.0], [0.5, 0.2, 0.8, 0.1], [0.2, 0.9, 0.1, 0.6]] {
+            for pitch in [0.66, 1.0, 1.5] {
+                let l = loudness(SoundEvent { pitch, voice, ..event(Sfx::Call) }, 0.4);
+                println!("voice {voice:?} pitch {pitch}: {l:.1} LUFS");
+                levels.push(l);
+            }
+        }
+        let (lo, hi) = levels.iter().fold((f32::MAX, f32::MIN), |(a, b), &l| (a.min(l), b.max(l)));
+        assert!(hi - lo < 12.0 && hi < -12.0, "calls range {lo:.1}..{hi:.1} LUFS");
+    }
+
+    #[test]
+    fn the_mix_is_balanced() {
+        // (what, target LUFS, measured LUFS)
+        let mut all = Vec::new();
+        for (k, (name, target)) in [("wind", -22.0), ("rain", -27.0), ("surf", -24.0)].into_iter().enumerate() {
+            let mut lv = [1.0, 0.0, 0.0, 0.0];
+            lv[k + 1] = 1.0;
+            let mut s = synth(48_000.0, lv).0;
+            // Skip the first second while it fades in, then take in several gusts and waves.
+            play(&mut s, 1.0);
+            all.push((name.to_string(), target, lufs(&play(&mut s, 40.0))));
+        }
+        for (sfx, target) in [
+            (Sfx::Thunder { near: true }, -12.0),
+            (Sfx::Thunder { near: false }, -18.0),
+            (Sfx::Impact, -16.0),
+            (Sfx::Kill, -16.0),
+            (Sfx::Bite, -20.0),
+            (Sfx::Splash, -20.0),
+            (Sfx::Birth, -22.0),
+            (Sfx::Record, -24.0),
+            (Sfx::Bubbles, -26.0),
+            (Sfx::Call, -20.0),
+            (Sfx::Blessing, -18.0),
+            (Sfx::Ascend, -20.0),
+            (Sfx::Whoosh, -18.0),
+            (Sfx::Explosion, -10.0),
+            (Sfx::Rumble, -13.0),
+        ] {
+            // Over the sound itself (the first two seconds of long ones).
+            let e = event(sfx);
+            let seconds = Voice::new(&e, 1, 48_000.0).length().min(2.0);
+            all.push((format!("{sfx:?}"), target, loudness(e, seconds)));
+        }
+        let mut worst = 0.0f32;
+        for (name, target, got) in all {
+            println!("{name:>24}: {got:6.1} LUFS (target {target:5.1}, off by {:+5.1} dB)", got - target);
+            worst = worst.max((got - target).abs());
+        }
+        assert!(worst < 1.5, "a sound is {worst:.1} dB off its target loudness");
+    }
+}
