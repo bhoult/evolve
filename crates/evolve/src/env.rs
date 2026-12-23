@@ -88,6 +88,8 @@ pub struct GraphicsSettings {
     pub soft_shadows: bool,
     /// Flecks of foam riding the streams (flow.rs).
     pub flow: bool,
+    /// Blades of grass on the ground near the camera (grass.rs).
+    pub grass: bool,
     /// Ground tinted by its level of detail (scene.rs): green, yellow, orange and red as the
     /// stride doubles. For checking what the camera gets at full detail.
     pub lod_tint: bool,
@@ -104,6 +106,7 @@ impl Default for GraphicsSettings {
             shadows: ShadowQuality::High,
             soft_shadows: true,
             flow: true,
+            grass: true,
             lod_tint: false,
         }
     }
@@ -233,6 +236,8 @@ impl Plugin for EnvPlugin {
     fn build(&self, app: &mut App) {
         load_shader_library!(app, "shaders/env.wgsl");
         load_shader_library!(app, "shaders/heights.wgsl");
+        load_shader_library!(app, "shaders/ground.wgsl");
+        embedded_asset!(app, "shaders/grass.wgsl");
         embedded_asset!(app, "shaders/sky.wgsl");
         embedded_asset!(app, "shaders/water.wgsl");
         embedded_asset!(app, "shaders/terrain.wgsl");

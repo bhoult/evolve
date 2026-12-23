@@ -8,6 +8,7 @@ mod director;
 mod env;
 mod flow;
 mod genome_view;
+mod grass;
 mod help;
 mod load_view;
 mod miracles;
@@ -327,7 +328,7 @@ fn main() -> AppExit {
             audio::AudioPlugin,
             recording::RecordingPlugin,
         ))
-        .add_plugins((miracles::MiraclesPlugin, observatory::ObservatoryPlugin, flow::FlowPlugin, settings::SettingsPlugin))
+        .add_plugins((miracles::MiraclesPlugin, observatory::ObservatoryPlugin, flow::FlowPlugin, grass::GrassPlugin, settings::SettingsPlugin))
         .add_systems(PreUpdate, refresh_snapshot)
         .add_systems(Update, (auto_screenshot, load_after))
         .add_systems(Last, log_slow_frames);
