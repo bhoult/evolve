@@ -212,6 +212,8 @@ struct Miracle {
     /// The light its fire throws on the smoke around it, and how far that reaches, m.
     glow: Vec3,
     reach: f32,
+    /// A smite's lightning: the bolt from the ground up, then its branches.
+    bolt: Vec<Vec<Vec3>>,
 }
 
 /// Something in the air, or a flame. The colors are linear, with alpha.
@@ -376,6 +378,41 @@ impl Miracles {
     fn outward(&mut self) -> Vec3 {
         let a = self.range(0.0, std::f32::consts::TAU);
         Vec3::new(a.cos(), 0.0, a.sin())
+    }
+
+    /// A bolt of lightning onto `foot` out of the sky, with branches: each a jagged line, starting
+    /// at the ground (or where it forks) with bends the finer the lower they are, so it holds up
+    /// from close by as well as from across the island.
+    fn bolt(&mut self, foot: Vec3) -> Vec<Vec<Vec3>> {
+        let top = foot + Vec3::new(self.range(-60.0, 60.0), 500.0, self.range(-60.0, 60.0));
+        let mut main = vec![foot];
+        self.jag(foot, top, foot, &mut main);
+        let mut all = vec![main];
+        for k in 0..7 {
+            let main = &all[0];
+            let height = 7.0 * 1.75f32.powi(k);
+            let i = main.iter().position(|p| p.y - foot.y > height).unwrap_or(main.len() - 1);
+            let from = main[i];
+            let away = self.outward() * self.range(0.4, 1.0) * height * 0.7;
+            let to = from + away - Vec3::Y * height * self.range(0.3, 0.65);
+            let mut branch = vec![from];
+            self.jag(from, to, foot, &mut branch);
+            all.push(branch);
+        }
+        all
+    }
+
+    /// Adds the way from `a` to `b`, bent and bent again.
+    fn jag(&mut self, a: Vec3, b: Vec3, foot: Vec3, out: &mut Vec<Vec3>) {
+        let long = a.distance(b);
+        let mid = (a + b) * 0.5;
+        if long < 0.35 + 0.09 * mid.distance(foot) {
+            out.push(b);
+            return;
+        }
+        let bend = Vec3::new(self.range(-1.0, 1.0), self.range(-0.5, 0.5), self.range(-1.0, 1.0)) * long * 0.17;
+        self.jag(a, mid + bend, foot, out);
+        self.jag(mid + bend, b, foot, out);
     }
 
     /// A random direction, at least `min_up` upward (0 level, 1 straight up).
@@ -700,6 +737,7 @@ fn watch(
         if kind == Kind::Smite {
             lightning.write(CallLightning { at });
         }
+        let bolt = if kind == Kind::Smite { st.bolt(at) } else { Vec::new() };
         if matches!(kind, Kind::Impact | Kind::Landfall) {
             // The ground jolts the eye, less the farther it is.
             let d = eye.translation.distance(at);
@@ -713,7 +751,7 @@ fn watch(
                 ))
                 .id()
         });
-        st.miracles.push(Miracle { kind, subject: h.subject, at, size: h.strength.max(0.3), t0: now, owed: [0.0; 3], burst: false, light, glow: Vec3::ZERO, reach: 1.0 });
+        st.miracles.push(Miracle { kind, subject: h.subject, at, size: h.strength.max(0.3), t0: now, owed: [0.0; 3], burst: false, light, glow: Vec3::ZERO, reach: 1.0, bolt });
     }
 }
 
@@ -725,16 +763,19 @@ fn scripted(
     snap: Res<Snap>,
     link: Res<crate::SimLink>,
     mut tools: ResMut<ToolState>,
+    mut done: Local<bool>,
 ) {
     let Some((kind, lead)) = &args.miracle else {
         return;
     };
-    if frames.0 + lead != args.frames {
+    // (Late, if a slow machine has nothing selected yet.)
+    if *done || frames.0 + lead < args.frames {
         return;
     }
     let Some(id) = snap.0.selected.as_ref().map(|c| c.id) else {
         return;
     };
+    *done = true;
     let near = |dx: f32| {
         snap.0.creatures.iter().find(|c| c.id == id).and_then(|c| c.parts.first()).map(|p| {
             let at = Vec3::from_array(p.pos) + Vec3::new(dx, 0.0, 0.0);
@@ -1648,8 +1689,18 @@ fn draw(
                 buf.ring(foot, r, 1.0 + 0.2 * r, Vec4::new(2.2, 2.4, 2.9, 0.7 * a), 0.0, &ground_at);
                 (e, (1.0 - age).max(0.0) * 2.0, Vec3::new(2.2, 2.4, 2.9), 200.0)
             }
-            // The bolt is the lightning's own; here, its flash and the glow of the fire.
+            // The bolt, in a few flickering strokes, its flash and the glow of the fire. (The sky
+            // lighting up is weather_fx.rs's.)
             Kind::Smite => {
+                let stroke = |at: f32, a: f32, fade: f32| if age < at { 0.0 } else { a * (-(age - at) / fade).exp() };
+                let bright = stroke(0.0, 1.0, 0.07) + stroke(0.1, 0.7, 0.05) + stroke(0.21, 0.85, 0.1);
+                if bright > 0.01 {
+                    for (k, line) in m.bolt.iter().enumerate() {
+                        let share = if k == 0 { 1.0 } else { 0.45 };
+                        buf.lightning(line, 0.9 * share, 0.012 * share, Vec4::new(0.9, 1.3, 3.0, 0.5 * bright * share));
+                        buf.lightning(line, 0.09 * share, 0.0022 * share, Vec4::new(9.0, 10.0, 13.0, bright.min(1.0)));
+                    }
+                }
                 let burn = (1.0 - age / (m.kind.length() - 0.9)).clamp(0.0, 1.0).sqrt();
                 let (r, a) = spread(0.5, m.size * 4.0 + 4.0);
                 buf.ring(foot, r, 1.0 + 0.3 * r, Vec4::new(2.4, 2.2, 2.0, 0.6 * a), 0.0, &ground_at);
@@ -1857,6 +1908,21 @@ impl Buf {
             }
         }
         self.grid(start, ROWS + 1, 2);
+    }
+
+    /// A jagged line of light, `wide` (half) but never thinner than `least` of its distance.
+    fn lightning(&mut self, line: &[Vec3], wide: f32, least: f32, color: Vec4) {
+        let start = self.positions.len() as u32;
+        for (i, &p) in line.iter().enumerate() {
+            let along = line[(i + 1).min(line.len() - 1)] - line[i.saturating_sub(1)];
+            let to_cam = self.origin - p;
+            let w = wide.max(least * to_cam.length());
+            let side = along.cross(to_cam).normalize_or(Vec3::X) * w;
+            for x in [-1.0, 1.0] {
+                self.vertex(p + side * x, color, [x, 0.0], [Look::Shaft as i32 as f32 + 0.5, 0.0, 0.0, w], Vec3::ZERO);
+            }
+        }
+        self.grid(start, line.len() as u32, 2);
     }
 
     /// A ring lying over the ground around `at`, its front `r` out and `wide` across. `dust` is how

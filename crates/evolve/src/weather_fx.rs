@@ -283,7 +283,8 @@ fn lightning(
         if let Some(c) = called {
             bottom = c.at;
             top = bottom + Vec3::new(s.rng.range(-25.0, 25.0), 600.0, s.rng.range(-25.0, 25.0));
-            width = (bottom.distance(cam_pos) * 0.004).clamp(0.35, 2.0);
+            // The bolt itself is drawn by miracles.rs, fine enough to be seen from close by.
+            width = 0.0;
             s.flash_scale = if settings.lightning { 1.0 } else { 0.0 };
         }
         // Built around the camera so it sorts after the water.
