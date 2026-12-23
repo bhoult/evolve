@@ -238,6 +238,7 @@ impl Plugin for EnvPlugin {
         embedded_asset!(app, "shaders/terrain.wgsl");
         embedded_asset!(app, "shaders/tree.wgsl");
         embedded_asset!(app, "shaders/rain.wgsl");
+        embedded_asset!(app, "shaders/skin.wgsl");
         app.init_resource::<Env>()
             .init_resource::<VisualOverride>()
             .add_systems(PreStartup, (create_env_buffer, init_settings))
