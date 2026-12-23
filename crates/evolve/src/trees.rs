@@ -7,16 +7,28 @@
 //! needs sorting. They are shaded by the crown they sit on, not each its own way, so a crown reads
 //! as one soft mass, and the shade inside and under it is worked out once here and kept in the
 //! vertex colors.
+//!
+//! Each plant is grown at three levels of detail (`Detail`), from the same random numbers so that
+//! they are the same plant: from close by every spray of leaves is several leaves, from far off
+//! there are fewer and larger sprays. `refit` swaps them as the camera moves, which is what keeps
+//! both the picture and the shadows of a forest cheap.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, Buffer};
 use bevy::shader::ShaderRef;
 
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 
+use evolve_sim::forest::FALLEN_FOR;
+use evolve_sim::sim::TICKS_PER_SECOND;
+use evolve_sim::snapshot::{FruitView, Snapshot, TreeView};
+use evolve_sim::terrain::Terrain;
+
+use crate::camera::MainCamera;
 use crate::env::{EnvGpu, shader};
 use crate::sync::{PlantLook, PlantOf};
 
@@ -53,15 +65,17 @@ pub type TreeMaterial = ExtendedMaterial<StandardMaterial, TreeExt>;
 
 #[derive(Resource)]
 struct TreeAssets {
-    meshes: Vec<Handle<Mesh>>,
+    /// `plant_meshes` at each `Detail`.
+    meshes: [Vec<Handle<Mesh>>; 3],
     material: Handle<TreeMaterial>,
 }
 
 impl Plugin for TreesPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(MaterialPlugin::<TreeMaterial>::default())
+        app.insert_resource(HungFruit::new())
+            .add_plugins(MaterialPlugin::<TreeMaterial>::default())
             .add_systems(Startup, setup)
-            .add_systems(PostUpdate, dress_plants);
+            .add_systems(PostUpdate, (dress_plants, refit).chain());
     }
 }
 
@@ -71,7 +85,7 @@ fn setup(
     mut materials: ResMut<Assets<TreeMaterial>>,
     gpu: Res<EnvGpu>,
 ) {
-    let handles = plant_meshes().into_iter().map(|m| meshes.add(m)).collect();
+    let handles = DETAILS.map(|d| plant_meshes(d).into_iter().map(|m| meshes.add(m)).collect());
     let material = materials.add(ExtendedMaterial {
         base: StandardMaterial {
             base_color: Color::WHITE,
@@ -95,20 +109,53 @@ const VARIANTS: usize = 3;
 const SHAPES: [TreeShape; 3] = [TreeShape::Conifer, TreeShape::Broadleaf, TreeShape::Poplar];
 const BUSHES: usize = 4;
 
+/// How finely a plant is drawn, by how large it is on the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Detail {
+    Near,
+    Mid,
+    Far,
+}
+
+const DETAILS: [Detail; 3] = [Detail::Near, Detail::Mid, Detail::Far];
+
+/// Which detail suits a plant `away` m from the camera, drawn at `scale` (its height is 0.9 of
+/// it). It keeps the one it has a little past where it would change, so a camera swaying on the
+/// line doesn't have it flicker.
+fn detail_at(away: f32, scale: f32, bush: bool, had: Option<Detail>) -> Detail {
+    // In plant sizes: a full-grown tree is Near within 40 m or so and Far beyond 150.
+    let (near, far) = if bush { (12.0, 65.0) } else { (3.6, 13.0) };
+    let away = away / scale.max(1e-3);
+    let near = if had == Some(Detail::Near) { near * 1.1 } else { near };
+    let far = if had == Some(Detail::Far) { far * 0.9 } else { far };
+    if away < near {
+        Detail::Near
+    } else if away < far {
+        Detail::Mid
+    } else {
+        Detail::Far
+    }
+}
+
 /// Every plant mesh: `VARIANTS` of each of `SHAPES`, then `BUSHES`.
-fn plant_meshes() -> Vec<Mesh> {
+fn plant_meshes(detail: Detail) -> Vec<Mesh> {
     let mut out = Vec::new();
     for shape in SHAPES {
         for v in 0..VARIANTS {
             out.push(match shape {
-                TreeShape::Conifer => conifer(v),
-                TreeShape::Broadleaf => broadleaf(v),
-                TreeShape::Poplar => poplar(v),
+                TreeShape::Conifer => conifer(v, detail),
+                TreeShape::Broadleaf => broadleaf(v, detail),
+                TreeShape::Poplar => poplar(v, detail),
             });
         }
     }
     let (pink, cream, yellow) = ([0.95, 0.70, 0.82], [0.96, 0.93, 0.80], [0.96, 0.80, 0.30]);
-    out.extend([shrub(1, pink), tuft(2, cream), shrub(3, cream), tuft(4, yellow)]);
+    out.extend([
+        shrub(1, pink, detail),
+        tuft(2, cream, detail),
+        shrub(3, cream, detail),
+        tuft(4, yellow, detail),
+    ]);
     out
 }
 
@@ -130,20 +177,201 @@ pub fn tree_shape(id: u64) -> TreeShape {
     SHAPES[pick(id) % SHAPES.len()]
 }
 
-fn dress_plants(mut commands: Commands, added: Query<(Entity, &PlantOf, &PlantLook), Added<PlantOf>>, assets: Res<TreeAssets>) {
-    let _cost = crate::FrameCost::start("dress_plants");
-    for (e, p, look) in &added {
-        let n = pick(p.0);
-        let mesh = if *look == PlantLook::Grass {
-            SHAPES.len() * VARIANTS + n % BUSHES
-        } else {
-            (n % SHAPES.len()) * VARIANTS + n / SHAPES.len() % VARIANTS
+/// Where a tree is drawn. The simulation leaves standing trees at the height they had when the
+/// ground wears away or heals under them, by meters in an old world, so the trunk is drawn as
+/// much longer or shorter as it takes to stand on the ground, with the crown (and the fruit in
+/// it) left where the simulation has them.
+///
+/// A tree that died topples over about three seconds, away from where its id points, about the
+/// foot of its trunk, and comes to rest on the lie of the land. At the end of its time it sinks
+/// away. `tick` is the world's.
+pub fn tree_transform(t: &TreeView, ground: &Terrain, tick: u64) -> Transform {
+    let floor = |p: Vec3| ground.height_at(p.x, p.z);
+    let pos = Vec3::from_array(t.pos);
+    let foot = pos.with_y(floor(pos));
+    let longer = (pos.y - foot.y).clamp(-0.3 * t.height, 0.3 * t.height);
+    let tall = t.height + longer;
+    let wide = t.height / 0.9;
+    let base = foot - Vec3::Y * 0.1;
+    let scale = Vec3::new(wide, tall / 0.9, wide);
+    if t.fallen <= 0.0 {
+        return Transform::from_translation(base + Vec3::Y * 0.5 * tall).with_scale(scale);
+    }
+    // The simulation counts whole seconds; between them the ticks do.
+    let fallen = (t.fallen - 1.0).max(0.0) + (tick % TICKS_PER_SECOND) as f32 / TICKS_PER_SECOND as f32;
+    let fall = (fallen / 3.0).clamp(0.0, 1.0);
+    let turn = (t.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32 * 0.001;
+    let axis = Vec3::new(turn.cos(), 0.0, turn.sin());
+    // It lies on its crown, whose middle is held a little off the ground.
+    let out = 0.6 * tall;
+    let rise = floor(foot + axis.cross(Vec3::Y) * out) + 0.12 * tall - base.y;
+    let lying = std::f32::consts::FRAC_PI_2 - rise.atan2(out);
+    let rot = Quat::from_axis_angle(axis, fall * fall * lying);
+    let sunk = ((fallen - FALLEN_FOR + 8.0) / 8.0).clamp(0.0, 1.0);
+    let base = base - Vec3::Y * sunk * sunk * 0.5 * tall;
+    Transform::from_translation(base + rot * (Vec3::Y * 0.5 * tall)).with_rotation(rot).with_scale(scale)
+}
+
+/// How far out a tree's leaves reach at each height, in mesh units: from its lowest leaves (the
+/// first number) up to its top.
+struct Reach(f32, [f32; 12]);
+
+impl Reach {
+    fn of(tree: &Mesh) -> Self {
+        let (Some(VertexAttributeValues::Float32x3(at)), Some(VertexAttributeValues::Float32x4(colors))) =
+            (tree.attribute(Mesh::ATTRIBUTE_POSITION), tree.attribute(Mesh::ATTRIBUTE_COLOR))
+        else {
+            return Self(-0.45, [0.0; 12]);
         };
-        let mesh = assets.meshes[mesh].clone();
+        let leaves: Vec<Vec3> = at.iter().zip(colors).filter(|(_, c)| c[3] > 0.5).map(|(p, _)| Vec3::from(*p)).collect();
+        let low = leaves.iter().map(|p| p.y).fold(0.45, f32::min);
+        let mut out = [0.0; 12];
+        for (k, reach) in out.iter_mut().enumerate() {
+            let band = low + (0.45 - low) * k as f32 / 11.0;
+            let mut near: Vec<f32> = leaves.iter().filter(|p| (p.y - band).abs() < 0.045).map(|p| p.xz().length()).collect();
+            near.sort_by(f32::total_cmp);
+            // Among the outer leaves, not at the tip of the longest.
+            *reach = near.get(near.len() * 7 / 10).copied().unwrap_or(0.0);
+        }
+        Self(low, out)
+    }
+
+    fn at(&self, y: f32) -> f32 {
+        let k = ((y - self.0) / (0.45 - self.0) * 11.0).clamp(0.0, 10.999);
+        let i = k as usize;
+        self.1[i] + (self.1[i + 1] - self.1[i]) * k.fract()
+    }
+}
+
+/// Where hanging fruit is drawn. The simulation hangs it as if every crown were as wide as a
+/// broadleaf's from low down to near the top, which left it in mid-air beside poplars and the
+/// tops of conifers; what would hang outside the leaves is drawn at the edge of them.
+#[derive(Resource)]
+pub struct HungFruit {
+    /// Of each tree mesh.
+    reach: Vec<Reach>,
+    /// Where each piece hangs in the simulation, and where it is drawn.
+    places: HashMap<u64, ([f32; 3], [f32; 3])>,
+}
+
+impl HungFruit {
+    fn new() -> Self {
+        let trees = SHAPES.len() * VARIANTS;
+        Self {
+            reach: plant_meshes(Detail::Far).iter().take(trees).map(Reach::of).collect(),
+            places: HashMap::new(),
+        }
+    }
+
+    /// Where to draw a piece of hanging fruit. Worked out once for each.
+    pub fn place(&mut self, f: &FruitView, snap: &Snapshot) -> [f32; 3] {
+        if let Some((hangs, drawn)) = self.places.get(&f.id)
+            && *hangs == f.pos
+        {
+            return *drawn;
+        }
+        let drawn = self.in_leaves(f.pos, snap).unwrap_or(f.pos);
+        self.places.insert(f.id, (f.pos, drawn));
+        drawn
+    }
+
+    /// Forgets the fruit that's gone.
+    pub fn retain(&mut self, alive: impl Fn(&u64) -> bool) {
+        self.places.retain(|id, _| alive(id));
+    }
+
+    fn in_leaves(&self, pos: [f32; 3], snap: &Snapshot) -> Option<[f32; 3]> {
+        let pos = Vec3::from_array(pos);
+        let off = |t: &TreeView| (pos.xz() - Vec3::from_array(t.pos).xz()).length() / t.height;
+        // The snapshot doesn't say whose fruit it is: the nearest tree's, for its size.
+        let tree = snap
+            .trees
+            .iter()
+            .filter(|t| t.fallen <= 0.0 && off(t) < 0.36 && (0.2..0.9).contains(&((pos.y - t.pos[1]) / t.height)))
+            .min_by(|a, b| off(a).total_cmp(&off(b)))?;
+        let on = tree_transform(tree, &snap.terrain, snap.tick);
+        let reach = &self.reach[tree_mesh(tree.id)];
+        let mut at = (pos - on.translation) / on.scale;
+        at.y = at.y.max(reach.0 + 0.05);
+        let out = at.xz().length();
+        let within = (reach.at(at.y) / out.max(1e-3)).min(1.0);
+        Some((on.translation + Vec3::new(at.x * within, at.y, at.z * within) * on.scale).to_array())
+    }
+}
+
+/// Which of `plant_meshes` the tree with this id is drawn with.
+fn tree_mesh(id: u64) -> usize {
+    let n = pick(id);
+    (n % SHAPES.len()) * VARIANTS + n / SHAPES.len() % VARIANTS
+}
+
+/// The mesh a plant wears: its place among `plant_meshes`, and the detail.
+#[derive(Component)]
+struct Dressed {
+    mesh: usize,
+    detail: Detail,
+}
+
+impl Dressed {
+    fn bush(&self) -> bool {
+        self.mesh >= SHAPES.len() * VARIANTS
+    }
+}
+
+fn dress_plants(
+    mut commands: Commands,
+    added: Query<(Entity, &PlantOf, &PlantLook, &Transform), Added<PlantOf>>,
+    camera: Single<&Transform, With<MainCamera>>,
+    assets: Res<TreeAssets>,
+) {
+    let _cost = crate::FrameCost::start("dress_plants");
+    for (e, p, look, at) in &added {
+        let bush = *look == PlantLook::Grass;
+        let mesh = if bush { SHAPES.len() * VARIANTS + pick(p.0) % BUSHES } else { tree_mesh(p.0) };
+        let detail = if SWAPS {
+            detail_at(camera.translation.distance(at.translation), at.scale.x, bush, None)
+        } else {
+            Detail::Mid
+        };
         commands
             .entity(e)
             .remove::<MeshMaterial3d<StandardMaterial>>()
-            .insert((Mesh3d(mesh), MeshMaterial3d(assets.material.clone())));
+            .insert((
+                Mesh3d(assets.meshes[detail as usize][mesh].clone()),
+                MeshMaterial3d(assets.material.clone()),
+                Dressed { mesh, detail },
+            ));
+    }
+}
+
+/// Whether plants change detail with distance. Not in builds with ray tracing: it copies every
+/// new mesh an entity wears to trace rays through (see raytracing.rs).
+const SWAPS: bool = !cfg!(feature = "raytracing");
+/// Most plants given another mesh in one frame: a camera cut changes thousands at once.
+const SWAPS_AT_ONCE: usize = 500;
+
+/// Gives plants the detail that suits how far off they are.
+fn refit(
+    mut plants: Query<(&Transform, &mut Dressed, &mut Mesh3d)>,
+    camera: Single<&Transform, With<MainCamera>>,
+    assets: Res<TreeAssets>,
+) {
+    if !SWAPS {
+        return;
+    }
+    let _cost = crate::FrameCost::start("refit_plants");
+    let mut left = SWAPS_AT_ONCE;
+    for (at, mut dressed, mut mesh) in &mut plants {
+        let away = camera.translation.distance(at.translation);
+        let detail = detail_at(away, at.scale.x, dressed.bush(), Some(dressed.detail));
+        if detail != dressed.detail {
+            dressed.detail = detail;
+            mesh.0 = assets.meshes[detail as usize][dressed.mesh].clone();
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+        }
     }
 }
 
@@ -226,6 +454,29 @@ impl Plant {
         self.at.len() as u32 - 1
     }
 
+    /// A trunk through `rings`, its foot spreading into roots, with an end to it below the
+    /// ground, for when it falls.
+    fn trunk(&mut self, rings: &[Ball], detail: Detail, color: Vec3, crown: &[Ball], rng: &mut Rng) {
+        let sides = [14, 8, 5][detail as usize];
+        let first = self.at.len();
+        // Below the ground, so a slope doesn't show the underside of it.
+        let (foot, r) = rings[0];
+        let mut all = vec![(foot - Vec3::Y * 0.045, r * 1.12)];
+        all.extend(rings);
+        self.limb(&all, sides, color, crown, rng);
+        for i in first..self.at.len() {
+            let low = ((-0.38 - self.at[i].y) / 0.07).clamp(0.0, 1.0);
+            let middle = all[(i - first) / sides as usize].0;
+            let out = self.at[i] - middle;
+            let a = out.z.atan2(out.x);
+            self.at[i] = middle + out * (1.0 + 0.16 * low * (a * 5.0 + r * 900.0).sin());
+        }
+        let end = self.vertex(foot - Vec3::Y * 0.045, -Vec3::Y, color * 0.5, false);
+        for k in 0..sides {
+            self.faces.extend([end, first as u32 + k, first as u32 + (k + 1) % sides]);
+        }
+    }
+
     /// A tapering limb through `rings` (middle and radius of each), shaded by the crown over it.
     fn limb(&mut self, rings: &[Ball], sides: u32, color: Vec3, crown: &[Ball], rng: &mut Rng) {
         let first = self.at.len() as u32;
@@ -253,7 +504,7 @@ impl Plant {
     fn core(&mut self, crown: &[Ball], detail: u32, color: Vec3, rng: &mut Rng) {
         for (i, &(c, r)) in crown.iter().enumerate() {
             let ball = Sphere::new(1.0).mesh().ico(detail).expect("few enough faces");
-            let Some(bevy::mesh::VertexAttributeValues::Float32x3(ds)) = ball.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            let Some(VertexAttributeValues::Float32x3(ds)) = ball.attribute(Mesh::ATTRIBUTE_POSITION) else {
                 continue;
             };
             let at: Vec<Vec3> = ds.iter().map(|d| c + Vec3::from(*d) * r * rng.range(0.84, 0.95)).collect();
@@ -278,7 +529,11 @@ impl Plant {
 
     /// Scatters `n` sprays of leaves, `size` long and wide, over the outside of a crown. `lean`
     /// is the way they point: up for a poplar, drooping for a broadleaf.
-    fn leaves(&mut self, crown: &[Ball], n: usize, size: Vec2, lean: f32, color: Vec3, rng: &mut Rng) {
+    ///
+    /// The nearer `detail` makes each spray a sprig of leaves; the farther keeps one in three,
+    /// larger.
+    #[allow(clippy::too_many_arguments)]
+    fn leaves(&mut self, crown: &[Ball], n: usize, size: Vec2, lean: f32, color: Vec3, detail: Detail, rng: &mut Rng) {
         let middle = crown.iter().map(|b| b.0 * b.1).sum::<Vec3>() / crown.iter().map(|b| b.1).sum::<f32>();
         let area: f32 = crown.iter().map(|b| b.1 * b.1).sum();
         let mut left = n;
@@ -306,6 +561,15 @@ impl Plant {
             let hue = rng.range(-1.0, 1.0);
             let c = color * Vec3::new(1.0 + 0.12 * hue, 1.0 + 0.03 * hue, 1.0 - 0.1 * hue);
             let c = c * (0.16 + 0.9 * light) * rng.range(0.88, 1.12);
+            match detail {
+                Detail::Near => {
+                    self.sprig(p, long, wide * 2.0, normal, c, &mut Rng(left as u64 + 7000));
+                    continue;
+                }
+                Detail::Far if !left.is_multiple_of(3) => continue,
+                _ => {}
+            }
+            let (long, wide) = if detail == Detail::Far { (long * 1.6, wide * 1.6) } else { (long, wide) };
             let sag = out * size.y * 0.2;
             let v = [
                 self.vertex(p - long * 0.45, normal, c * 0.72, true),
@@ -317,10 +581,64 @@ impl Plant {
         }
     }
 
-    /// A small flat flower facing `out`.
-    fn flower(&mut self, at: Vec3, out: Vec3, r: f32, color: Vec3) {
+    /// A spray of leaves seen from close by: pairs of leaves along a twig and one at its end,
+    /// about filling the one large leaf it is drawn as from farther off (`long` and `wide`, its
+    /// whole length and width).
+    fn sprig(&mut self, p: Vec3, long: Vec3, wide: Vec3, normal: Vec3, color: Vec3, rng: &mut Rng) {
+        let out = long.cross(wide).normalize_or(normal);
+        let out = if out.dot(normal) < 0.0 { -out } else { out };
+        let (length, across) = (long.length(), wide.length());
+        let (ahead, side) = (long / length, wide / across);
+        // Where on the twig each leaf grows (0 at its foot), which way it turns, its length.
+        for (at, turn, l) in [(0.0, 0.95, 0.5), (0.08, -0.95, 0.5), (0.34, 0.75, 0.5), (0.4, -0.75, 0.5), (0.5, 0.0, 0.56)] {
+            let turn: f32 = turn + rng.range(-0.25, 0.25);
+            let l = l * length * rng.range(0.85, 1.15);
+            let lift = rng.range(-0.25, 0.35);
+            let along = (ahead * turn.cos() + side * turn.sin() + out * lift).normalize();
+            let edge = out.cross(along).normalize_or(side);
+            let half = edge * across * 0.27 * rng.range(0.85, 1.15);
+            let foot = p + long * (at - 0.45) + out * rng.range(-0.1, 0.1) * across;
+            let face = normal + edge * rng.range(-0.18, 0.18) * normal.length();
+            let c = color * rng.range(0.88, 1.12);
+            let fold = out * across * 0.05;
+            let mut put = |t: f32, w: f32, bright: f32| {
+                let droop = out * (-0.12 * t * t * l);
+                self.vertex(foot + along * l * t + half * w + fold * w.abs() + droop, face + edge * w * 0.12, c * bright, true)
+            };
+            let v = [
+                put(0.0, 0.0, 0.74),
+                put(0.32, -1.0, 0.94),
+                put(0.70, -0.72, 1.04),
+                put(1.0, 0.0, 1.16),
+                put(0.70, 0.72, 1.04),
+                put(0.32, 1.0, 0.94),
+            ];
+            // Wound to face outward, like the large leaves.
+            for k in 1..5 {
+                self.faces.extend([v[0], v[k], v[k + 1]]);
+            }
+        }
+    }
+
+    /// A small flat flower facing `out`: five petals round a yellow eye, or a plain square from
+    /// farther off.
+    fn flower(&mut self, at: Vec3, out: Vec3, r: f32, color: Vec3, detail: Detail) {
         let u = out.any_orthonormal_vector();
         let w = out.cross(u);
+        if detail == Detail::Near {
+            let up = out + Vec3::Y * 0.5;
+            let eye = self.vertex(at, up, lin([0.93, 0.66, 0.16]), false);
+            for k in 0..5 {
+                let toward = |a: f32| {
+                    let a = (k as f32 + a) * TAU / 5.0;
+                    u * a.cos() + w * a.sin()
+                };
+                let v = [(-0.36, 0.75, 0.9), (-0.16, 1.2, 1.0), (0.16, 1.2, 1.0), (0.36, 0.75, 0.9)]
+                    .map(|(a, far, bright)| self.vertex(at + (toward(a) * far + out * far * 0.2) * r, up, color * bright, false));
+                self.faces.extend([eye, v[0], v[1], eye, v[1], v[2], eye, v[2], v[3]]);
+            }
+            return;
+        }
         let v = [u, w, -u, -w].map(|d| self.vertex(at + d * r, out + Vec3::Y * 0.5, color, false));
         self.faces.extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
     }
@@ -347,7 +665,7 @@ impl Plant {
 }
 
 /// Drooping boughs in rings up a straight trunk, each ring shorter than the one below.
-fn conifer(variant: usize) -> Mesh {
+fn conifer(variant: usize, detail: Detail) -> Mesh {
     let mut rng = Rng(100 + variant as u64);
     let green = lin([[0.19, 0.38, 0.20], [0.18, 0.36, 0.23], [0.24, 0.39, 0.18]][variant % 3]);
     let mut plant = Plant::default();
@@ -357,7 +675,7 @@ fn conifer(variant: usize) -> Mesh {
         (Vec3::new(0.0, 0.0, 0.0), 0.02),
     ];
     let shade = [(Vec3::new(0.0, -0.12, 0.0), 0.2)];
-    plant.limb(&trunk, 7, lin([0.36, 0.26, 0.18]), &shade, &mut rng);
+    plant.trunk(&trunk, detail, lin([0.36, 0.26, 0.18]), &shade, &mut Rng(150 + variant as u64));
     // The dark inside, so there's no seeing through between the boughs.
     let dark = green * 0.3;
     let first = plant.at.len() as u32;
@@ -408,6 +726,35 @@ fn conifer(variant: usize) -> Mesh {
                 let c = color * light * Vec3::new(1.0 + 0.12 * s, 1.0, 1.0);
                 plant.vertex(out * r * s + side * w * half + Vec3::Y * (y + fall), normal, c, true)
             };
+            if detail == Detail::Near {
+                // A frond of twigs, as wide as the plain bough.
+                const TWIGS: usize = 6;
+                let width = |s: f32| ((s - 0.02) / 0.4).min(1.0) * ((1.0 - s) / 0.55).min(1.0).powf(0.8);
+                let step = |k: usize| 0.08 + 0.92 * k as f32 / TWIGS as f32;
+                let bright = |s: f32| 0.3 + 0.75 * s;
+                let ridge: [u32; TWIGS + 1] = std::array::from_fn(|k| place(step(k), 0.0, bright(step(k)) + 0.08));
+                let mut faces = Vec::new();
+                for side in [1.0, -1.0] {
+                    let mut notch = place(step(0), 0.0, bright(0.0));
+                    for k in 0..TWIGS {
+                        let (s, next) = (step(k), step(k + 1));
+                        let tip_at = (s + 0.21).min(1.02);
+                        let tip = place(tip_at, side * (width(s + 0.08) * 1.12), bright(tip_at) + 0.18);
+                        let after = if k + 1 == TWIGS { ridge[TWIGS] } else { place(next, side * width(next) * 0.62, bright(next) - 0.06) };
+                        for [a, b, c] in [[ridge[k], notch, after], [ridge[k], after, ridge[k + 1]], [notch, tip, after]] {
+                            faces.extend(if side > 0.0 { [a, b, c] } else { [a, c, b] });
+                        }
+                        notch = after;
+                    }
+                }
+                plant.faces.extend(faces);
+                continue;
+            }
+            if detail == Detail::Far {
+                let v = [0, 1, 4, 7].map(|k| outline[k]).map(|(s, w, light)| place(s, w, light));
+                plant.faces.extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
+                continue;
+            }
             let ridge = place(0.55, 0.0, 0.9);
             let edge = outline.map(|(s, w, light)| place(s, w, light));
             for i in 0..8 {
@@ -419,7 +766,7 @@ fn conifer(variant: usize) -> Mesh {
 }
 
 /// A crown of billowing balls of leaves on a trunk that forks into them.
-fn broadleaf(variant: usize) -> Mesh {
+fn broadleaf(variant: usize, detail: Detail) -> Mesh {
     let mut rng = Rng(200 + variant as u64);
     let green = lin([[0.32, 0.51, 0.19], [0.37, 0.52, 0.19], [0.28, 0.48, 0.20]][variant % 3]);
     // Round, spreading and flat-topped, and tall.
@@ -445,19 +792,19 @@ fn broadleaf(variant: usize) -> Mesh {
         (fork, 0.029),
         (Vec3::new(0.0, 0.08, 0.0), 0.014),
     ];
-    plant.limb(&trunk, 8, bark, &crown, &mut rng);
+    plant.trunk(&trunk, detail, bark, &crown, &mut Rng(250 + variant as u64));
     for k in [1, 3, 5] {
         let to = crown[k].0;
         let knee = fork.lerp(to, 0.5) + Vec3::Y * -0.015;
-        plant.limb(&[(fork - Vec3::Y * 0.02, 0.017), (knee, 0.013), (to, 0.006)], 5, bark, &crown, &mut rng);
+        plant.limb(&[(fork - Vec3::Y * 0.02, 0.017), (knee, 0.013), (to, 0.006)], if detail == Detail::Far { 3 } else { 5 }, bark, &crown, &mut Rng(260 + k as u64));
     }
-    plant.core(&crown, 1, green, &mut rng);
-    plant.leaves(&crown, 420, Vec2::new(0.080, 0.058), -0.35, green, &mut rng);
+    plant.core(&crown, (detail != Detail::Far) as u32, green, &mut Rng(270 + variant as u64));
+    plant.leaves(&crown, 420, Vec2::new(0.080, 0.058), -0.35, green, detail, &mut rng);
     plant.finish(0.324)
 }
 
 /// A tall, narrow crown with its leaves pointing up, on a pale trunk.
-fn poplar(variant: usize) -> Mesh {
+fn poplar(variant: usize, detail: Detail) -> Mesh {
     let mut rng = Rng(300 + variant as u64);
     let green = lin([[0.42, 0.54, 0.22], [0.38, 0.53, 0.23], [0.46, 0.54, 0.22]][variant % 3]);
     let mut crown: Vec<Ball> = Vec::new();
@@ -478,15 +825,15 @@ fn poplar(variant: usize) -> Mesh {
         (Vec3::new(0.0, -0.25, 0.0), 0.022),
         (Vec3::new(0.0, 0.05, 0.0), 0.012),
     ];
-    plant.limb(&trunk, 7, lin([0.56, 0.50, 0.41]), &crown, &mut rng);
-    plant.core(&crown, 1, green, &mut rng);
-    plant.leaves(&crown, 320, Vec2::new(0.070, 0.043), 1.1, green, &mut rng);
+    plant.trunk(&trunk, detail, lin([0.56, 0.50, 0.41]), &crown, &mut Rng(350 + variant as u64));
+    plant.core(&crown, (detail != Detail::Far) as u32, green, &mut Rng(370 + variant as u64));
+    plant.leaves(&crown, 320, Vec2::new(0.070, 0.043), 1.1, green, detail, &mut rng);
     plant.finish(0.18)
 }
 
 /// A low leafy bush with a few flowers. There are thousands of bushes and tufts: they get by on
 /// few vertices.
-fn shrub(seed: u64, flower: [f32; 3]) -> Mesh {
+fn shrub(seed: u64, flower: [f32; 3], detail: Detail) -> Mesh {
     let mut rng = Rng(400 + seed);
     let green = lin([0.25, 0.46, 0.17]);
     let mut crown: Vec<Ball> = vec![(Vec3::new(0.0, -0.17, 0.0), 0.21)];
@@ -495,20 +842,20 @@ fn shrub(seed: u64, flower: [f32; 3]) -> Mesh {
         crown.push((Vec3::new(a.cos() * 0.15, rng.range(-0.31, -0.26), a.sin() * 0.15), rng.range(0.13, 0.16)));
     }
     let mut plant = Plant::default();
-    plant.core(&crown, 0, green, &mut rng);
-    plant.leaves(&crown, 42, Vec2::new(0.19, 0.13), 0.5, green, &mut rng);
+    plant.core(&crown, 0, green, &mut Rng(470 + seed));
+    plant.leaves(&crown, 42, Vec2::new(0.19, 0.13), 0.5, green, detail, &mut rng);
     for k in 0..6 {
         let a = k as f32 * 2.4;
         let up = rng.range(0.35, 1.2);
         let out = Vec3::new(a.cos(), up, a.sin()).normalize();
         let (c, r) = crown[0];
-        plant.flower(c + out * (r + 0.045), out, 0.036, lin(flower));
+        plant.flower(c + out * (r + 0.045), out, 0.036, lin(flower), detail);
     }
     plant.mesh()
 }
 
 /// A tuft of long arching blades with a few flower heads.
-fn tuft(seed: u64, flower: [f32; 3]) -> Mesh {
+fn tuft(seed: u64, flower: [f32; 3], detail: Detail) -> Mesh {
     let mut rng = Rng(400 + seed);
     let green = lin([0.23, 0.44, 0.15]);
     let mut plant = Plant::default();
@@ -526,19 +873,32 @@ fn tuft(seed: u64, flower: [f32; 3]) -> Mesh {
         let normal = Vec3::Y * 0.8 + out * 0.5;
         let c = green * rng.range(0.82, 1.18);
         let mid = foot + out * far * 0.4 + Vec3::Y * tall * 0.8;
+        let tip = foot + out * far + Vec3::Y * tall * rng.range(0.75, 1.0);
+        if detail == Detail::Far {
+            // One blade in two, as a plain spike.
+            if k % 2 == 0 {
+                let v = [
+                    plant.vertex(foot - half * 1.6, normal, c * 0.4, true),
+                    plant.vertex(tip, normal, c * 1.1, true),
+                    plant.vertex(foot + half * 1.6, normal, c * 0.4, true),
+                ];
+                plant.faces.extend(v);
+            }
+            continue;
+        }
         let v = [
             plant.vertex(foot - half * 0.8, normal, c * 0.32, true),
             plant.vertex(foot + half * 0.8, normal, c * 0.32, true),
             plant.vertex(mid - half, normal, c * 0.85, true),
             plant.vertex(mid + half, normal, c * 0.85, true),
-            plant.vertex(foot + out * far + Vec3::Y * tall * rng.range(0.75, 1.0), normal, c * 1.2, true),
+            plant.vertex(tip, normal, c * 1.2, true),
         ];
         plant.faces.extend([v[0], v[2], v[1], v[1], v[2], v[3], v[2], v[4], v[3]]);
     }
     for k in 0..4 {
         let a = k as f32 * 1.9 + 0.4;
         let at = Vec3::new(a.cos() * 0.1, rng.range(0.0, 0.09), a.sin() * 0.1);
-        plant.flower(at, Vec3::new(a.cos() * 0.5, 1.0, a.sin() * 0.5).normalize(), 0.036, lin(flower));
+        plant.flower(at, Vec3::new(a.cos() * 0.5, 1.0, a.sin() * 0.5).normalize(), 0.036, lin(flower), detail);
     }
     plant.mesh()
 }
@@ -546,7 +906,6 @@ fn tuft(seed: u64, flower: [f32; 3]) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::mesh::VertexAttributeValues;
 
     fn positions(m: &Mesh) -> Vec<Vec3> {
         match m.attribute(Mesh::ATTRIBUTE_POSITION) {
@@ -557,30 +916,96 @@ mod tests {
 
     #[test]
     fn plants_keep_to_their_outline_and_few_vertices() {
-        let meshes = plant_meshes();
-        assert_eq!(meshes.len(), SHAPES.len() * VARIANTS + BUSHES);
-        for (i, m) in meshes.iter().enumerate() {
-            let ps = positions(m);
-            println!("plant {i}: {} vertices, {} faces", ps.len(), m.indices().unwrap().len() / 3);
-            let reach = ps.iter().map(|p| p.xz().length()).fold(0.0, f32::max);
-            // As director.rs has them (`tree_parts`), in mesh units: 0.9 to a tree's height.
-            let (widest, most) = match SHAPES.get(i / VARIANTS) {
-                Some(TreeShape::Conifer) => (0.334, 1700),
-                Some(TreeShape::Broadleaf) => (0.325, 2200),
-                Some(TreeShape::Poplar) => (0.181, 1700),
-                None => (0.4, 250),
-            };
-            assert!(reach <= widest, "plant {i} reaches {reach}");
-            assert!(ps.len() <= most, "plant {i} has {} vertices", ps.len());
-            assert!(ps.iter().all(|p| p.is_finite() && p.y >= -0.52 && p.y <= 0.451), "plant {i} is out of its box");
-            assert!(m.indices().unwrap().iter().all(|k| k < ps.len()));
+        for detail in DETAILS {
+            let meshes = plant_meshes(detail);
+            assert_eq!(meshes.len(), SHAPES.len() * VARIANTS + BUSHES);
+            for (i, m) in meshes.iter().enumerate() {
+                let ps = positions(m);
+                println!("plant {i} {detail:?}: {} vertices, {} faces", ps.len(), m.indices().unwrap().len() / 3);
+                let reach = ps.iter().map(|p| p.xz().length()).fold(0.0, f32::max);
+                // As director.rs has them (`tree_parts`), in mesh units: 0.9 to a tree's height.
+                let (widest, most) = match SHAPES.get(i / VARIANTS) {
+                    Some(TreeShape::Conifer) => (0.334, [6500, 1700, 800]),
+                    Some(TreeShape::Broadleaf) => (0.325, [13500, 2250, 850]),
+                    Some(TreeShape::Poplar) => (0.181, [10500, 1700, 650]),
+                    None => (0.42, [1500, 250, 140]),
+                };
+                assert!(reach <= widest, "plant {i} {detail:?} reaches {reach}");
+                assert!(ps.len() <= most[detail as usize], "plant {i} {detail:?} has {} vertices", ps.len());
+                let boxed = |p: &Vec3| p.is_finite() && p.y >= -0.6 && p.y <= 0.451;
+                assert!(ps.iter().all(boxed), "plant {i} {detail:?} is out of its box");
+                assert!(m.indices().unwrap().iter().all(|k| k < ps.len()));
+            }
         }
     }
 
     #[test]
     fn plants_grow_the_same_every_run() {
-        for (a, b) in plant_meshes().iter().zip(&plant_meshes()) {
+        for (a, b) in plant_meshes(Detail::Mid).iter().zip(&plant_meshes(Detail::Mid)) {
             assert_eq!(positions(a), positions(b));
+        }
+    }
+
+    #[test]
+    fn detail_falls_with_distance_and_does_not_flicker() {
+        let mut had = None;
+        for away in [5.0, 60.0, 300.0] {
+            let d = detail_at(away, 11.0, false, had);
+            assert_eq!(d, DETAILS[[5.0, 60.0, 300.0].iter().position(|a| *a == away).unwrap()]);
+            had = Some(d);
+        }
+        // At either line, whichever it has stays.
+        for (away, both) in [(3.6 * 1.05, [Detail::Near, Detail::Mid]), (13.0 * 0.95, [Detail::Mid, Detail::Far])] {
+            for d in both {
+                assert_eq!(detail_at(away, 1.0, false, Some(d)), d);
+            }
+        }
+    }
+
+    #[test]
+    fn hanging_fruit_is_in_the_leaves() {
+        let params = evolve_sim::params::SimParams { seed: 2, ..Default::default() };
+        let sim = evolve_sim::sim::Sim::new(params);
+        let mut snap = Snapshot { terrain: std::sync::Arc::new(sim.terrain), ..Default::default() };
+        let y = snap.terrain.height_at(12.0, 30.0);
+        let mut hung = HungFruit::new();
+        for id in 0..12 {
+            snap.trees = vec![TreeView { id, pos: [12.0, y, 30.0], height: 10.0, fallen: 0.0 }];
+            // As the simulation hangs it: low and high, close in and far out.
+            for (r, up) in [(1.4, 3.5), (3.2, 3.5), (1.4, 8.0), (3.2, 8.0)] {
+                let f = FruitView { id: (id << 8) + (r * 10.0 + up) as u64, pos: [12.0 + r, y + up, 30.0], energy: 1.0, hanging: true };
+                let at = hung.place(&f, &snap);
+                assert!(at[0] >= 12.0 && at[0] <= f.pos[0] + 1e-3 && (at[1] - f.pos[1]).abs() < 1.8, "{:?} {at:?}", tree_shape(id));
+                if tree_shape(id) == TreeShape::Poplar {
+                    assert!(at[0] < 14.1, "{at:?} is beside the poplar");
+                }
+                assert_eq!(at, hung.place(&f, &snap));
+            }
+        }
+    }
+
+    #[test]
+    fn trees_stand_on_the_ground_and_fall_onto_it() {
+        let params = evolve_sim::params::SimParams { seed: 2, ..Default::default() };
+        let ground = evolve_sim::sim::Sim::new(params).terrain;
+        let foot = |t: &Transform| t.transform_point(Vec3::Y * -0.45);
+        let top = |t: &Transform| t.transform_point(Vec3::Y * 0.45);
+        let y = ground.height_at(12.0, 30.0);
+        for left_at in [0.0, 1.5, -1.0] {
+            let mut t = TreeView { id: 9, pos: [12.0, y + left_at, 30.0], height: 10.0, fallen: 0.0 };
+            let up = tree_transform(&t, &ground, 5);
+            assert!((foot(&up).y - (y - 0.1)).abs() < 1e-3);
+            assert!((top(&up).y - (y + left_at + 9.9)).abs() < 1e-3, "its top stays where it is");
+            // Nothing jumps as the whole seconds go by.
+            let mut was = top(&up);
+            for k in 60..300 {
+                t.fallen = (k / 60) as f32;
+                let now = tree_transform(&t, &ground, k);
+                assert!((foot(&now).y - (y - 0.1)).abs() < 1e-3);
+                assert!(top(&now).distance(was) < 0.35, "step {k}");
+                was = top(&now);
+            }
+            assert!((was.y - ground.height_at(was.x, was.z)).abs() < 5.0);
         }
     }
 }

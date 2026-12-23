@@ -11,10 +11,11 @@ use evolve_sim::body::PartShape;
 use evolve_sim::genome::hsv_to_rgb;
 use evolve_sim::sim::ObstacleShape;
 use evolve_sim::sim::PlantKind;
-use evolve_sim::snapshot::{CreatureView, FruitView, TreeView};
+use evolve_sim::snapshot::{CreatureView, FruitView};
 
 use crate::camera::MainCamera;
 use crate::skin::{self, Hide, Hides, SkinExt};
+use crate::trees::{HungFruit, tree_transform};
 use crate::{Interp, Snap};
 
 pub struct SyncPlugin;
@@ -553,22 +554,11 @@ fn plant_transform(pos: [f32; 3], energy: f32, max: f32, kind: PlantKind) -> Tra
     Transform::from_xyz(pos[0], pos[1] + 0.45 * s - 0.04, pos[2]).with_scale(Vec3::splat(s))
 }
 
-/// The tree meshes are 0.9 units tall, centered. A tree that died topples over about three
-/// seconds, away from where its id points, about the foot of its trunk.
-fn tree_transform(t: &TreeView) -> Transform {
-    let s = t.height / 0.9;
-    let base = Vec3::from_array(t.pos) - Vec3::Y * 0.1;
-    let fall = (t.fallen / 3.0).clamp(0.0, 1.0);
-    let toward = (t.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32 * 0.001;
-    let axis = Vec3::new(toward.cos(), 0.0, toward.sin());
-    let rot = Quat::from_axis_angle(axis, fall * fall * std::f32::consts::FRAC_PI_2 * 0.97);
-    Transform::from_translation(base + rot * (Vec3::Y * 0.45 * s)).with_rotation(rot).with_scale(Vec3::splat(s))
-}
-
-fn fruit_transform(f: &FruitView, full: f32) -> Transform {
+/// A piece of fruit lying at `pos`, or hanging there.
+fn fruit_transform(f: &FruitView, pos: [f32; 3], full: f32) -> Transform {
     let s = 0.16 + 0.2 * (f.energy / full.max(1e-3)).clamp(0.0, 1.0).sqrt();
     let lift = if f.hanging { 0.0 } else { 0.4 * s };
-    Transform::from_xyz(f.pos[0], f.pos[1] + lift, f.pos[2]).with_scale(Vec3::splat(s))
+    Transform::from_xyz(pos[0], pos[1] + lift, pos[2]).with_scale(Vec3::splat(s))
 }
 
 fn meat_transform(id: u64, pos: [f32; 3], energy: f32) -> Transform {
@@ -647,6 +637,7 @@ fn sync_trees(
     shared: Res<Shared3d>,
     mut mirror: ResMut<Mirror>,
     mut transforms: Query<&mut Transform>,
+    mut hung: ResMut<HungFruit>,
 ) {
     let snap = &snap.0;
     let mirror = &mut *mirror;
@@ -669,7 +660,7 @@ fn sync_trees(
     let mut alive = HashSet::with_capacity(snap.trees.len());
     for t in &snap.trees {
         alive.insert(t.id);
-        place(&mut mirror.trees, t.id, tree_transform(t), &mut |tf| {
+        place(&mut mirror.trees, t.id, tree_transform(t, &snap.terrain, snap.tick), &mut |tf| {
             commands
                 .spawn((Mesh3d(shared.plant.clone()), MeshMaterial3d(shared.plant_mat.clone()), tf, PlantOf(t.id), PlantLook::Tree))
                 .id()
@@ -689,13 +680,15 @@ fn sync_trees(
     let mut alive = HashSet::with_capacity(snap.fruit.len());
     for f in &snap.fruit {
         alive.insert(f.id);
-        place(&mut mirror.fruit, f.id, fruit_transform(f, full), &mut |tf| {
+        let pos = if f.hanging { hung.place(f, snap) } else { f.pos };
+        place(&mut mirror.fruit, f.id, fruit_transform(f, pos, full), &mut |tf| {
             commands
                 .spawn((Mesh3d(shared.fruit.clone()), MeshMaterial3d(shared.fruit_mat.clone()), tf, PlantOf(f.id)))
                 .id()
         });
     }
     gone(&mut mirror.fruit, &alive, &mut commands);
+    hung.retain(|id| alive.contains(id));
 }
 
 fn sync_obstacles(
