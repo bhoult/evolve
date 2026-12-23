@@ -220,7 +220,7 @@ fn stars(dir: vec3<f32>, points: bool) -> vec3<f32> {
     let r = hash3i(cell);
     let center = vec3<f32>(cell) + 0.25 + 0.5 * r;
     let dist = length(p - center);
-    let bright = select(0.0, pow(r.x, 4.0), r.y > 0.75 && points);
+    let bright = select(0.0, pow(r.x, 7.0), r.y > 0.80 && points);
     let star = bright * (1.0 - smoothstep(0.0, 0.25, dist));
     let tint = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(1.0, 0.9, 0.75), r.z);
     // A faint band of milky way.
@@ -352,8 +352,8 @@ fn clouds(origin: vec3<f32>, dir: vec3<f32>, octaves: i32, lit: bool) -> vec4<f3
     let silver = (pow(cs, 10.0) * through * 0.1 + pow(cs, 60.0) * (1.0 - 0.7 * solid) * 0.12) * (1.0 - 0.4 * warm);
     var col = env.sun_color.rgb * (0.02 + mix(0.20, 0.085, warm) * light + silver);
     let cm = max(dot(dir, env.moon.xyz), 0.0);
-    col += env.moon_color.rgb * (0.01 + 0.06 * by_day + 0.2 * pow(cm, 40.0) * through + 0.35 * pow(cm, 400.0) * through);
-    col += (env.ambient.rgb * 0.75 + env.zenith.rgb * 0.35) * (0.6 + 0.5 * top) * mix(1.0, 0.62, storm);
+    col += env.moon_color.rgb * (0.01 + 0.06 * by_day + pow(cm, 60.0) * (0.10 + 0.2 * through) + 0.5 * pow(cm, 900.0));
+    col += (env.ambient.rgb * 0.75 + env.zenith.rgb * 0.35) * (0.6 + 0.5 * top) * mix(1.0, 0.45, storm);
     col *= base;
     // Lightning lights the clouds from inside.
     let flash = env.ambient.w;
