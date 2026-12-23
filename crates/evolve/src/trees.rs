@@ -452,7 +452,7 @@ fn broadleaf(variant: usize) -> Mesh {
         plant.limb(&[(fork - Vec3::Y * 0.02, 0.017), (knee, 0.013), (to, 0.006)], 5, bark, &crown, &mut rng);
     }
     plant.core(&crown, 1, green, &mut rng);
-    plant.leaves(&crown, 720, Vec2::new(0.068, 0.050), -0.35, green, &mut rng);
+    plant.leaves(&crown, 420, Vec2::new(0.080, 0.058), -0.35, green, &mut rng);
     plant.finish(0.324)
 }
 
@@ -480,7 +480,7 @@ fn poplar(variant: usize) -> Mesh {
     ];
     plant.limb(&trunk, 7, lin([0.56, 0.50, 0.41]), &crown, &mut rng);
     plant.core(&crown, 1, green, &mut rng);
-    plant.leaves(&crown, 540, Vec2::new(0.060, 0.036), 1.1, green, &mut rng);
+    plant.leaves(&crown, 320, Vec2::new(0.070, 0.043), 1.1, green, &mut rng);
     plant.finish(0.18)
 }
 
@@ -510,7 +510,7 @@ fn shrub(seed: u64, flower: [f32; 3]) -> Mesh {
 /// A tuft of long arching blades with a few flower heads.
 fn tuft(seed: u64, flower: [f32; 3]) -> Mesh {
     let mut rng = Rng(400 + seed);
-    let green = lin([0.32, 0.50, 0.17]);
+    let green = lin([0.23, 0.44, 0.15]);
     let mut plant = Plant::default();
     const BLADES: usize = 34;
     for k in 0..BLADES {
@@ -520,9 +520,9 @@ fn tuft(seed: u64, flower: [f32; 3]) -> Mesh {
         // The outer blades lie lower and wider.
         let outer = (k as f32 / BLADES as f32).sqrt();
         let foot = out * 0.07 * outer + Vec3::Y * -0.45;
-        let tall = rng.range(0.38, 0.56) * (1.0 - 0.45 * outer);
-        let far = 0.06 + 0.24 * outer * rng.range(0.8, 1.1);
-        let half = side * rng.range(0.036, 0.050);
+        let tall = rng.range(0.38, 0.56) * (1.0 - 0.35 * outer);
+        let far = 0.08 + 0.25 * outer * rng.range(0.8, 1.1);
+        let half = side * rng.range(0.044, 0.060);
         let normal = Vec3::Y * 0.8 + out * 0.5;
         let c = green * rng.range(0.82, 1.18);
         let mid = foot + out * far * 0.4 + Vec3::Y * tall * 0.8;
@@ -566,8 +566,8 @@ mod tests {
             // As director.rs has them (`tree_parts`), in mesh units: 0.9 to a tree's height.
             let (widest, most) = match SHAPES.get(i / VARIANTS) {
                 Some(TreeShape::Conifer) => (0.334, 1700),
-                Some(TreeShape::Broadleaf) => (0.325, 3500),
-                Some(TreeShape::Poplar) => (0.181, 2600),
+                Some(TreeShape::Broadleaf) => (0.325, 2200),
+                Some(TreeShape::Poplar) => (0.181, 1700),
                 None => (0.4, 250),
             };
             assert!(reach <= widest, "plant {i} reaches {reach}");

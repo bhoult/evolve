@@ -68,8 +68,12 @@ fn vertex(vertex: Vertex) -> VertexOutput {
 #ifdef PREPASS_PIPELINE
     // This is the shadow pass. The crown casts from a little farther from the light than it is:
     // its shadow falls in the same place, but leaves don't speckle the ones right behind them.
-    let off_ground = smoothstep(0.02, 0.2, vertex.position.y + 0.45);
-    wp -= env.light.xyz * 0.05 * length(model[1].xyz) * off_ground;
+    // Not the foot of the trunk, which would come away from its shadow.
+    var back = smoothstep(0.02, 0.2, vertex.position.y + 0.45);
+#ifdef VERTEX_COLORS
+    back = max(back, vertex.color.a);
+#endif
+    wp -= env.light.xyz * 0.05 * length(model[1].xyz) * back;
 #endif
 #endif
 
@@ -130,11 +134,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
-    // Sunlight through the leaves: a little on the side away from the sun, more looking toward it.
+    // Sunlight through the leaves: a little on the side away from the sun, more round the thin
+    // edge of a crown seen against it. A low sun comes through other trees first, so it fades.
     let sun = env.sun.xyz;
     let away = clamp(0.5 - 0.5 * dot(n, sun), 0.0, 1.0);
     let toward = pow(clamp(dot(-pbr.V, sun), 0.0, 1.0), 5.0);
-    let through = leaf * (0.05 * away + 0.22 * toward) * smoothstep(-0.02, 0.1, sun.y);
+    let edge = 1.0 - clamp(dot(n, pbr.V), 0.0, 1.0);
+    let through = leaf * (0.02 * away + 0.1 * toward * edge * edge) * smoothstep(0.0, 0.3, sun.y);
     let glow = in.color.rgb * vec3<f32>(1.35, 1.2, 0.5) * env.sun_color.rgb * through;
     out.color = vec4<f32>(out.color.rgb + glow, 1.0);
     out.color = main_pass_post_lighting_processing(pbr, out.color);
