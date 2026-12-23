@@ -707,4 +707,135 @@ mod tests {
         let fallen = [TreeView { fallen: 1.0, ..t }];
         assert_eq!(out_of_leaves(&fallen, c, far), Vec3::ZERO);
     }
+
+    /// The camera's systems at work on a flat world, worked by hand.
+    struct Desk(App);
+
+    impl Desk {
+        fn new(cam: OrbitCam) -> Self {
+            let mut app = App::new();
+            app.insert_resource(Time::<()>::default())
+                .insert_resource(cam)
+                .insert_resource(Snap(std::sync::Arc::new(flat())))
+                .init_resource::<crate::env::Env>()
+                .init_resource::<ToolState>()
+                .init_resource::<EguiWantsInput>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<AccumulatedMouseMotion>()
+                .init_resource::<AccumulatedMouseScroll>()
+                .add_systems(Update, (mouse_control, key_control, move_camera, apply_camera).chain());
+            let mut window = Window::default();
+            window.resolution.set(SIZE.x, SIZE.y);
+            app.world_mut().spawn((window, PrimaryWindow));
+            let lens = Projection::Perspective(PerspectiveProjection { fov: FOV, ..default() });
+            app.world_mut().spawn((Transform::default(), lens, MainCamera));
+            let mut desk = Desk(app);
+            desk.frames(2);
+            desk
+        }
+
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                let w = self.0.world_mut();
+                w.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(33));
+                self.0.update();
+                let w = self.0.world_mut();
+                w.resource_mut::<ButtonInput<MouseButton>>().clear();
+                w.resource_mut::<ButtonInput<KeyCode>>().clear();
+                w.resource_mut::<AccumulatedMouseScroll>().delta = Vec2::ZERO;
+                w.resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+            }
+        }
+
+        fn point(&mut self, at: Vec2) {
+            let w = self.0.world_mut();
+            let mut q = w.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            q.single_mut(w).unwrap().set_cursor_position(Some(at));
+        }
+
+        fn tf(&mut self) -> Transform {
+            let w = self.0.world_mut();
+            *w.query_filtered::<&Transform, With<MainCamera>>().single(w).unwrap()
+        }
+
+        /// The ground seen at a pixel.
+        fn ground(&mut self, at: Vec2) -> Vec3 {
+            let tf = self.tf();
+            ground_hit(&flat(), tf.translation, tf.rotation * pointer_dir(at, SIZE, FOV), 1000.0).unwrap()
+        }
+
+        fn cam(&self) -> &OrbitCam {
+            self.0.world().resource::<OrbitCam>()
+        }
+    }
+
+    #[test]
+    fn the_mouse_and_keys_work_the_view() {
+        let mut desk = Desk::new(OrbitCam { distance: 60.0, ..default() });
+        let at = Vec2::new(1200.0, 600.0);
+        desk.point(at);
+        let spot = desk.ground(at);
+        // The wheel: nearer, over several frames, about the cursor.
+        desk.0.world_mut().resource_mut::<AccumulatedMouseScroll>().delta.y = 4.0;
+        desk.frames(1);
+        let d = desk.cam().distance;
+        assert!(d < 60.0 && d > 60.0 * NOTCH.powi(4) + 1.0, "it eases: {d}");
+        desk.frames(30);
+        assert!((desk.cam().distance - 60.0 * NOTCH.powi(4)).abs() < 0.05);
+        let seen = pixel(&desk.tf(), spot);
+        assert!(seen.distance(at) < 3.0, "from {at} to {seen}");
+        // Middle-drag: the ground comes along with the cursor.
+        desk.0.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Middle);
+        desk.frames(1);
+        let to = Vec2::new(700.0, 420.0);
+        for k in 1..=10 {
+            desk.point(at.lerp(to, k as f32 / 10.0));
+            desk.frames(1);
+        }
+        let seen = pixel(&desk.tf(), spot);
+        assert!(seen.distance(to) < 3.0, "dragged to {to}, seen at {seen}");
+        desk.0.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Middle);
+        desk.point(at);
+        desk.frames(5);
+        assert!(pixel(&desk.tf(), spot).distance(to) < 3.0, "let go, it stays");
+        // Right-drag turns it, and only while held.
+        let yaw = desk.cam().yaw;
+        desk.0.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+        desk.0.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(100.0, 0.0);
+        desk.frames(1);
+        assert!((desk.cam().yaw - (yaw - 0.5)).abs() < 1e-4);
+        desk.0.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+        desk.0.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(100.0, 0.0);
+        desk.frames(1);
+        assert!((desk.cam().yaw - (yaw - 0.5)).abs() < 1e-4);
+        // W: forward, letting go of the creature followed, and coasting to a stop.
+        desk.0.world_mut().resource_mut::<OrbitCam>().follow = true;
+        let (from, fwd) = (desk.cam().focus, ground_axes(desk.cam().yaw).0);
+        desk.0.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        desk.frames(20);
+        assert!(!desk.cam().follow);
+        desk.0.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyW);
+        desk.frames(30);
+        let went = desk.cam().focus - from;
+        assert!(went.dot(fwd) > 10.0 && went.reject_from(fwd).length() < 0.1, "went {went}");
+        assert!(desk.cam().vel.length() < 0.01);
+    }
+
+    #[test]
+    fn whatever_moved_the_view_leaves_it_coasting() {
+        let mut desk = Desk::new(OrbitCam { distance: 20.0, ..default() });
+        // The director moving it: nothing here adds to that.
+        for k in 1..=10 {
+            let mut cam = desk.0.world_mut().resource_mut::<OrbitCam>();
+            (cam.focus.x, cam.vel, cam.driven) = (k as f32 * 0.1, Vec3::X * 3.0, true);
+            desk.frames(1);
+            assert_eq!(desk.cam().focus.x, k as f32 * 0.1);
+        }
+        // It lets go: the view glides on a little and stops.
+        desk.frames(1);
+        assert!(desk.cam().focus.x > 1.05, "{}", desk.cam().focus.x);
+        desk.frames(40);
+        assert!((desk.cam().focus.x - (1.0 + 3.0 / KEY_RATE)).abs() < 0.01, "{}", desk.cam().focus.x);
+    }
 }

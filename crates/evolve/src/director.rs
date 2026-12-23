@@ -114,8 +114,10 @@ struct Shot {
     glide: f64,
     /// How long it holds the shot, seconds.
     length: f64,
-    /// Extra pull-back halfway through a long glide, so it flies over rather than through.
+    /// Extra pull-back halfway through a long glide, and how much steeper it looks down there, so
+    /// it flies over the trees rather than through them.
     arc: f32,
+    climb: f32,
     focus: Vec3,
     /// How fast `focus` is moving, and what follows the subject with it.
     focus_vel: Vec3,
@@ -456,6 +458,7 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
         glide,
         length: length + glide,
         arc: (jump * 0.35).min(120.0),
+        climb: (jump / 50.0).min(1.0) * 0.35,
         focus,
         focus_vel: Vec3::ZERO,
         chase: Chase::default(),
@@ -835,6 +838,7 @@ fn direct(
     over: Res<VisualOverride>,
     tools: Res<ToolState>,
 ) {
+    let _cost = crate::FrameCost::start("direct");
     let d = &mut *d;
     let snap = &*snap.0;
     let now = time.elapsed_secs_f64();
@@ -988,13 +992,15 @@ fn direct(
 /// where it was, and then at the shot's own view.
 fn glide(shot: &Shot, held: f64) -> (Vec3, f32, f32, f32) {
     let s = smoothstep(held / shot.glide.max(1e-3));
+    let over = (std::f32::consts::PI * s).sin();
     let (f0, d0, y0, p0) = shot.from;
     let coast = (1.0 - (-COAST * held as f32).exp()) / COAST;
     let (f0, y0) = (f0 + shot.from_rate.0 * coast, y0 + shot.from_rate.1 * coast);
     // By ratio, not by meters: things then grow in the picture at an even pace, instead of all
     // at once at the end of a long way in.
-    let distance = d0 * (shot.spread * shot.closer / d0).powf(s) + shot.arc * (std::f32::consts::PI * s).sin();
-    (f0.lerp(shot.focus, s), distance, y0 + (shot.yaw - y0) * s, p0 + (shot.pitch - p0) * s)
+    let distance = d0 * (shot.spread * shot.closer / d0).powf(s) + shot.arc * over;
+    let pitch = (p0 + (shot.pitch - p0) * s + shot.climb * over).min(1.5);
+    (f0.lerp(shot.focus, s), distance, y0 + (shot.yaw - y0) * s, pitch)
 }
 
 #[cfg(test)]
@@ -1109,6 +1115,7 @@ mod tests {
             glide: 0.0,
             length: 60.0,
             arc: 0.0,
+            climb: 0.0,
             focus: Vec3::ZERO,
             focus_vel: Vec3::ZERO,
             chase: Chase::default(),
@@ -1242,6 +1249,9 @@ mod tests {
         }
         let end = glide(&shot, 3.0);
         assert!(end.0.length() < 1e-3 && (end.1 - 12.0).abs() < 1e-3 && (end.2 - 2.0).abs() < 1e-5);
+        // Halfway it looks down from higher, over the trees, and comes down again.
+        shot.climb = 0.3;
+        assert!(glide(&shot, 1.5).3 > 0.7 && (glide(&shot, 3.0).3 - 0.3).abs() < 1e-3);
     }
 
     #[test]
