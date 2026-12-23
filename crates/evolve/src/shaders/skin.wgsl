@@ -101,7 +101,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     c *= 1.0 - 0.12 * back;
     c *= 1.0 - 0.6 * tip;
     let light = dot(own, vec3<f32>(0.3, 0.59, 0.11));
-    c = mix(c, mix(own, vec3<f32>(1.0, 0.94, 0.82) * (0.3 + 0.6 * light), 0.6), belly * 0.85);
+    // Paler in proportion to the body, so a dark one (starving, coloured by energy) stays dark.
+    c = mix(c, mix(own, vec3<f32>(1.0, 0.94, 0.82) * min(1.6 * light, 0.9), 0.6), belly * 0.85);
     c *= 0.93 + 0.14 * n;
     pbr.material.base_color = vec4<f32>(c, pbr.material.base_color.a);
 
