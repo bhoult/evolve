@@ -21,7 +21,7 @@ use evolve_sim::snapshot::CreatureDetail;
 use evolve_sim::wiring::{Node, Wiring};
 
 /// Room for the sense and action names at either side.
-const LABEL_W: f32 = 108.0;
+const LABEL_W: f32 = 116.0;
 /// Most action potentials in flight at once; past it, new spikes are skipped.
 const MAX_PULSES: usize = 400;
 /// Pulse speeds, points per second.
@@ -29,7 +29,7 @@ const AXON_SPEED: f32 = 320.0;
 const DENDRITE_SPEED: f32 = 150.0;
 const RECEPTOR_SPEED: f32 = 180.0;
 
-const BACKGROUND: Color32 = Color32::from_rgb(9, 10, 18);
+const BACKGROUND: Color32 = crate::theme::WELL;
 
 fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -891,8 +891,8 @@ impl NeuralView {
         }
 
         // Names of the senses and actions.
-        let font = egui::FontId::proportional(10.5);
-        let text = rgba(185, 195, 205, 230);
+        let font = egui::FontId::proportional(11.5);
+        let text = crate::theme::DIM;
         for n in &l.neurons {
             if let Some(at) = n.label {
                 match n.node {

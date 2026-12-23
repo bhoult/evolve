@@ -2,17 +2,20 @@
 //! everything else, and how fast the world runs, over the last minutes or hours (from
 //! `evolve_sim::machine`, which looks every second or two).
 
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 use bevy_egui::egui;
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{Line, Plot, PlotPoint, PlotPoints};
 use evolve_sim::machine::{self, Sample};
+
+use crate::theme::{self, Place};
 
 /// evolve's part and everything else's, the same in every graph (a pair that stays apart for
 /// colour-blind eyes and on the dark theme). Text keeps the theme's own colours.
 const OURS: egui::Color32 = egui::Color32::from_rgb(0x4F, 0x8B, 0xF0);
 const OTHERS: egui::Color32 = egui::Color32::from_rgb(0xC9, 0x76, 0x28);
-const SINGLE: egui::Color32 = egui::Color32::from_rgb(230, 230, 230);
+const SINGLE: egui::Color32 = theme::TEXT;
 
 pub struct LoadView {
     pub open: bool,
@@ -20,11 +23,16 @@ pub struct LoadView {
     span: f64,
     samples: Vec<Sample>,
     looks: u64,
+    /// When the graphs end: the time of the latest look.
+    now: f64,
+    /// Each graph's lines (the lower part, and the whole), worked out again when there's a new
+    /// look or another span is picked, not every frame: two hours is thousands of looks.
+    lines: HashMap<&'static str, [Vec<PlotPoint>; 2]>,
 }
 
 impl Default for LoadView {
     fn default() -> Self {
-        Self { open: false, span: 10.0, samples: Vec::new(), looks: u64::MAX }
+        Self { open: false, span: 10.0, samples: Vec::new(), looks: u64::MAX, now: 0.0, lines: HashMap::new() }
     }
 }
 
@@ -37,23 +45,26 @@ pub fn load_window(ctx: &egui::Context, v: &mut LoadView) {
     if looks != v.looks {
         v.samples = machine::history();
         v.looks = looks;
+        v.now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        v.lines.clear();
     }
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut open = v.open;
-    egui::Window::new("Computer").open(&mut open).default_width(540.0).default_height(720.0).show(ctx, |ui| {
+    theme::window(ctx, "Computer", Place::Right, egui::vec2(500.0, 800.0)).open(&mut open).show(ctx, |ui| {
         ui.horizontal(|ui| {
-            ui.label("Last");
+            ui.weak("Last");
             for (minutes, name) in [(2.0, "2 min"), (10.0, "10 min"), (60.0, "1 hour"), (120.0, "2 hours")] {
-                ui.selectable_value(&mut v.span, minutes, name);
+                if ui.selectable_value(&mut v.span, minutes, name).changed() {
+                    v.lines.clear();
+                }
             }
         });
         let span = v.span;
-        let shown: Vec<&Sample> = v.samples.iter().filter(|s| now - s.at <= span * 60.0).collect();
-        let Some(last) = shown.last().copied() else {
-            ui.label("Looking at the computer (every second or two)...");
+        let now = v.now;
+        let Some(last) = v.samples.last().copied().filter(|s| now - s.at <= span * 60.0) else {
+            ui.label("Looking at the computer (every second or two)…");
             return;
         };
-        let graph = Graph { shown: &shown, now, span };
+        let mut graph = Graph { samples: &v.samples, now, span, lines: &mut v.lines };
         egui::ScrollArea::vertical().show(ui, |ui| {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
             graph.stacked(
@@ -118,16 +129,17 @@ pub fn load_window(ctx: &egui::Context, v: &mut LoadView) {
                 Some(100.0),
                 "%",
             );
-            ui.weak("Time runs left to right, in minutes before now. Hover a graph to read it.");
+            theme::note(ui, "Time runs left to right, in minutes before now. Hover a graph to read it.");
         });
     });
     v.open = open;
 }
 
 struct Graph<'a> {
-    shown: &'a [&'a Sample],
+    samples: &'a [Sample],
     now: f64,
     span: f64,
+    lines: &'a mut HashMap<&'static str, [Vec<PlotPoint>; 2]>,
 }
 
 impl Graph<'_> {
@@ -155,41 +167,46 @@ impl Graph<'_> {
         plot
     }
 
-    fn x(&self, s: &Sample) -> f64 {
-        (s.at - self.now) / 60.0
+    /// The graph's lines, from the samples it shows if they aren't worked out yet: `parts` gives
+    /// the lower part and what's stacked on it.
+    fn lines(&mut self, id: &'static str, parts: impl Fn(&Sample) -> Option<(f64, f64)>) -> &[Vec<PlotPoint>; 2] {
+        let (samples, now, span) = (self.samples, self.now, self.span);
+        self.lines.entry(id).or_insert_with(|| {
+            let points = |f: fn(f64, f64) -> f64| {
+                let shown = samples.iter().filter(|s| now - s.at <= span * 60.0);
+                theme::thin(shown.filter_map(|s| parts(s).map(|(a, b)| PlotPoint::new((s.at - now) / 60.0, f(a, b)))).collect(), 1000)
+            };
+            [points(|a, _| a), points(|a, b| a + b)]
+        })
     }
 
     /// evolve's part and the other programs' stacked on it: everything is drawn filled, then
     /// evolve's part over its lower part, so the orange left showing is the rest's.
     fn stacked(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
-        id: &str,
+        id: &'static str,
         title: &str,
         parts: impl Fn(&Sample) -> Option<(f64, f64)>,
         top: Option<f64>,
         unit: &'static str,
     ) {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(title).strong());
-        let points = |f: &dyn Fn(f64, f64) -> f64| -> PlotPoints<'static> {
-            self.shown.iter().filter_map(|s| parts(s).map(|(o, r)| [self.x(s), f(o, r)])).collect()
-        };
-        let all = points(&|o, r| o + r);
-        let ours = points(&|o, _| o);
-        self.plot(id, top, unit).legend(Legend::default()).show(ui, |p| {
-            p.line(Line::new("other programs", all).color(OTHERS).width(1.5).fill(0.0).fill_alpha(0.55));
-            p.line(Line::new("evolve", ours).color(OURS).width(1.5).fill(0.0).fill_alpha(1.0));
+        theme::subheading(ui, title);
+        let plot = self.plot(id, top, unit).legend(theme::legend());
+        let [ours, all] = self.lines(id, parts);
+        plot.show(ui, |p| {
+            p.line(Line::new("other programs", PlotPoints::Borrowed(all)).color(OTHERS).width(1.5).fill(0.0).fill_alpha(0.55));
+            p.line(Line::new("evolve", PlotPoints::Borrowed(ours)).color(OURS).width(1.5).fill(0.0).fill_alpha(1.0));
         });
     }
 
     /// One series: the title names it, so no legend.
-    fn single(&self, ui: &mut egui::Ui, id: &str, title: &str, value: impl Fn(&Sample) -> f64, top: Option<f64>, unit: &'static str) {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(title).strong());
-        let points: PlotPoints<'static> = self.shown.iter().map(|s| [self.x(s), value(s)]).collect();
-        self.plot(id, top, unit).show(ui, |p| {
-            p.line(Line::new("", points).color(SINGLE).width(2.0));
+    fn single(&mut self, ui: &mut egui::Ui, id: &'static str, title: &str, value: impl Fn(&Sample) -> f64, top: Option<f64>, unit: &'static str) {
+        theme::subheading(ui, title);
+        let plot = self.plot(id, top, unit);
+        let [line, _] = self.lines(id, |s| Some((value(s), 0.0)));
+        plot.show(ui, |p| {
+            p.line(Line::new("", PlotPoints::Borrowed(line)).color(SINGLE).width(1.5));
         });
     }
 }

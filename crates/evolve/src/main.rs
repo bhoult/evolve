@@ -23,6 +23,7 @@ mod settings;
 mod sky;
 mod splash;
 mod sync;
+mod theme;
 mod tools;
 mod trees;
 mod ui;
