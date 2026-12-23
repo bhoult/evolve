@@ -6,6 +6,7 @@
 // buffer, interpolated smoothly per pixel. The surface of deep water is a second mesh whose UV is
 // (depth, -1). Drawn deferred (for ray-traced lighting, raytracing.rs) it only writes what the
 // ground is; the lighting is worked out later.
+#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, TUSSOCKS}
 #import bevy_pbr::pbr_fragment::pbr_input_from_standard_material
 #ifdef PREPASS_PIPELINE
 #import bevy_pbr::{
@@ -156,6 +157,18 @@ fn ground_noise(p: vec3<f32>, w: vec3<f32>, f: f32) -> f32 {
     return v;
 }
 
+/// Clods and pebbles of bare earth: a factor on its color.
+fn crumbs(xz: vec2<f32>, px: f32) -> f32 {
+    let seen = band(px, 9.0);
+    if (seen <= 0.0) {
+        return 1.0;
+    }
+    let clod = nearest_point(xz * 6.5);
+    let stone = speck(xz * 4.0);
+    let pebble = (1.0 - smoothstep(0.1, 0.14, length(stone.xy))) * step(0.8, stone.z);
+    return 1.0 + (((0.45 - clod.z) * 0.9 + (clod.w - 0.5) * 0.35) * (1.0 - pebble) + 0.55 * pebble) * seen;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
@@ -186,41 +199,103 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let sand_wet = lin(vec3<f32>(0.52, 0.45, 0.34));
     let seabed = lin(vec3<f32>(0.66, 0.62, 0.48));
     let seabed_deep = lin(vec3<f32>(0.30, 0.34, 0.30));
-    let grass_lush = lin(vec3<f32>(0.26, 0.42, 0.14));
-    let grass_dark = lin(vec3<f32>(0.17, 0.30, 0.11));
-    let grass_dry = lin(vec3<f32>(0.55, 0.54, 0.29));
-    let rock_lt = lin(vec3<f32>(0.52, 0.50, 0.46));
-    let rock_dk = lin(vec3<f32>(0.36, 0.35, 0.33));
-
-    // Land: grass by fertility with patches and clumps, rock on steep slopes and high ground.
-    let lushness = clamp(fert * 1.1 + (big - 0.5) * 1.0 + (n1 - 0.5) * 0.35, 0.0, 1.0);
-    var grass = mix(grass_dry, mix(grass_lush, grass_dark, smoothstep(0.55, 0.8, n1) * 0.45), lushness);
-    grass *= 0.8 + 0.28 * n2 + 0.2 * (n3 - 0.5);
-    // Close up, a fine grain of blades.
+    // Land: grass by fertility in patches and tussocks, rock on steep slopes and high ground.
+    var grass = meadow(p.xz, fert, big, n1);
+    grass *= 0.82 + 0.28 * n2 + 0.24 * (n3 - 0.5);
+    let tufts = band(px, TUSSOCKS * 1.4);
+    if (tufts > 0.0) {
+        grass *= 1.0 + tussock_shade(tussock(p.xz, n1, n2)) * tufts;
+        // Dead leaves lie about where the growth is rank.
+        let leaf = speck(p.xz * 5.0);
+        let litter = band(px, 9.0) * smoothstep(0.5, 0.75, fert + (big - 0.5)) * step(0.84, leaf.z);
+        if (litter > 0.0) {
+            let shape = 1.0 - smoothstep(0.13, 0.19, length(leaf.xy * vec2<f32>(1.0, 1.0 + leaf.z)));
+            let brown = mix(lin(vec3<f32>(0.27, 0.23, 0.12)), lin(vec3<f32>(0.46, 0.40, 0.19)), fract(leaf.z * 37.0));
+            grass = mix(grass, brown, shape * litter * 0.75);
+        }
+    }
+    // Closer, a grain of blades, coarser and then finer.
+    let grain = band(px, 18.0);
+    if (grain > 0.0) {
+        let blades = vnoise(p.xz * vec2<f32>(21.0, 13.0)) * 0.5 + vnoise(p.xz * vec2<f32>(11.0, 24.0) + 5.0) * 0.5;
+        grass *= 1.0 + (blades - 0.5) * 0.5 * grain;
+    }
     let closeup = band(px, 40.0);
     if (closeup > 0.0) {
         let blades = vnoise(p.xz * vec2<f32>(48.0, 31.0)) * 0.6 + vnoise(p.xz * vec2<f32>(23.0, 61.0)) * 0.4;
-        grass *= 1.0 + (blades - 0.5) * 0.45 * closeup;
+        grass *= 1.0 + (blades - 0.5) * 0.6 * closeup;
     }
-    let strata = vnoise(vec2<f32>(p.y * 2.2 + n1 * 1.4, dot(p.xz, vec2<f32>(0.04, 0.05))));
-    let rock = mix(rock_dk, rock_lt, clamp(strata * 0.6 + n2 * 0.4 + (n3 - 0.5) * 0.25, 0.0, 1.0));
     let height01 = above / th;
-    let rockiness = clamp(
-        smoothstep(0.26, 0.42, slope + (n1 - 0.5) * 0.16) + smoothstep(0.78, 1.0, height01 + (big - 0.5) * 0.4),
-        0.0, 1.0);
-    var col = mix(grass, rock, rockiness);
-    var rough = mix(0.95, 0.78, rockiness);
+    let rockiness = rock_cover(slope, height01, big, n1, n2);
+    // How far the rock's ledges and the sand's ripples tilt the surface; added to the bumps below.
+    var relief = vec3<f32>(0.0);
+    var col = grass;
+    if (rockiness > 0.0) {
+        // Beds of rock, gently tilted and folded, of uneven thickness: each its own shade, jutting
+        // out at its top and undercut below, with finer layers in it and a slanting crack here and
+        // there.
+        let bed_up = vec3<f32>(0.14, 1.0, 0.09);
+        let level = dot(p, bed_up) * 1.5 + (big - 0.5) * 5.0 + (n1 - 0.5) * 0.45;
+        let s = level + 0.36 * sin(level * 2.3);
+        let bed = floor(s);
+        let f = s - bed;
+        let crisp = band(px, 2.6);
+        let along = select(p.x, p.z, abs(n.x) > abs(n.z)) * 0.8 + (n2 - 0.5) * 0.5 + bed * 0.37 + f * 0.7;
+        let shade = cell_rand(vec2<i32>(i32(bed), 11));
+        let block = cell_rand(vec2<i32>(i32(bed), i32(floor(along)) + 100));
+        let tone = 0.42 + ((shade.x - 0.5) * 0.7 + (block.x - 0.5) * 0.12) * crisp + (n2 - 0.5) * 0.9 + (n3 - 0.5) * 0.7;
+        var rock = mix(lin(vec3<f32>(0.37, 0.35, 0.33)), lin(vec3<f32>(0.63, 0.59, 0.52)), clamp(tone, 0.0, 1.0));
+        // Some beds are rusty.
+        rock = mix(rock, rock * vec3<f32>(1.22, 0.98, 0.74), step(0.7, shade.y) * 0.8 * crisp);
+        // The gap under a bed opens and closes along it.
+        let open_here = smoothstep(0.3, 0.62, vnoise(vec2<f32>(along * 1.7, bed * 5.3)));
+        let seam = (1.0 - smoothstep(0.0, 0.05 + 0.12 * open_here, f)) * (0.3 + 0.7 * open_here);
+        let layers = sin(s * 32.0 + (n1 - 0.5) * 14.0 + (n2 - 0.5) * 3.0) * band(px, 8.0);
+        rock *= 1.0 + 0.09 * layers * smoothstep(0.35, 0.65, n1 + shade.z - 0.5);
+        let joint_at = abs(fract(along) - 0.5);
+        let joint = smoothstep(0.46, 0.49, joint_at) * step(0.72, block.y) * band(px, 7.0);
+        rock *= 1.0 - 0.5 * max(seam, joint) * crisp;
+        rock *= 1.0 + 0.16 * smoothstep(0.72, 0.95, f) * crisp;
+        // Lichen on the faces that get the rain.
+        let lichen = smoothstep(0.58, 0.68, n1 + (n3 - 0.5) * 0.3) * smoothstep(0.45, 0.8, n.y);
+        rock = mix(rock, lin(vec3<f32>(0.47, 0.49, 0.33)), lichen * 0.45);
+        // Bare earth and shade where the turf breaks off at the rock's edge.
+        let rim = rockiness * (1.0 - rockiness) * 4.0;
+        col = mix(grass, rock, rockiness);
+        col = mix(col, lin(vec3<f32>(0.27, 0.21, 0.14)), rim * 0.55 * mid);
+        relief += bed_up * (smoothstep(0.6, 1.0, f) - (1.0 - smoothstep(0.0, 0.3, f))) * 0.45 * crisp * rockiness;
+    }
+    var rough = mix(0.95, 0.82, rockiness);
 
-    // Beach: a band above the waterline that varies along the coast.
-    let beach_top = 0.6 + 1.0 * big + 0.35 * n1;
-    let sandy = (1.0 - smoothstep(beach_top - 0.3, beach_top + 0.3, above)) * (1.0 - smoothstep(0.3, 0.55, slope));
-    let ripples = 0.94 + 0.06 * sin(dot(p.xz, vec2<f32>(2.3, 1.1)) * 3.0 + n1 * 6.0) * band(px, 1.5);
-    col = mix(col, sand_dry * (0.88 + 0.16 * n2 + 0.08 * (n3 - 0.5)) * ripples, sandy);
+    // Beach: sand paler where it's drier, blown into ripples, with grit, bits of shell and, above
+    // the reach of the waves, a line of weed they left.
+    let sandy = sand_cover(above, slope, big, n1, n2);
+    let wash = 0.25 + env.sea.y * 0.7;
+    if (sandy > 0.0 && above > -0.3) {
+        var sand = sand_dry * (0.86 + 0.14 * n2 + 0.16 * (n3 - 0.5)) * (0.94 + 0.12 * smoothstep(0.3, 1.2, above));
+        let blown = band(px, 2.8) * smoothstep(wash, wash + 0.25, above) * sandy
+            * smoothstep(0.35, 0.6, vnoise(p.xz * 0.22 + 9.0));
+        if (blown > 0.0) {
+            let dir = vec2<f32>(0.91, 0.42);
+            let a = dot(p.xz, dir) * 17.5 + vnoise(p.xz * 0.55) * 9.0 + (n1 - 0.5) * 3.0;
+            // Sharper at the crest than in the trough.
+            let wave = sin(a + 0.45 * sin(a));
+            sand *= 1.0 + 0.075 * wave * blown;
+            relief += vec3<f32>(dir.x, 0.0, dir.y) * cos(a) * 0.17 * blown;
+        }
+        let grit = speck(p.xz * 6.0);
+        let shell = (1.0 - smoothstep(0.08, 0.13, length(grit.xy))) * step(0.86, grit.z) * band(px, 14.0);
+        sand = mix(sand, select(lin(vec3<f32>(0.45, 0.40, 0.34)), lin(vec3<f32>(0.93, 0.89, 0.82)), grit.z > 0.94), shell * 0.8);
+        let left_at = wash + 0.1 + 0.16 * (vnoise(p.xz * 0.35 + 3.0) - 0.5) + 0.06 * (n1 - 0.5);
+        let weed = (1.0 - smoothstep(0.015, 0.07, abs(above - left_at))) * smoothstep(0.4, 0.62, vnoise(p.xz * 1.3) * 0.6 + n2 * 0.4 + (n3 - 0.5) * 0.4);
+        sand = mix(sand, lin(vec3<f32>(0.24, 0.20, 0.12)), weed * 0.65 * band(px, 7.0));
+        col = mix(col, sand, sandy);
+    }
     rough = mix(rough, 0.88, sandy);
 
     // Wet sand at the waterline, wider when the sea is rough.
-    let wet_top = 0.25 + env.sea.y * 0.7;
-    let wet = 1.0 - smoothstep(wet_top * 0.35, wet_top, above);
+    let wet_top = wash + 0.08 * (n1 - 0.5);
+    let wet = 1.0 - smoothstep(wet_top * 0.45, wet_top, above);
     col = mix(col, sand_wet * (0.9 + 0.2 * n2), wet * max(sandy, 0.5));
     rough = mix(rough, 0.45, wet);
 
@@ -239,7 +314,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let moved = in.color.g;
     if (moved > 0.01 && above > -0.2) {
         let pit = 1.0 - 0.3 * in.color.b;
-        let soil = lin(vec3<f32>(0.40, 0.30, 0.20)) * (0.85 + 0.25 * n2 + 0.1 * (n3 - 0.5)) * pit;
+        var soil = lin(vec3<f32>(0.40, 0.30, 0.20)) * (0.85 + 0.25 * n2 + 0.25 * (n3 - 0.5)) * pit;
+        soil *= crumbs(p.xz, px);
         col = mix(col, soil, smoothstep(0.0, 0.35, moved) * (1.0 - wet * 0.5));
         rough = mix(rough, 0.97, smoothstep(0.0, 0.35, moved));
     }
@@ -263,7 +339,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let on_land = smoothstep(0.0, 0.25, above);
     let path = smoothstep(0.08, 0.7, worn + (n1 - 0.5) * 0.15) * on_land * (1.0 - 0.7 * rockiness);
     if (path > 0.001) {
-        let dirt = lin(vec3<f32>(0.45, 0.37, 0.27)) * (0.85 + 0.25 * n2 + 0.1 * (n3 - 0.5));
+        let dirt = lin(vec3<f32>(0.45, 0.37, 0.27)) * (0.85 + 0.25 * n2 + 0.25 * (n3 - 0.5)) * crumbs(p.xz, px);
         col = mix(col, dirt, path * (1.0 - 0.5 * sandy));
         rough = mix(rough, 0.92, path);
         let mud = path * smoothstep(0.3, 0.75, max(soil_wet, env.weather.w));
@@ -388,6 +464,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
         pbr.N = normalize(pbr.N - (grad - n * dot(grad, n)) * bump * 0.3);
     }
+
+    // Ledges and sand ripples, not under water, soil or a path. Kept off faces turned from the light
+    // like the bumps.
+    let shaped = relief * toward * (1.0 - cover) * (1.0 - path) * smoothstep(0.0, 0.1, above);
+    pbr.N = normalize(pbr.N + shaped - n * dot(shaped, n));
 
     pbr.material.perceptual_roughness = rough;
     // Cloud shadows dim the direct light only. Darkening the base color dims the ambient diffuse
