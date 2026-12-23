@@ -11,33 +11,32 @@ use evolve_sim::genome::{
 use evolve_sim::snapshot::CreatureDetail;
 
 use crate::help::num;
+use crate::theme::{self, Place, section};
 
 const BAR: f32 = 64.0;
 
 pub fn genome_window(ctx: &egui::Context, c: &CreatureDetail, open: &mut bool, p: &SimParams) {
-    egui::Window::new(format!("Genome of #{}", c.id))
+    theme::window(ctx, format!("Genome of #{}", c.id), Place::Genome, egui::vec2(440.0, f32::INFINITY))
         .id(egui::Id::new("genome"))
         .open(open)
-        .default_pos([12.0, 90.0])
-        .default_size([440.0, 640.0])
         .resizable(true)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(format!(
+                theme::note(
+                    ui,
+                    format!(
                         "Genes are the recipe for a creature's body and instincts, fixed for its life. A child's genes are a mix of its parents', then each gene has a {}% chance of changing a little. The bars show where each gene sits in the range it can take.",
                         num(p.mutation_rate * 100.0)
-                    ))
-                    .wrap(),
+                    ),
                 );
                 ui.add_space(4.0);
-                egui::CollapsingHeader::new("Body").default_open(true).show(ui, |ui| body(ui, c));
-                egui::CollapsingHeader::new("Spine").default_open(true).show(ui, |ui| spine(ui, c, p));
-                egui::CollapsingHeader::new("Limbs").default_open(true).show(ui, |ui| limbs(ui, c, p));
-                egui::CollapsingHeader::new("Instincts and upkeep").default_open(true).show(ui, |ui| traits(ui, c, p));
-                egui::CollapsingHeader::new("Learning").default_open(true).show(ui, |ui| learning(ui, c));
-                egui::CollapsingHeader::new("Voice").default_open(false).show(ui, |ui| voice(ui, c));
-                egui::CollapsingHeader::new("Brain").default_open(true).show(ui, |ui| brain(ui, c, p));
+                section(ui, "Body", "Body", true, false, |ui| body(ui, c));
+                section(ui, "Spine", "Spine", true, false, |ui| spine(ui, c, p));
+                section(ui, "Limbs", "Limbs", true, false, |ui| limbs(ui, c, p));
+                section(ui, "Instincts and upkeep", "Instincts and upkeep", true, false, |ui| traits(ui, c, p));
+                section(ui, "Learning", "Learning", true, false, |ui| learning(ui, c));
+                section(ui, "Voice", "Voice", false, false, |ui| voice(ui, c));
+                section(ui, "Brain", "Brain", true, false, |ui| brain(ui, c, p));
             });
         });
 }
@@ -55,22 +54,18 @@ fn deg(radians: f32) -> String {
 /// does underneath.
 fn gene(ui: &mut egui::Ui, frac: Option<f32>, name: &str, value: impl Into<String>, meaning: impl Into<String>) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(BAR, 8.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(BAR, 6.0), egui::Sense::hover());
         if let Some(f) = frac {
-            let v = ui.visuals();
-            ui.painter().rect_filled(rect, 2.0, v.extreme_bg_color);
-            let mut fill = rect;
-            fill.set_width((rect.width() * f).max(2.0));
-            ui.painter().rect_filled(fill, 2.0, v.selection.bg_fill);
+            theme::paint_bar(ui.painter(), rect, f, theme::BRASS);
         }
-        ui.label(RichText::new(name).strong());
+        ui.label(RichText::new(name).color(theme::BRIGHT));
         ui.label(value.into());
     });
     let meaning = meaning.into();
     if !meaning.is_empty() {
         ui.horizontal_top(|ui| {
             ui.add_space(BAR + ui.spacing().item_spacing.x);
-            ui.add(egui::Label::new(RichText::new(meaning).weak()).wrap());
+            ui.add(egui::Label::new(RichText::new(meaning).small().color(theme::DIM)).wrap());
         });
     }
     ui.add_space(2.0);
@@ -203,11 +198,9 @@ fn face(attach: [f32; 3]) -> &'static str {
 }
 
 fn limbs(ui: &mut egui::Ui, c: &CreatureDetail, p: &SimParams) {
-    ui.add(
-        egui::Label::new(
-            "Six limb genes, each on or off. A limb grows from a body segment or from the tip of an earlier limb, and can be mirrored into a pair. Genes that are off still mutate, and a mutation can switch one back on, settings and all.",
-        )
-        .wrap(),
+    theme::note(
+        ui,
+        "Six limb genes, each on or off. A limb grows from a body segment or from the tip of an earlier limb, and can be mirrored into a pair. Genes that are off still mutate, and a mutation can switch one back on, settings and all.",
     );
     // Which genes grew, and which as pairs: a limb on a missing limb doesn't grow, and one on a
     // mirrored limb is mirrored with it.
@@ -230,7 +223,8 @@ fn limbs(ui: &mut egui::Ui, c: &CreatureDetail, p: &SimParams) {
         }
     }
     for (i, lg) in c.limb_genes.iter().enumerate() {
-        let title = if grown[i] {
+        // The title can't wrap, so it stays short; where the limb sits is said underneath.
+        let (title, place) = if grown[i] {
             let place = if lg.parent == 0 {
                 let seg = (lg.segment as usize).min(c.trunk.saturating_sub(1));
                 let on = if seg == 0 { "the torso".to_string() } else { format!("body segment {seg}") };
@@ -238,16 +232,21 @@ fn limbs(ui: &mut egui::Ui, c: &CreatureDetail, p: &SimParams) {
             } else {
                 format!("on the tip of limb {}", lg.parent)
             };
-            format!("Limb {}: {} {place}", i + 1, limb_noun(lg, paired[i]))
+            (format!("Limb {}: {}", i + 1, limb_noun(lg, paired[i])), format!("Grows {place}."))
         } else if lg.present {
-            format!("Limb {}: on, but not grown (limb {} isn't there)", i + 1, lg.parent)
+            (format!("Limb {}: on, but not grown", i + 1), format!("Limb {} isn't there to grow from.", lg.parent))
         } else {
-            format!("Limb {}: off", i + 1)
+            (format!("Limb {}: off", i + 1), String::new())
         };
         egui::CollapsingHeader::new(title)
             .id_salt(("limb gene", i))
             .default_open(grown[i])
-            .show(ui, |ui| limb(ui, lg, c, p));
+            .show(ui, |ui| {
+                if !place.is_empty() {
+                    theme::note(ui, place);
+                }
+                limb(ui, lg, c, p);
+            });
     }
 }
 

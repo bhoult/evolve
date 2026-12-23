@@ -1,0 +1,376 @@
+//! How the interface looks: one palette, type scale and set of parts for every panel and window,
+//! so they read as one instrument. Lagoon-dark glass over the island, pale lichen text, and brass
+//! for the one accent: what's lit, picked or changed. Orange and blue are left to the brain's
+//! signals, which mean something.
+
+use bevy_egui::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Shadow, Stroke,
+    TextStyle, Vec2, pos2, vec2,
+};
+use bevy_egui::{EguiContexts, egui::epaint::Shape};
+use egui_plot::{Corner, Legend, PlotPoint};
+
+/// Text, brightest first: titles, reading, and labels and notes.
+pub const BRIGHT: Color32 = Color32::from_rgb(249, 251, 243);
+pub const TEXT: Color32 = Color32::from_rgb(222, 229, 217);
+pub const DIM: Color32 = Color32::from_rgb(163, 183, 175);
+/// The one accent.
+pub const BRASS: Color32 = Color32::from_rgb(227, 184, 97);
+/// Something wrong, or red by custom (recording).
+pub const CORAL: Color32 = Color32::from_rgb(236, 112, 92);
+pub const LEAF: Color32 = Color32::from_rgb(126, 190, 112);
+pub const SKY: Color32 = Color32::from_rgb(108, 178, 224);
+pub const MIST: Color32 = Color32::from_rgb(170, 214, 214);
+pub const VIOLET: Color32 = Color32::from_rgb(182, 152, 228);
+
+/// Glass, from the wells sunk into it to the buttons standing on it.
+pub const WELL: Color32 = Color32::from_rgb(9, 21, 24);
+const RAISED: Color32 = Color32::from_rgb(35, 60, 64);
+const HOVER: Color32 = Color32::from_rgb(47, 78, 82);
+const LINE: Color32 = Color32::from_rgb(49, 78, 81);
+/// What's lit: brass deep enough for pale text to read on.
+const LIT: Color32 = Color32::from_rgb(98, 76, 32);
+const ON_LIT: Color32 = Color32::from_rgb(255, 235, 188);
+
+const fn glass(alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied_const(17, 35, 39, alpha)
+}
+
+/// Sets the look up, once: egui keeps it.
+pub fn install(mut contexts: EguiContexts, mut done: bevy::prelude::Local<bool>) -> bevy::prelude::Result {
+    if !*done {
+        apply(contexts.ctx_mut()?);
+        *done = true;
+    }
+    Ok(())
+}
+
+fn apply(ctx: &egui::Context) {
+    // One look, whatever the desktop's.
+    ctx.set_theme(egui::Theme::Dark);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    let font = |size: f32| FontId::new(size, FontFamily::Proportional);
+    style.text_styles = [
+        (TextStyle::Small, font(12.0)),
+        (TextStyle::Body, font(14.0)),
+        (TextStyle::Button, font(14.0)),
+        (TextStyle::Heading, font(18.0)),
+        (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+    ]
+    .into();
+
+    let s = &mut style.spacing;
+    s.item_spacing = vec2(7.0, 5.0);
+    s.button_padding = vec2(7.0, 2.0);
+    s.interact_size = vec2(44.0, 22.0);
+    s.window_margin = Margin::same(12);
+    s.menu_margin = Margin::same(8);
+    s.slider_rail_height = 5.0;
+    s.icon_width = 15.0;
+    s.icon_spacing = 6.0;
+    s.tooltip_width = 380.0;
+    // Room of their own for scroll bars, so they don't lie over the values at the right.
+    s.scroll.floating_allocated_width = 8.0;
+
+    let v = &mut style.visuals;
+    v.selection.bg_fill = LIT;
+    v.selection.stroke = Stroke::new(1.0, ON_LIT);
+    v.hyperlink_color = BRASS;
+    v.warn_fg_color = BRASS;
+    v.error_fg_color = CORAL;
+    v.weak_text_color = Some(DIM);
+    v.faint_bg_color = Color32::from_rgba_unmultiplied(190, 230, 220, 9);
+    v.extreme_bg_color = WELL;
+    v.code_bg_color = WELL;
+    v.panel_fill = glass(246);
+    // Solid, unlike what lies over the world: text showing through text can't be read. Menus and
+    // tooltips use this too.
+    v.window_fill = glass(255);
+    v.window_stroke = Stroke::new(1.0, LINE);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_shadow = Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(90) };
+    v.popup_shadow = Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(80) };
+    v.text_cursor.stroke.color = BRASS;
+    v.slider_trailing_fill = true;
+    v.indent_has_left_vline = false;
+    let w = &mut v.widgets;
+    for (state, fill, edge, text) in [
+        (&mut w.noninteractive, glass(255), LINE, TEXT),
+        (&mut w.inactive, RAISED, LINE, TEXT),
+        (&mut w.hovered, HOVER, DIM, BRIGHT),
+        // Pressed, and reached with the keyboard: ringed in brass.
+        (&mut w.active, HOVER, BRASS, BRIGHT),
+        (&mut w.open, RAISED, LINE, BRIGHT),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::new(1.0, edge);
+        state.fg_stroke = Stroke::new(1.0, text);
+        state.corner_radius = CornerRadius::same(5);
+        state.expansion = 0.0;
+    }
+    ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+/// The toolbar's frame, across the top of the screen.
+pub fn bar_frame() -> Frame {
+    Frame::new().fill(glass(246)).inner_margin(Margin::symmetric(10, 6))
+}
+
+/// A side panel's frame: a sheet of glass with the island showing round it.
+pub fn panel_frame() -> Frame {
+    Frame::new()
+        .fill(glass(246))
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(10.0)
+        .inner_margin(Margin { left: 12, right: 6, top: 10, bottom: 8 })
+        .outer_margin(Margin::same(6))
+}
+
+/// What lies straight over the world (the clock, captions, notices): lighter glass.
+pub fn overlay_frame() -> Frame {
+    Frame::new().fill(glass(240)).corner_radius(10.0).inner_margin(Margin::symmetric(14, 7))
+}
+
+/// How far down from the top of the free part of the screen the clock reaches, with a gap: where
+/// notices and windows may start.
+pub const BELOW_CLOCK: f32 = 58.0;
+
+/// Where a window opens. The creature's windows (inspector, genome, brain) sit side by side with
+/// the creature in view, and Reports and Computer do too. All start below the clock; any can be
+/// moved anywhere below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Inspector,
+    Genome,
+    Brain,
+    Left,
+    Middle,
+    Right,
+}
+
+/// A window's margins, both sides, and its title bar.
+const CHROME: Vec2 = vec2(26.0, 66.0);
+const GAP: f32 = 8.0;
+const INSPECTOR_WIDTH: f32 = 350.0;
+/// Reports makes room for Computer beside it.
+const COMPUTER_WIDTH: f32 = 500.0;
+
+/// Where a window opens and how big its contents are, on a screen `full` of which the panels
+/// leave `free`. A wanted height of 0 is as high as its contents.
+fn placed(full: Rect, free: Rect, place: Place, want: Vec2) -> (Pos2, Vec2) {
+    let top = free.top() + BELOW_CLOCK;
+    let height = want.y.min((free.bottom() - top - CHROME.y - GAP).max(160.0));
+    let brain_width = (full.width() * 0.375).clamp(480.0, 600.0);
+    let brain_left = full.right() - GAP - brain_width - CHROME.x;
+    let inspector_outer = INSPECTOR_WIDTH + CHROME.x;
+    // Beside the parameters if that leaves the middle of the view clear, else over them.
+    let beside = free.left() + GAP + inspector_outer + 30.0 <= full.center().x;
+    let inspector_left = if beside { free.left() + GAP } else { full.left() + GAP };
+    let most = full.width() - 2.0 * GAP - CHROME.x;
+    let (left, width) = match place {
+        Place::Inspector => (inspector_left, INSPECTOR_WIDTH),
+        Place::Brain => (brain_left, brain_width),
+        Place::Genome => {
+            let (from, to) = if beside {
+                (full.left() + GAP, inspector_left - GAP)
+            } else {
+                (inspector_left + inspector_outer + GAP, brain_left - GAP)
+            };
+            (from, (to - from - CHROME.x).clamp(260.0, want.x.max(260.0)))
+        }
+        Place::Left => (full.left() + GAP, want.x.min(most - COMPUTER_WIDTH - CHROME.x - GAP)),
+        Place::Middle => {
+            let w = want.x.min(most);
+            (full.center().x - (w + CHROME.x) / 2.0, w)
+        }
+        Place::Right => {
+            let w = want.x.min(COMPUTER_WIDTH);
+            (full.right() - GAP - w - CHROME.x, w)
+        }
+    };
+    (pos2(left, top).round(), vec2(width, height).round())
+}
+
+/// A window that opens at `place`, with contents of `size` (height 0: as high as they are). Call
+/// it after the panels, which it stays clear of.
+pub fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>, place: Place, size: Vec2) -> egui::Window<'a> {
+    let (full, free) = (ctx.content_rect(), ctx.available_rect());
+    let (pos, size) = placed(full, free, place, size);
+    // Held there whatever the screen does later: egui slides a window that no longer fits up.
+    let below_clock = Rect::from_min_max(pos2(full.left(), free.top() + BELOW_CLOCK), full.max);
+    let mut w = egui::Window::new(title)
+        .default_pos(pos)
+        .default_width(size.x)
+        .constrain_to(below_clock);
+    if size.y > 0.0 {
+        w = w.default_height(size.y);
+    }
+    w
+}
+
+/// How high a list may be so the window it ends stays on the screen.
+pub fn room_below(ui: &egui::Ui, most: f32) -> f32 {
+    (ui.ctx().content_rect().bottom() - ui.cursor().top() - 30.0).clamp(120.0, most)
+}
+
+/// A part of a panel or window under its title, folded away with a click on the title. `id` keeps
+/// it folded or open while a count in the title changes; `force` holds it open.
+pub fn section(ui: &mut egui::Ui, id: impl std::hash::Hash, title: impl Into<String>, open: bool, force: bool, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(RichText::new(title.into()).size(16.0).color(BRIGHT))
+        .id_salt(id)
+        .default_open(open)
+        .open(force.then_some(true))
+        .show_unindented(ui, |ui| {
+            add(ui);
+            ui.add_space(4.0);
+        });
+}
+
+/// A title inside a window or a page.
+pub fn subheading(ui: &mut egui::Ui, title: impl Into<String>) -> egui::Response {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title.into()).size(15.0).color(BRIGHT))
+}
+
+/// A quiet line of explanation.
+pub fn note(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    ui.add(egui::Label::new(RichText::new(text.into()).small().color(DIM)).wrap())
+}
+
+/// What a column of a table holds.
+pub fn column_title(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.label(RichText::new(text).small().color(DIM))
+}
+
+/// One fact: its name, and its value beside it, wrapped to fit so a long one can't push the panel
+/// wider.
+pub fn fact(ui: &mut egui::Ui, name: &str, value: impl Into<String>) {
+    const NAME: f32 = 114.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.allocate_ui_with_layout(vec2(NAME, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(NAME);
+            ui.add(egui::Label::new(RichText::new(name).color(DIM)).wrap());
+        });
+        ui.add(egui::Label::new(value.into()).wrap());
+    });
+}
+
+/// A thin bar filled to `share` (0..1).
+pub fn paint_bar(painter: &egui::Painter, rect: Rect, share: f32, color: Color32) {
+    let round = rect.height() / 2.0;
+    painter.rect_filled(rect, round, WELL);
+    let share = share.clamp(0.0, 1.0);
+    if share > 0.0 {
+        let fill = Rect::from_min_size(rect.min, vec2((rect.width() * share).max(rect.height()), rect.height()));
+        painter.rect_filled(fill, round, color);
+    }
+}
+
+/// How full something is: its name, a bar, and the figure, each in line with the ones above.
+pub fn meter(ui: &mut egui::Ui, name: &str, share: f32, value: String, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let font = TextStyle::Body.resolve(ui.style());
+    let painter = ui.painter();
+    let y = rect.center().y;
+    painter.text(pos2(rect.left(), y), Align2::LEFT_CENTER, name, font.clone(), DIM);
+    painter.text(pos2(rect.right(), y), Align2::RIGHT_CENTER, value, font, TEXT);
+    let track = Rect::from_min_max(pos2(rect.left() + 92.0, y - 3.5), pos2((rect.right() - 84.0).max(rect.left() + 112.0), y + 3.5));
+    paint_bar(painter, track, share, color);
+}
+
+/// The sky at a glance: the sun riding its arc from sunrise at the left to sunset at the right,
+/// and at night the moon along the same way. `time` is the share of the day gone, 0.5 noon.
+pub fn sky_dial(ui: &mut egui::Ui, time: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(44.0, 22.0), Sense::hover());
+    let painter = ui.painter();
+    let center = pos2(rect.center().x, rect.bottom() - 3.0);
+    let radius = 15.0;
+    let on_arc = |t: f32| {
+        let a = std::f32::consts::PI * (1.0 - t);
+        center + vec2(a.cos(), -a.sin()) * radius
+    };
+    let arc = (0..=20).map(|i| on_arc(i as f32 / 20.0)).collect();
+    painter.add(Shape::line(arc, Stroke::new(1.0, DIM.gamma_multiply(0.75))));
+    painter.line_segment([pos2(rect.left(), center.y), pos2(rect.right(), center.y)], Stroke::new(1.0, DIM));
+    let day = (time - 0.25) * 2.0;
+    if (0.0..1.0).contains(&day) {
+        painter.circle_filled(on_arc(day), 7.5, BRASS.gamma_multiply(0.25));
+        painter.circle_filled(on_arc(day), 4.5, BRASS);
+    } else {
+        painter.circle_filled(on_arc(((time - 0.75) * 2.0).rem_euclid(2.0)), 3.5, Color32::from_rgb(214, 226, 240));
+    }
+}
+
+/// A graph's legend: small, in the graph's own order, and at the left, clear of the latest values.
+pub fn legend() -> Legend {
+    Legend::default().text_style(TextStyle::Small).position(Corner::LeftTop).follow_insertion_order(true).background_alpha(0.85)
+}
+
+/// At most about `most` of `points`: the lowest and highest of each stretch, so peaks survive. A
+/// graph a few hundred pixels wide needn't draw thousands of points every frame.
+pub fn thin(points: Vec<PlotPoint>, most: usize) -> Vec<PlotPoint> {
+    if points.len() <= most.max(4) {
+        return points;
+    }
+    let stretch = (2 * points.len()).div_ceil(most.max(4));
+    let mut out = Vec::with_capacity(most + 4);
+    for part in points.chunks(stretch) {
+        let by = |a: &(usize, &PlotPoint), b: &(usize, &PlotPoint)| a.1.y.total_cmp(&b.1.y);
+        let lo = part.iter().enumerate().min_by(by).map_or(0, |p| p.0);
+        let hi = part.iter().enumerate().max_by(by).map_or(0, |p| p.0);
+        out.push(part[lo.min(hi)]);
+        if lo != hi {
+            out.push(part[lo.max(hi)]);
+        }
+    }
+    // The ends stay where they were.
+    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+        out.insert(0, *first);
+        out.push(*last);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outer(full: Rect, free: Rect, place: Place) -> Rect {
+        let (pos, size) = placed(full, free, place, vec2(760.0, 2000.0));
+        Rect::from_min_size(pos, size + CHROME)
+    }
+
+    #[test]
+    fn windows_open_clear_of_each_other() {
+        for (size, side, bar) in [(vec2(1600.0, 900.0), 360.0, 66.0), (vec2(1280.0, 720.0), 300.0, 96.0)] {
+            let full = Rect::from_min_size(Pos2::ZERO, size);
+            let free = Rect::from_min_max(pos2(side, bar), pos2(size.x - side, size.y - 50.0));
+            for group in [&[Place::Inspector, Place::Genome, Place::Brain][..], &[Place::Left, Place::Right][..]] {
+                for (i, &a) in group.iter().enumerate() {
+                    let r = outer(full, free, a);
+                    assert!(full.contains_rect(r), "{a:?} fits {size}: {r}");
+                    assert!(r.top() >= bar + BELOW_CLOCK, "{a:?} is below the clock");
+                    for &b in &group[i + 1..] {
+                        assert!(!r.intersects(outer(full, free, b)), "{a:?} and {b:?} on {size}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thinning_keeps_peaks_and_ends() {
+        let mut points: Vec<PlotPoint> = (0..5000).map(|i| PlotPoint::new(i as f64, 1.0)).collect();
+        points[2345].y = 9.0;
+        points[3456].y = -9.0;
+        let thinned = thin(points, 500);
+        assert!(thinned.len() <= 504, "{}", thinned.len());
+        assert!(thinned.iter().any(|p| p.y == 9.0) && thinned.iter().any(|p| p.y == -9.0));
+        assert_eq!((thinned[0].x, thinned[thinned.len() - 1].x), (0.0, 4999.0));
+        assert!(thinned.windows(2).all(|w| w[0].x <= w[1].x));
+    }
+}

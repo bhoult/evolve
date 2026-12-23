@@ -3,8 +3,10 @@
 //! loads and experiments marked.
 
 use bevy_egui::egui;
-use egui_plot::{Legend, Line, Plot, PlotPoints, VLine};
-use evolve_sim::record::{self, Connection, METRICS, Point, WorldRow};
+use egui_plot::{Line, Plot, PlotPoint, PlotPoints, VLine};
+use evolve_sim::record::{self, Connection, METRICS, WorldRow};
+
+use crate::theme::{self, Place};
 
 /// How far back the graphs go, in hours of wall clock (None: everything).
 const RANGES: [(Option<f64>, &str); 5] = [(Some(6.0), "6 h"), (Some(24.0), "24 h"), (Some(48.0), "48 h"), (Some(168.0), "7 days"), (None, "All")];
@@ -13,8 +15,8 @@ const BUCKETS: [(f64, &str); 5] = [(5.0, "5 min"), (15.0, "15 min"), (30.0, "30 
 /// Real seconds between rereading the record while the window is open.
 const REFRESH: f64 = 15.0;
 
-/// Per metric shown: per kind of creature, its points.
-type Graphs = Vec<(&'static str, Vec<(&'static str, Vec<Point>)>)>;
+/// Per metric shown: per kind of creature, its line, ready to draw.
+type Graphs = Vec<(&'static str, Vec<(&'static str, Vec<PlotPoint>)>)>;
 
 pub struct Reports {
     pub open: bool,
@@ -30,6 +32,8 @@ pub struct Reports {
     /// Against the wall clock, or against the world's own (simulated) time.
     by_clock: bool,
     series: Graphs,
+    /// Whether `series` was laid out against the wall clock (`by_clock` may have changed since).
+    series_by_clock: bool,
     events: Vec<(f64, i64, String)>,
     shown: Option<i64>,
     read_at: f64,
@@ -49,6 +53,7 @@ impl Default for Reports {
             bucket: 2,
             by_clock: true,
             series: Vec::new(),
+            series_by_clock: true,
             events: Vec::new(),
             shown: None,
             read_at: f64::NEG_INFINITY,
@@ -98,13 +103,18 @@ impl Reports {
         self.shown = Some(world);
         let since = RANGES[self.range].0.map_or(0, |h| record::now_wall() - (h * 3600.0) as i64);
         let bucket = BUCKETS[self.bucket].0;
+        let by_clock = self.by_clock;
+        self.series_by_clock = by_clock;
         self.series = self
             .metrics
             .iter()
             .filter_map(|&key| {
                 let m = record::metric(key)?;
                 let groups: Vec<&'static str> = if m.world { vec!["world"] } else { self.groups.clone() };
-                let lines = groups.into_iter().map(|g| (g, record::series(conn, world, m, g, bucket, since))).collect();
+                let lines = groups.into_iter().map(|g| {
+                        let points = record::series(conn, world, m, g, bucket, since);
+                        (g, points.iter().map(|q| PlotPoint::new(if by_clock { q.wall } else { q.sim_min / 60.0 }, q.value)).collect())
+                    }).collect();
                 Some((key, lines))
             })
             .collect();
@@ -118,9 +128,8 @@ pub fn reports_window(ctx: &egui::Context, st: &mut Reports, current_uid: u64, n
     }
     st.read(current_uid, now);
     let mut open = st.open;
-    egui::Window::new("Reports")
+    theme::window(ctx, "Reports", Place::Left, egui::vec2(760.0, 700.0))
         .open(&mut open)
-        .default_size([760.0, 640.0])
         .vscroll(true)
         .show(ctx, |ui| filters_and_graphs(ui, st));
     st.open = open;
@@ -140,7 +149,7 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
     }
     let mut dirty = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label("World");
+        ui.weak("World");
         let current = st.worlds.iter().find(|w| Some(w.id) == st.shown).map(world_text).unwrap_or_default();
         egui::ComboBox::from_id_salt("reports world").width(380.0).selected_text(current).show_ui(ui, |ui| {
             dirty |= ui.selectable_value(&mut st.world, None, "The world on screen").changed();
@@ -150,22 +159,23 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
         });
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label("Last");
+        ui.weak("Last");
         for (k, (_, name)) in RANGES.iter().enumerate() {
             dirty |= ui.selectable_value(&mut st.range, k, *name).changed();
         }
         ui.separator();
-        ui.label("Points every");
+        ui.weak("Points every");
         for (k, (_, name)) in BUCKETS.iter().enumerate() {
             dirty |= ui.selectable_value(&mut st.bucket, k, *name).changed();
         }
-        ui.label("of world time");
+        ui.weak("of world time");
         ui.separator();
         dirty |= ui.selectable_value(&mut st.by_clock, true, "By clock").changed();
         dirty |= ui.selectable_value(&mut st.by_clock, false, "By world time").changed();
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label("Creatures");
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.weak("Creatures");
         for &(g, label) in record::GROUPS {
             let mut on = st.groups.contains(&g);
             let text = egui::RichText::new(crate::ui::capitalized(label)).color(group_color(g));
@@ -180,6 +190,7 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
     });
     egui::CollapsingHeader::new(format!("Metrics ({} shown)", st.metrics.len())).id_salt("reports metrics").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
             for m in METRICS {
                 let mut on = st.metrics.contains(&m.key);
                 if ui.checkbox(&mut on, crate::ui::capitalized(m.label)).changed() {
@@ -200,22 +211,21 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
         return;
     }
 
-    let by_clock = st.by_clock;
+    let by_clock = st.series_by_clock;
     // Event times on the graphs' x axis.
     let marks: Vec<(f64, &str)> = st.events.iter().map(|(sim_min, wall, text)| (if by_clock { *wall as f64 } else { sim_min / 60.0 }, text.as_str())).collect();
     for (key, lines) in &st.series {
         let Some(m) = record::metric(key) else {
             continue;
         };
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(crate::ui::capitalized(m.label)).strong());
+        theme::subheading(ui, crate::ui::capitalized(m.label));
         let near_event = |x: f64, span: f64| -> Option<&str> {
             marks.iter().filter(|(t, _)| (t - x).abs() < span).min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs())).map(|e| e.1)
         };
         let span = if by_clock { 1800.0 } else { 0.5 };
         let mut plot = Plot::new(("reports", *key))
             .height(170.0)
-            .legend(Legend::default())
+            .legend(theme::legend())
             .allow_scroll(false)
             .link_axis("reports x", [true, false])
             .link_cursor("reports x", [true, false])
@@ -240,10 +250,9 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
                 if points.is_empty() {
                     continue;
                 }
-                let pts: PlotPoints = points.iter().map(|q| [if by_clock { q.wall } else { q.sim_min / 60.0 }, q.value]).collect();
                 let name = crate::ui::capitalized(if *grp == "world" { m.label } else { record::GROUPS.iter().find(|g| g.0 == *grp).map_or(*grp, |g| g.1) });
-                let color = if *grp == "world" { egui::Color32::from_rgb(230, 230, 230) } else { group_color(grp) };
-                p.line(Line::new(name, pts).color(color));
+                let color = if *grp == "world" { theme::BRASS } else { group_color(grp) };
+                p.line(Line::new(name, PlotPoints::Borrowed(points)).color(color).width(1.5));
             }
         });
     }

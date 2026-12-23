@@ -5,6 +5,8 @@ use bevy_egui::egui::{self, RichText};
 use evolve_sim::SimParams;
 use evolve_sim::genome::{MAX_LIMB_GENES, MAX_PARTS, MAX_SPINE};
 
+use crate::theme::{self, Place};
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Topic {
     #[default]
@@ -75,17 +77,22 @@ impl Topic {
 }
 
 pub fn help_window(ctx: &egui::Context, open: &mut bool, topic: &mut Topic, p: &SimParams) {
-    egui::Window::new("Help")
+    theme::window(ctx, "Help", Place::Middle, egui::vec2(820.0, 600.0))
         .open(open)
-        .default_size([760.0, 560.0])
         .resizable(true)
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(150.0);
-                    for t in Topic::ALL {
-                        ui.selectable_value(topic, t, t.title());
-                    }
+                    ui.set_width(160.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        for t in Topic::ALL {
+                            // As wide as the list, so the whole row can be clicked.
+                            let row = egui::Button::selectable(*topic == t, (t.title(), egui::Atom::grow())).min_size(egui::vec2(160.0, 0.0));
+                            if ui.add(row).clicked() {
+                                *topic = t;
+                            }
+                        }
+                    });
                 });
                 ui.separator();
                 ui.vertical(|ui| {
@@ -93,7 +100,9 @@ pub fn help_window(ctx: &egui::Context, open: &mut bool, topic: &mut Topic, p: &
                         .id_salt("help_text")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.heading(topic.title());
+                            // Lines short enough to read, however wide the window.
+                            ui.set_max_width(ui.available_width().min(640.0));
+                            ui.label(RichText::new(topic.title()).size(22.0).color(theme::BRIGHT));
                             ui.add_space(4.0);
                             page(ui, *topic, p);
                         });
@@ -109,14 +118,14 @@ fn para(ui: &mut egui::Ui, text: impl Into<String>) {
 
 fn bullet(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.horizontal_top(|ui| {
-        ui.label("•");
+        ui.colored_label(theme::BRASS, "•");
         ui.add(egui::Label::new(text.into()).wrap());
     });
 }
 
 fn sub(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(title).strong());
+    ui.add_space(4.0);
+    theme::subheading(ui, title);
 }
 
 /// A number without trailing zeros.
@@ -213,9 +222,9 @@ fn controls(ui: &mut egui::Ui) {
     bullet(ui, "Zoo keeps the best creatures from every world. Reports graphs how each world has done over the days. Computer graphs how much of the CPU, GPU and memory evolve uses against other programs. Settings holds this computer's own settings: low priority mode and graphics. Help is this guide.");
     bullet(ui, "A button that opens a window stays lit while the window is open. Hover over any control to see what it does and its key.");
     sub(ui, "Panels");
-    bullet(ui, "Left: every parameter. Those marked ⟳ shape the terrain and apply on Regenerate terrain, which keeps all the life; New world starts over.");
+    bullet(ui, "Left: every parameter, its name in brass once it's off its default. Those marked ⟳ shape the terrain and apply on Regenerate terrain, which keeps all the life; New world starts over.");
     bullet(ui, "Right: population, charts, species and leaders. Bottom: the event log.");
-    bullet(ui, "The clock at the top, in every view, shows the day and the time of day.");
+    bullet(ui, "The clock at the top, in every view, shows the day and the time of day, with the sun or the moon on its way across the sky.");
     sub(ui, "Powers");
     para(ui, "The Powers menu on the toolbar's second row holds the acts of god; pick one, then click where it should fall.");
     bullet(ui, "Call a storm brings a storm down on the whole island for four minutes; the menu can calm it early.");

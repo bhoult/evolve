@@ -17,7 +17,7 @@ use bevy_egui::egui::{self, Color32, Pos2, Shape, vec2};
 use evolve_sim::snapshot::CreatureDetail;
 use evolve_sim::wiring::{Edge, Node, Wiring};
 
-const BACKGROUND: Color32 = Color32::from_rgb(9, 10, 18);
+const BACKGROUND: Color32 = crate::theme::WELL;
 /// How far the eye is from the middle of the brain, in brain half-lengths.
 const EYE: f32 = 3.4;
 /// The farthest anything is from the middle (the rims of the discs).
