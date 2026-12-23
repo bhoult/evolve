@@ -225,6 +225,9 @@ pub fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>, place
     let mut w = egui::Window::new(title)
         .default_pos(pos)
         .default_width(size.x)
+        // Never bigger than the screen, also once the screen has shrunk: the title bar, and the
+        // way to close it, would be out of reach.
+        .max_size((below_toolbar.size() - CHROME).max(vec2(200.0, 120.0)))
         .constrain_to(below_toolbar);
     if size.y > 0.0 {
         w = w.default_height(size.y);
@@ -347,12 +350,9 @@ pub fn sky_dial(ui: &mut egui::Ui, time: f32) {
 }
 
 /// The world's clock in one row: the sky at a glance, the day (counting from the first) and the
-/// time of day, and a word in brass while the world is paused.
-pub fn clock_row(ui: &mut egui::Ui, time: f32, day: impl std::fmt::Display, paused: bool) {
+/// time of day.
+pub fn clock_row(ui: &mut egui::Ui, time: f32, day: impl std::fmt::Display) {
     let minutes = (time * 24.0 * 60.0) as u32;
-    if paused {
-        ui.label(RichText::new("Paused").size(15.0).color(BRASS));
-    }
     sky_dial(ui, time);
     ui.label(RichText::new(format!("Day {day}")).size(15.0).color(DIM));
     ui.label(RichText::new(format!("{:02}:{:02}", minutes / 60, minutes % 60)).size(19.0).color(BRIGHT));

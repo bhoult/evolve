@@ -3,7 +3,7 @@
 //! loads and experiments marked.
 
 use bevy_egui::egui;
-use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoint, PlotPoints, VLine};
+use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoint, PlotPoints, Points, VLine};
 use evolve_sim::record::{self, Connection, METRICS, WorldRow};
 
 use crate::theme::{self, Place};
@@ -94,7 +94,7 @@ fn clock_offset(wall: f64) -> f64 {
 /// their labels never run into each other.
 fn clock_grid(g: GridInput) -> Vec<GridMark> {
     let (from, to) = g.bounds;
-    let steps = [300.0, 900.0, 1800.0, HOUR, 3.0 * HOUR, 6.0 * HOUR, 12.0 * HOUR, DAY, 2.0 * DAY, 7.0 * DAY, 14.0 * DAY, 30.0 * DAY];
+    let steps = [60.0, 300.0, 900.0, 1800.0, HOUR, 3.0 * HOUR, 6.0 * HOUR, 12.0 * HOUR, DAY, 2.0 * DAY, 7.0 * DAY, 14.0 * DAY, 30.0 * DAY];
     let step = steps.into_iter().find(|s| (to - from) / s <= 8.0).unwrap_or((to - from) / 8.0).max(1.0);
     let offset = clock_offset(from);
     let first = ((from + offset) / step).ceil() as i64;
@@ -166,8 +166,17 @@ pub fn reports_window(ctx: &egui::Context, st: &mut Reports, current_uid: u64, n
     st.open = open;
 }
 
+/// A world by its name (and its kind, unless the name says it) and when it was recorded, with
+/// nothing said twice.
 fn world_text(w: &WorldRow) -> String {
-    format!("{} ({}), {} to {}", w.name, w.kind, record::local_time_text(w.first_wall), record::local_time_text(w.last_wall))
+    let kind = if w.kind == "main" || w.name.to_lowercase().contains(&w.kind.to_lowercase()) { String::new() } else { format!(" ({})", w.kind) };
+    let (from, to) = (record::local_time_text(w.first_wall), record::local_time_text(w.last_wall));
+    let to = match (from.split_once(' '), to.split_once(' ')) {
+        _ if from == to => String::new(),
+        (Some((a, _)), Some((b, time))) if a == b => format!(" to {time}"),
+        _ => format!(" to {to}"),
+    };
+    format!("{}{kind}, {from}{to}", w.name)
 }
 
 fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
@@ -182,7 +191,7 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
     ui.horizontal_wrapped(|ui| {
         ui.weak("World");
         let current = st.worlds.iter().find(|w| Some(w.id) == st.shown).map(world_text).unwrap_or_default();
-        egui::ComboBox::from_id_salt("reports world").width(380.0).selected_text(current).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("reports world").width(380.0).height(400.0).selected_text(current).show_ui(ui, |ui| {
             dirty |= ui.selectable_value(&mut st.world, None, "The world on screen").changed();
             for w in &st.worlds {
                 dirty |= ui.selectable_value(&mut st.world, Some(w.id), world_text(w)).changed();
@@ -307,6 +316,10 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
                     continue;
                 }
                 let (name, color) = named(*grp);
+                // A few points make a line too short to see, or none.
+                if points.len() < 30 {
+                    p.points(Points::new(name.clone(), PlotPoints::Borrowed(points)).color(color).radius(2.5));
+                }
                 p.line(Line::new(name, PlotPoints::Borrowed(points)).color(color).width(1.5));
             }
         });

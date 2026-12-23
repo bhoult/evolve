@@ -748,8 +748,10 @@ fn toolbar(
             let time = snap.weather.time_of_day.rem_euclid(1.0);
             let from = ui.cursor().left();
             ui.spacing_mut().item_spacing.x = 10.0;
-            theme::clock_row(ui, time, snap.day, snap.paused);
-            let width = ui.cursor().left() - from;
+            theme::clock_row(ui, time, snap.day);
+            // It wrapped, being wider than last frame: start again from a width that's sure to do.
+            let width = ui.cursor().left() - from + 4.0;
+            let width = if width > 100.0 { width } else { 300.0 };
             ui.ctx().data_mut(|d| d.insert_temp(id, width));
         });
     });
@@ -877,8 +879,13 @@ fn param_widget(ui: &mut egui::Ui, info: &ParamInfo, r: ParamRef<'_>, default: f
             ui.add(egui::Label::new(text).wrap().sense(egui::Sense::click()))
         });
         let back = off && name.inner.double_clicked();
-        ui.spacing_mut().interact_size.x = 54.0;
-        ui.spacing_mut().slider_width = (ui.available_width() - 54.0 - ui.spacing().item_spacing.x).max(50.0);
+        // In a space of its own that can't be outgrown: a row wider than the panel, by a long
+        // figure, would widen the panel, frame after frame, across the whole screen.
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y), egui::Sense::hover());
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        const FIGURE: f32 = 58.0;
+        ui.spacing_mut().interact_size.x = FIGURE;
+        ui.spacing_mut().slider_width = (rect.width() - FIGURE - ui.spacing().item_spacing.x).max(50.0);
         let resp = match r {
             ParamRef::F32(x) => {
                 if back {
@@ -1173,7 +1180,7 @@ fn stats_panel(
                 };
                 section(ui, "world", "World", |ui| {
                     let mut row = |k: &str, v: String| theme::fact(ui, k, v);
-                    row("Creatures", format!("{n} (topped up to {}, at most {})", snap.params.min_population, snap.params.max_population));
+                    row("Creatures", format!("{n} (kept to {}–{})", snap.params.min_population, snap.params.max_population));
                     row("Plants", format!("{}", snap.plants.len()));
                     row("Meat", format!("{}", snap.meat.len()));
                     row("Rocks and stones", format!("{}", snap.obstacles.len()));
@@ -1966,7 +1973,7 @@ fn zoo_window(
                 });
                 ui.separator();
                 let most = theme::room_below(ui, 900.0);
-                egui::ScrollArea::vertical().id_salt("zoo creature").max_height(most).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("zoo creature").max_height(most).show(ui, |ui| ui.vertical(|ui| {
                     let Some(e) = selected else {
                         return;
                     };
@@ -2036,7 +2043,7 @@ fn zoo_window(
                             ui.label("Reading its genome…");
                         }
                     }
-                });
+                }));
             });
         });
     st.show_zoo = open;
@@ -2202,7 +2209,7 @@ fn clock(ctx: &mut egui::Context, snap: &Snapshot) {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    theme::clock_row(ui, time, snap.day, false);
+                    theme::clock_row(ui, time, snap.day);
                 });
             });
         });
@@ -2350,7 +2357,8 @@ impl Default for BrainView {
             limits: [
                 SketchLimits::default(),
                 SketchLimits::default(),
-                SketchLimits { neurons: usize::MAX, connections: 20_000 },
+                // More turn to a grey haze, the colors of one showing through another.
+                SketchLimits { neurons: usize::MAX, connections: 4_000 },
             ],
             neural: Default::default(),
             solid: Default::default(),
