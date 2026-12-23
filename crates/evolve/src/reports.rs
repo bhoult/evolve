@@ -128,7 +128,7 @@ pub fn reports_window(ctx: &egui::Context, st: &mut Reports, current_uid: u64, n
     }
     st.read(current_uid, now);
     let mut open = st.open;
-    theme::window(ctx, "Reports", Place::Left, egui::vec2(760.0, 700.0))
+    theme::window(ctx, "Reports", Place::Left, egui::vec2(theme::REPORTS_WIDTH, 1000.0))
         .open(&mut open)
         .vscroll(true)
         .show(ctx, |ui| filters_and_graphs(ui, st));

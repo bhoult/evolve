@@ -48,6 +48,8 @@ pub struct AppSettings {
     pub slowest: f32,
     /// Move brains off the GPU when less than this much of its memory is free, GB.
     pub vram_free_gb: f32,
+    /// How big the interface is drawn: 1 is its usual size.
+    pub interface_scale: f32,
 }
 
 impl Default for AppSettings {
@@ -58,6 +60,7 @@ impl Default for AppSettings {
             give_way_below: c.give_way_below,
             slowest: c.slowest,
             vram_free_gb: c.vram_free_mb / 1000.0,
+            interface_scale: 1.0,
         }
     }
 }

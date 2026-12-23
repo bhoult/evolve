@@ -219,12 +219,12 @@ fn controls(ui: &mut egui::Ui) {
     bullet(ui, "Pause, Step and Speed run the world. Beside them: how long it has run, how fast it runs against real time, and frames a second.");
     bullet(ui, "Director hands the camera over, Record makes a video, and the slider and Mute set the sound.");
     bullet(ui, "Save / Load lists every saved world; New world… starts over with the current parameters. Both ask before they replace the world on screen.");
-    bullet(ui, "Zoo keeps the best creatures from every world. Reports graphs how each world has done over the days. Computer graphs how much of the CPU, GPU and memory evolve uses against other programs. Settings holds this computer's own settings: low priority mode and graphics. Help is this guide.");
+    bullet(ui, "Zoo keeps the best creatures from every world. Reports graphs how each world has done over the days. Computer graphs how much of the CPU, GPU and memory evolve uses against other programs. Settings holds this computer's own settings: low priority mode, the size of text and panels, and graphics. Help is this guide.");
     bullet(ui, "A button that opens a window stays lit while the window is open. Hover over any control to see what it does and its key.");
     sub(ui, "Panels");
-    bullet(ui, "Left: every parameter, its name in brass once it's off its default. Those marked ⟳ shape the terrain and apply on Regenerate terrain, which keeps all the life; New world starts over.");
-    bullet(ui, "Right: population, charts, species and leaders. Bottom: the event log.");
-    bullet(ui, "The clock at the top, in every view, shows the day and the time of day, with the sun or the moon on its way across the sky.");
+    bullet(ui, "Left: every parameter, in groups that open with a click. One that's off its default has its name in brass (double-click the name to set it back), its group says how many are, and Only changed lists them all. Those marked ⟳ under World shape the terrain and apply on Regenerate terrain, which keeps all the life; New world starts over.");
+    bullet(ui, "Right: the world in numbers, the species, the leaders, and charts of its history. Bottom: the latest events.");
+    bullet(ui, "The clock at the end of the toolbar (at the top of the screen in the director's view) shows the day and the time of day, with the sun or the moon on its way across the sky.");
     sub(ui, "Powers");
     para(ui, "The Powers menu on the toolbar's second row holds the acts of god; pick one, then click where it should fall.");
     bullet(ui, "Call a storm brings a storm down on the whole island for four minutes; the menu can calm it early.");

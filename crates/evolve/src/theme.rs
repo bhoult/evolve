@@ -5,7 +5,7 @@
 
 use bevy_egui::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Shadow, Stroke,
-    TextStyle, Vec2, pos2, vec2,
+    TextStyle, Vec2, pos2, text::{LayoutJob, TextFormat}, vec2,
 };
 use bevy_egui::{EguiContexts, egui::epaint::Shape};
 use egui_plot::{Corner, Legend, PlotPoint};
@@ -133,13 +133,13 @@ pub fn overlay_frame() -> Frame {
     Frame::new().fill(glass(240)).corner_radius(10.0).inner_margin(Margin::symmetric(14, 7))
 }
 
-/// How far down from the top of the free part of the screen the clock reaches, with a gap: where
-/// notices and windows may start.
+/// How far down from the top of the screen the clock reaches in the director's view, with a gap:
+/// where notices may start.
 pub const BELOW_CLOCK: f32 = 58.0;
 
 /// Where a window opens. The creature's windows (inspector, genome, brain) sit side by side with
-/// the creature in view, and Reports and Computer do too. All start below the clock; any can be
-/// moved anywhere below it.
+/// the creature in view, and Reports and Computer do too. Any can be moved anywhere below the
+/// toolbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Inspector,
@@ -151,75 +151,116 @@ pub enum Place {
 }
 
 /// A window's margins, both sides, and its title bar.
-const CHROME: Vec2 = vec2(26.0, 66.0);
+const CHROME: Vec2 = vec2(26.0, 71.0);
+/// The strip of island round the panels, and round the windows.
+const EDGE: f32 = 6.0;
 const GAP: f32 = 8.0;
 const INSPECTOR_WIDTH: f32 = 350.0;
 /// Reports makes room for Computer beside it.
+pub const REPORTS_WIDTH: f32 = 760.0;
 const COMPUTER_WIDTH: f32 = 500.0;
+/// How much of the view the creature's windows leave open between them where there's room.
+const OPEN_VIEW: f32 = 480.0;
 
 /// Where a window opens and how big its contents are, on a screen `full` of which the panels
-/// leave `free`. A wanted height of 0 is as high as its contents.
+/// leave `free`. Beside the panels when there's room; else right over a whole panel, from its top
+/// to its bottom, as half a panel's text sticking out from under a window reads as a fault. A
+/// wanted height of 0 is as high as its contents.
 fn placed(full: Rect, free: Rect, place: Place, want: Vec2) -> (Pos2, Vec2) {
-    let top = free.top() + BELOW_CLOCK;
-    let height = want.y.min((free.bottom() - top - CHROME.y - GAP).max(160.0));
+    let (left_end, right_end) = (full.left() + EDGE, full.right() - EDGE);
+    let top = free.top() + EDGE;
+    let height = want.y.min((free.bottom() - EDGE - top - CHROME.y).max(160.0));
     let brain_width = (full.width() * 0.375).clamp(480.0, 600.0);
-    let brain_left = full.right() - GAP - brain_width - CHROME.x;
     let inspector_outer = INSPECTOR_WIDTH + CHROME.x;
+    let creature_fits = free.width() >= inspector_outer + brain_width + CHROME.x + OPEN_VIEW;
+    let brain_left = if creature_fits { free.right() - EDGE } else { right_end } - brain_width - CHROME.x;
     // Beside the parameters if that leaves the middle of the view clear, else over them.
-    let beside = free.left() + GAP + inspector_outer + 30.0 <= full.center().x;
-    let inspector_left = if beside { free.left() + GAP } else { full.left() + GAP };
-    let most = full.width() - 2.0 * GAP - CHROME.x;
+    let beside = free.left() + EDGE + inspector_outer + 30.0 <= full.center().x;
+    let inspector_left = if beside { free.left() + EDGE } else { left_end };
+    // Reports and Computer, judged together so they agree on whether both fit.
+    let graphs_fit = free.width() >= REPORTS_WIDTH + COMPUTER_WIDTH + 2.0 * (CHROME.x + GAP);
     let (left, width) = match place {
         Place::Inspector => (inspector_left, INSPECTOR_WIDTH),
         Place::Brain => (brain_left, brain_width),
         Place::Genome => {
-            let (from, to) = if beside {
-                (full.left() + GAP, inspector_left - GAP)
+            let after = inspector_left + inspector_outer + GAP;
+            let (from, to) = if after + want.x + CHROME.x + 30.0 <= full.center().x {
+                (after, brain_left - GAP)
+            } else if beside {
+                (left_end, inspector_left - GAP)
             } else {
-                (inspector_left + inspector_outer + GAP, brain_left - GAP)
+                (after, brain_left - GAP)
             };
             (from, (to - from - CHROME.x).clamp(260.0, want.x.max(260.0)))
         }
-        Place::Left => (full.left() + GAP, want.x.min(most - COMPUTER_WIDTH - CHROME.x - GAP)),
+        Place::Left => {
+            let most = full.width() - 2.0 * (EDGE + CHROME.x) - COMPUTER_WIDTH - GAP;
+            (if graphs_fit { free.left() + EDGE } else { left_end }, want.x.min(most))
+        }
         Place::Middle => {
-            let w = want.x.min(most);
-            (full.center().x - (w + CHROME.x) / 2.0, w)
+            let outer = want.x + CHROME.x;
+            if outer + 2.0 * EDGE <= free.width() {
+                (free.center().x - outer / 2.0, want.x)
+            } else if left_end + outer + EDGE <= free.right() {
+                (left_end, want.x)
+            } else {
+                (left_end, right_end - left_end - CHROME.x)
+            }
         }
         Place::Right => {
             let w = want.x.min(COMPUTER_WIDTH);
-            (full.right() - GAP - w - CHROME.x, w)
+            (if graphs_fit { free.right() - EDGE } else { right_end } - w - CHROME.x, w)
         }
     };
     (pos2(left, top).round(), vec2(width, height).round())
 }
 
 /// A window that opens at `place`, with contents of `size` (height 0: as high as they are). Call
-/// it after the panels, which it stays clear of.
+/// it after the panels, which it goes by.
 pub fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>, place: Place, size: Vec2) -> egui::Window<'a> {
     let (full, free) = (ctx.content_rect(), ctx.available_rect());
     let (pos, size) = placed(full, free, place, size);
     // Held there whatever the screen does later: egui slides a window that no longer fits up.
-    let below_clock = Rect::from_min_max(pos2(full.left(), free.top() + BELOW_CLOCK), full.max);
+    let below_toolbar = Rect::from_min_max(pos2(full.left(), free.top()), full.max);
     let mut w = egui::Window::new(title)
         .default_pos(pos)
         .default_width(size.x)
-        .constrain_to(below_clock);
+        .constrain_to(below_toolbar);
     if size.y > 0.0 {
         w = w.default_height(size.y);
     }
     w
 }
 
-/// How high a list may be so the window it ends stays on the screen.
+/// How high a list may be so the window it ends stays clear of the bottom of the screen.
 pub fn room_below(ui: &egui::Ui, most: f32) -> f32 {
-    (ui.ctx().content_rect().bottom() - ui.cursor().top() - 30.0).clamp(120.0, most)
+    (ui.ctx().available_rect().bottom() - ui.cursor().top() - EDGE - 14.0).clamp(120.0, most)
 }
 
 /// A part of a panel or window under its title, folded away with a click on the title. `id` keeps
 /// it folded or open while a count in the title changes; `force` holds it open.
 pub fn section(ui: &mut egui::Ui, id: impl std::hash::Hash, title: impl Into<String>, open: bool, force: bool, add: impl FnOnce(&mut egui::Ui)) {
+    section_with(ui, id, title, "", open, force, add);
+}
+
+/// A `section` with something small in brass after its title.
+pub fn section_with(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    title: impl Into<String>,
+    aside: &str,
+    open: bool,
+    force: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(RichText::new(title.into()).size(16.0).color(BRIGHT))
+    let mut text = LayoutJob::default();
+    let part = |size: f32, color: Color32| TextFormat { valign: Align::Center, ..TextFormat::simple(FontId::proportional(size), color) };
+    text.append(&title.into(), 0.0, part(16.0, BRIGHT));
+    if !aside.is_empty() {
+        text.append(aside, 8.0, part(12.0, BRASS));
+    }
+    egui::CollapsingHeader::new(text)
         .id_salt(id)
         .default_open(open)
         .open(force.then_some(true))
@@ -305,6 +346,18 @@ pub fn sky_dial(ui: &mut egui::Ui, time: f32) {
     }
 }
 
+/// The world's clock in one row: the sky at a glance, the day (counting from the first) and the
+/// time of day, and a word in brass while the world is paused.
+pub fn clock_row(ui: &mut egui::Ui, time: f32, day: impl std::fmt::Display, paused: bool) {
+    let minutes = (time * 24.0 * 60.0) as u32;
+    if paused {
+        ui.label(RichText::new("Paused").size(15.0).color(BRASS));
+    }
+    sky_dial(ui, time);
+    ui.label(RichText::new(format!("Day {day}")).size(15.0).color(DIM));
+    ui.label(RichText::new(format!("{:02}:{:02}", minutes / 60, minutes % 60)).size(19.0).color(BRIGHT));
+}
+
 /// A graph's legend: small, in the graph's own order, and at the left, clear of the latest values.
 pub fn legend() -> Legend {
     Legend::default().text_style(TextStyle::Small).position(Corner::LeftTop).follow_insertion_order(true).background_alpha(0.85)
@@ -346,19 +399,38 @@ mod tests {
 
     #[test]
     fn windows_open_clear_of_each_other() {
-        for (size, side, bar) in [(vec2(1600.0, 900.0), 360.0, 66.0), (vec2(1280.0, 720.0), 300.0, 96.0)] {
+        for (size, side, bar) in [
+            (vec2(4096.0, 2160.0), 372.0, 62.0),
+            (vec2(1600.0, 900.0), 372.0, 62.0),
+            (vec2(1280.0, 720.0), 302.0, 92.0),
+        ] {
             let full = Rect::from_min_size(Pos2::ZERO, size);
             let free = Rect::from_min_max(pos2(side, bar), pos2(size.x - side, size.y - 50.0));
             for group in [&[Place::Inspector, Place::Genome, Place::Brain][..], &[Place::Left, Place::Right][..]] {
                 for (i, &a) in group.iter().enumerate() {
                     let r = outer(full, free, a);
                     assert!(full.contains_rect(r), "{a:?} fits {size}: {r}");
-                    assert!(r.top() >= bar + BELOW_CLOCK, "{a:?} is below the clock");
+                    assert!(r.top() >= bar, "{a:?} is below the toolbar");
+                    // Over the whole width of a side panel or clear of it, never over a part.
+                    for (l, right) in [(EDGE, side - EDGE), (size.x - side + EDGE, size.x - EDGE)] {
+                        let (clear, over) = (r.right() <= l || r.left() >= right, r.left() <= l && r.right() >= right);
+                        assert!(clear || over, "{a:?} cuts a panel on {size}: {r}");
+                    }
                     for &b in &group[i + 1..] {
                         assert!(!r.intersects(outer(full, free, b)), "{a:?} and {b:?} on {size}");
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn big_windows_cover_whole_panels() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let free = Rect::from_min_max(pos2(372.0, 62.0), pos2(1228.0, 850.0));
+        for (want, left, right) in [(480.0, 372.0, 1228.0), (1000.0, EDGE, 1228.0), (1300.0, EDGE, 1600.0 - EDGE)] {
+            let (pos, size) = placed(full, free, Place::Middle, vec2(want, 0.0));
+            assert!(pos.x >= left && pos.x + size.x + CHROME.x <= right, "{want}: {pos:?} {size:?}");
         }
     }
 
