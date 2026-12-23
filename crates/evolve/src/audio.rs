@@ -1,8 +1,8 @@
 //! Sound, all synthesized (no sound files): wind, rain, surf, streams and thunder, set by the
-//! weather, the time of day and where the camera is; the creatures' own calls, each in its genetic voice; and bites, kills,
-//! births, new generations, splashes, bubbles and bodies hitting the ground. Every sound comes
-//! from where it happens (left or right); with distance from the camera it fades, dulls and
-//! echoes more.
+//! weather, the time of day and where the camera is; the creatures' own calls, each in its
+//! genetic voice; bites, kills, births, new generations, splashes, bubbles and bodies hitting the
+//! ground; and acts of god. Every sound comes from where it happens (left or right); with
+//! distance from the camera it fades, dulls and echoes more, and under water it's muffled.
 //!
 //! The synth (`synth.rs`) runs on the audio device's thread (cpal). Bevy hands it ambience levels
 //! through atomics and one-shot sounds through a channel, so the two never wait on each other.
@@ -422,7 +422,8 @@ fn feed_audio(
         .iter()
         .map(|&([x, z], s, _)| s * (1.0 - Vec2::new(x - pos.x, z - pos.z).length() / 150.0).clamp(0.0, 1.0))
         .fold(0.0f32, f32::max);
-    store(&lv.wind, (wind * (0.5 + 0.5 * (1.0 - near))).max(1.2 * roar).max(0.9 * wave));
+    // Even still air stirs a little, or a fair day would be dead silent.
+    store(&lv.wind, ((0.1 + 0.9 * wind) * (0.55 + 0.45 * (1.0 - near))).max(1.2 * roar).max(0.9 * wave));
     store(&lv.rain, w.rain * (0.4 + 0.6 * near));
     // Loudest at the shoreline, where land and water meet.
     let surf = (4.0 * water * (1.0 - water) * 0.8 + water * 0.2) * near * (0.6 + 0.6 * wind.min(1.0));
