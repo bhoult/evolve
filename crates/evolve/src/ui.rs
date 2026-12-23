@@ -1010,6 +1010,7 @@ fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, open: &mut bool, s:
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             ui.checkbox(&mut gfx.flow, "Flowing water");
+            ui.checkbox(&mut gfx.grass, "Grass").on_hover_text("Blades of grass near the camera");
             ui.checkbox(&mut gfx.lod_tint, "Tint terrain detail levels")
                 .on_hover_text("Ground drawn coarser far away is tinted green, yellow, orange and red as its detail halves");
         });

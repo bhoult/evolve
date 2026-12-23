@@ -181,8 +181,8 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
     let ndv = max(dot(pbr.N, pbr.V), 0.0001);
-    let lost = col * (1.0 - shade) * F_AB(1.0, ndv).x * lights.ambient_color.rgb * pbr.diffuse_occlusion;
-    out.color = vec4<f32>(out.color.rgb + lost * view.exposure, 1.0);
+    let lost = col * (1.0 - shade) * F_AB(1.0, ndv).x * env.ambient.rgb * pbr.diffuse_occlusion;
+    out.color = vec4<f32>(out.color.rgb + lost, 1.0);
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     return out;
 }
