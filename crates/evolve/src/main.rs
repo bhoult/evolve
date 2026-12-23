@@ -21,6 +21,7 @@ mod recording;
 mod reports;
 mod scene;
 mod settings;
+mod skin;
 mod sky;
 mod splash;
 mod sync;
@@ -329,7 +330,14 @@ fn main() -> AppExit {
             audio::AudioPlugin,
             recording::RecordingPlugin,
         ))
-        .add_plugins((miracles::MiraclesPlugin, observatory::ObservatoryPlugin, flow::FlowPlugin, grass::GrassPlugin, settings::SettingsPlugin))
+        .add_plugins((
+            miracles::MiraclesPlugin,
+            observatory::ObservatoryPlugin,
+            flow::FlowPlugin,
+            grass::GrassPlugin,
+            settings::SettingsPlugin,
+            skin::SkinPlugin,
+        ))
         .add_systems(PreUpdate, refresh_snapshot)
         .add_systems(Update, (auto_screenshot, load_after))
         .add_systems(Last, log_slow_frames);

@@ -13,6 +13,8 @@ use evolve_sim::sim::ObstacleShape;
 use evolve_sim::sim::PlantKind;
 use evolve_sim::snapshot::{CreatureView, FruitView, TreeView};
 
+use crate::camera::MainCamera;
+use crate::skin::{self, Hide, Hides, SkinExt};
 use crate::{Interp, Snap};
 
 pub struct SyncPlugin;
@@ -79,9 +81,14 @@ pub struct ViewSettings {
 
 #[derive(Resource)]
 struct Shared3d {
-    cube: Handle<Mesh>,
-    sphere: Handle<Mesh>,
-    eye: Handle<Mesh>,
+    trunk: Handle<Mesh>,
+    paddle: Handle<Mesh>,
+    /// One for each eye colour.
+    eyes: Vec<Handle<Mesh>>,
+    meat: Vec<Handle<Mesh>>,
+    fruit: Handle<Mesh>,
+    stones: Vec<Handle<Mesh>>,
+    boulders: Vec<Handle<Mesh>>,
     plant: Handle<Mesh>,
     plant_mat: Handle<StandardMaterial>,
     meat_mat: Handle<StandardMaterial>,
@@ -99,7 +106,9 @@ struct CreatureEnt {
     /// The entities carrying `PartOf`, which clicks find, and the eyes.
     tagged: Vec<Entity>,
     eyes: Vec<Entity>,
-    material: Handle<StandardMaterial>,
+    /// How open the eyes were drawn last, so only blinking ones are touched.
+    open: f32,
+    material: Hide,
     look: ([f32; 3], [f32; 3]),
 }
 
@@ -109,7 +118,7 @@ const DEATH_FADE: f64 = 3.0;
 /// The body of a creature that just died, left where it fell while it fades out.
 struct Dying {
     parts: Vec<Entity>,
-    material: Handle<StandardMaterial>,
+    material: Hide,
     color: [f32; 3],
     since: f64,
 }
@@ -133,11 +142,10 @@ struct Outline {
     creature: u64,
     /// The creature's first part when the shells were made: a new one means the body was rebuilt.
     root: Entity,
-    shells: Vec<Entity>,
+    shells: Vec<(Entity, PartShape)>,
+    /// How wide the rim was last drawn.
+    width: f32,
 }
-
-/// How thick the selected creature's rim is, against the size of its biggest part.
-const OUTLINE: f32 = 0.15;
 
 impl Plugin for SyncPlugin {
     fn build(&self, app: &mut App) {
@@ -164,14 +172,18 @@ fn setup_assets(
         })
     };
     commands.insert_resource(Shared3d {
-        cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        sphere: meshes.add(Sphere::new(0.5).mesh().ico(3).unwrap()),
-        eye: meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap()),
+        trunk: meshes.add(skin::trunk_mesh()),
+        paddle: meshes.add(skin::paddle_mesh()),
+        eyes: skin::eye_meshes().into_iter().map(|m| meshes.add(m)).collect(),
+        meat: skin::meat_meshes().into_iter().map(|m| meshes.add(m)).collect(),
+        fruit: meshes.add(skin::fruit_mesh()),
+        stones: skin::stone_meshes().into_iter().map(|m| meshes.add(m)).collect(),
+        boulders: skin::boulder_meshes().into_iter().map(|m| meshes.add(m)).collect(),
         plant: meshes.add(Cone::new(0.35, 0.9)),
         plant_mat: mat(&mut materials, Color::srgb(0.18, 0.55, 0.14), 0.9),
-        meat_mat: mat(&mut materials, Color::srgb(0.55, 0.12, 0.10), 0.6),
-        fruit_mat: mat(&mut materials, Color::srgb(0.92, 0.42, 0.12), 0.45),
-        eye_mat: mat(&mut materials, Color::srgb(0.03, 0.03, 0.03), 0.2),
+        meat_mat: mat(&mut materials, skin::MEAT, 0.6),
+        fruit_mat: mat(&mut materials, skin::FRUIT, 0.38),
+        eye_mat: mat(&mut materials, Color::WHITE, 0.12),
         rock_mat: mat(&mut materials, Color::srgb(0.42, 0.41, 0.40), 0.95),
         boulder_mat: mat(&mut materials, Color::srgb(0.55, 0.45, 0.35), 0.85),
         // Unlit, and bright enough to bloom a little; only its inside faces are drawn. Its colour
@@ -186,7 +198,7 @@ fn setup_assets(
     });
 }
 
-fn creature_look(c: &CreatureView, mode: ColorMode, selected: bool) -> ([f32; 3], [f32; 3]) {
+fn creature_look(c: &CreatureView, mode: ColorMode) -> ([f32; 3], [f32; 3]) {
     let color = match mode {
         ColorMode::Lineage => c.color,
         ColorMode::Diet => {
@@ -206,8 +218,6 @@ fn creature_look(c: &CreatureView, mode: ColorMode, selected: bool) -> ([f32; 3]
     let emissive = if c.heaven {
         // The blessing of heaven: a golden glow (blooming in the light of the HDR camera).
         [2.4, 1.8, 0.55]
-    } else if selected {
-        [0.45, 0.35, 0.02]
     } else if c.attacking {
         [2.0, 0.1, 0.05]
     } else if c.mating {
@@ -228,19 +238,21 @@ fn sync_creatures(
     mut mirror: ResMut<Mirror>,
     mut shared: ResMut<Shared3d>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut hides: Hides,
     mut transforms: Query<&mut Transform>,
+    camera: Query<&GlobalTransform, With<MainCamera>>,
     interp: Res<Interp>,
     time: Res<Time>,
 ) {
     let _cost = crate::FrameCost::start("sync_creatures");
     let snap = &snap.0;
-    let alpha = interp.alpha(time.elapsed_secs_f64());
+    let now = time.elapsed_secs_f64();
+    let alpha = interp.alpha(now);
     let selected = snap.selected.as_ref().map(|s| s.id);
     let mut alive = HashSet::with_capacity(snap.creatures.len());
     for c in &snap.creatures {
         alive.insert(c.id);
-        let look = creature_look(c, view.color_mode, selected == Some(c.id));
+        let look = creature_look(c, view.color_mode);
         if let Some(ent) = mirror.creatures.get_mut(&c.id)
             && ent.parts.len() == c.parts.len()
         {
@@ -260,9 +272,20 @@ fn sync_creatures(
                     tf.rotation = rot;
                 }
             }
+            let open = skin::eyes_open(c.id, now);
+            if ent.open != open
+                && let Some(PartShape::Box { half }) = c.parts.first().map(|p| p.shape)
+            {
+                ent.open = open;
+                for (&e, side) in ent.eyes.iter().zip([-1.0, 1.0]) {
+                    if let Ok(mut tf) = transforms.get_mut(e) {
+                        *tf = skin::eye_transform(half, side, open);
+                    }
+                }
+            }
             if ent.look != look {
                 ent.look = look;
-                if let Some(m) = materials.get_mut(&ent.material) {
+                if let Some(m) = hides.get_mut(&ent.material) {
                     m.base_color = Color::srgb(look.0[0], look.0[1], look.0[2]);
                     m.emissive = LinearRgba::rgb(look.1[0], look.1[1], look.1[2]);
                 }
@@ -274,12 +297,8 @@ fn sync_creatures(
                 commands.entity(e).despawn();
             }
         }
-        let material = materials.add(StandardMaterial {
-            base_color: Color::srgb(look.0[0], look.0[1], look.0[2]),
-            emissive: LinearRgba::rgb(look.1[0], look.1[1], look.1[2]),
-            perceptual_roughness: 0.55,
-            ..default()
-        });
+        // The markings come from its genes, whatever the colouring shows.
+        let material = hides.add(look.0, look.1, SkinExt::new(c.color, c.diet, c.id));
         let mut parts = Vec::with_capacity(c.parts.len());
         let (mut tagged, mut eyes) = (Vec::with_capacity(c.parts.len()), Vec::new());
         for (k, p) in c.parts.iter().enumerate() {
@@ -290,68 +309,41 @@ fn sync_creatures(
                 part: k as u16,
             };
             let e = match p.shape {
-                // The torso (part 0) is the head end and gets eyes; other boxes are spine
-                // segments and paddles.
-                PartShape::Box { half } if k == 0 => {
-                    let h = Vec3::from_array(half);
-                    let eye_r = (h.y.min(h.z) * 0.45).clamp(0.035, 0.09);
-                    let eye_at = |side: f32| {
-                        Transform::from_xyz(h.x, h.y * 0.4, side * h.z * 0.45)
-                            .with_scale(Vec3::splat(eye_r))
-                    };
-                    commands
-                        .spawn((root, Visibility::default()))
-                        .with_children(|b| {
-                            tagged.push(
-                                b.spawn((
-                                    Mesh3d(shared.cube.clone()),
-                                    MeshMaterial3d(material.clone()),
-                                    Transform::from_scale(h * 2.0),
-                                    tag,
+                PartShape::Box { half } => {
+                    let e = commands.spawn((root, Visibility::default())).id();
+                    let mesh = if skin::is_paddle(k, half) { &shared.paddle } else { &shared.trunk };
+                    let mut body =
+                        commands.spawn((Mesh3d(mesh.clone()), Transform::from_scale(Vec3::from_array(half) * 2.0), tag, ChildOf(e)));
+                    material.dress(&mut body);
+                    tagged.push(body.id());
+                    // The torso (part 0) is the head end and gets eyes; other boxes are spine
+                    // segments and paddles.
+                    if k == 0 {
+                        let eye = &shared.eyes[skin::pick(c.id, shared.eyes.len())];
+                        eyes.extend([-1.0, 1.0].map(|side| {
+                            commands
+                                .spawn((
+                                    Mesh3d(eye.clone()),
+                                    MeshMaterial3d(shared.eye_mat.clone()),
+                                    skin::eye_transform(half, side, 1.0),
+                                    ChildOf(e),
                                 ))
-                                .id(),
-                            );
-                            for side in [-1.0, 1.0] {
-                                eyes.push(
-                                    b.spawn((
-                                        Mesh3d(shared.eye.clone()),
-                                        MeshMaterial3d(shared.eye_mat.clone()),
-                                        eye_at(side),
-                                    ))
-                                    .id(),
-                                );
-                            }
-                        })
-                        .id()
+                                .id()
+                        }));
+                    }
+                    e
                 }
-                PartShape::Box { half } => commands
-                    .spawn((root, Visibility::default()))
-                    .with_children(|b| {
-                        tagged.push(
-                            b.spawn((
-                                Mesh3d(shared.cube.clone()),
-                                MeshMaterial3d(material.clone()),
-                                Transform::from_scale(Vec3::from_array(half) * 2.0),
-                                tag,
-                            ))
-                            .id(),
-                        );
-                    })
-                    .id(),
                 PartShape::Capsule { half_height, radius } => {
                     let key = ((half_height * 200.0).round() as u32, (radius * 200.0).round() as u32);
                     let mesh = shared
                         .capsules
                         .entry(key)
-                        .or_insert_with(|| {
-                            meshes.add(Capsule3d::new(key.1 as f32 / 200.0, key.0 as f32 / 100.0))
-                        })
+                        .or_insert_with(|| meshes.add(skin::limb_mesh(key.1 as f32 / 200.0, key.0 as f32 / 200.0)))
                         .clone();
-                    let e = commands
-                        .spawn((root, Mesh3d(mesh), MeshMaterial3d(material.clone()), tag))
-                        .id();
-                    tagged.push(e);
-                    e
+                    let mut e = commands.spawn((root, Mesh3d(mesh), tag));
+                    material.dress(&mut e);
+                    tagged.push(e.id());
+                    e.id()
                 }
             };
             parts.push(e);
@@ -362,6 +354,7 @@ fn sync_creatures(
                 parts,
                 tagged,
                 eyes,
+                open: 1.0,
                 material,
                 look,
             },
@@ -381,7 +374,6 @@ fn sync_creatures(
         .collect();
     // A dead creature doesn't just vanish: its body stays where it fell, no longer clickable,
     // and greys and fades out.
-    let now = time.elapsed_secs_f64();
     for id in gone {
         if let Some(ent) = mirror.creatures.remove(&id) {
             for &e in &ent.eyes {
@@ -390,7 +382,7 @@ fn sync_creatures(
             for &e in &ent.tagged {
                 commands.entity(e).remove::<PartOf>();
             }
-            if let Some(m) = materials.get_mut(&ent.material) {
+            if let Some(m) = hides.get_mut(&ent.material) {
                 m.emissive = LinearRgba::BLACK;
                 m.alpha_mode = AlphaMode::Blend;
             }
@@ -402,17 +394,18 @@ fn sync_creatures(
             });
         }
     }
-    outline(&mut commands, &mut mirror, &shared, &mut meshes, &mut materials, &snap.creatures, selected, now);
+    let eye = camera.single().map_or(Vec3::ZERO, |t| t.translation());
+    outline(&mut commands, &mut mirror, &shared, &mut hides.plain, &mut transforms, &snap.creatures, selected, eye, now);
     mirror.dying.retain(|d| {
         let t = ((now - d.since) / DEATH_FADE) as f32;
         if t >= 1.0 {
             for &e in &d.parts {
                 commands.entity(e).despawn();
             }
-            materials.remove(&d.material);
+            hides.remove(&d.material);
             return false;
         }
-        if let Some(m) = materials.get_mut(&d.material) {
+        if let Some(m) = hides.get_mut(&d.material) {
             // Grey within the first third, transparent by the end.
             let [r, g, b] = d.color;
             let grey = 0.5 * (0.3 * r + 0.59 * g + 0.11 * b);
@@ -427,6 +420,8 @@ fn sync_creatures(
 /// Rings the selected creature: each body part gets a slightly bigger copy of itself with only its
 /// inside drawn, so a rim shows round the body's outline (and at its joints). The rim is the colour
 /// opposite the creature's own, so it stands out from the body whatever its colour, and pulses.
+/// It's as many pixels wide near as far (`eye` is where the camera is), so it neither hides the
+/// body close by nor vanishes from afar.
 /// Unlit and casting no shadow, it shows in shade and at night. Made again when the selection
 /// changes or the body is rebuilt, and gone when the creature dies.
 #[allow(clippy::too_many_arguments)]
@@ -434,10 +429,11 @@ fn outline(
     commands: &mut Commands,
     mirror: &mut Mirror,
     shared: &Shared3d,
-    meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    transforms: &mut Query<&mut Transform>,
     creatures: &[CreatureView],
     selected: Option<u64>,
+    eye: Vec3,
     now: f64,
 ) {
     if let Some(o) = &mirror.outline
@@ -447,38 +443,62 @@ fn outline(
         let [r, g, b] = ent.look.0;
         let own = Hsva::from(Color::srgb(r, g, b));
         let rim = LinearRgba::from(Hsva::new((own.hue + 180.0) % 360.0, own.saturation.max(0.8), 1.0, 1.0));
-        let k = 1.15 + 0.45 * (now * std::f64::consts::TAU * 0.8).sin() as f32;
+        let k = 1.05 + 0.25 * (now * std::f64::consts::TAU * 0.8).sin() as f32;
         m.base_color = Color::from(LinearRgba::rgb(rim.red * k, rim.green * k, rim.blue * k));
     }
     let want = selected.and_then(|id| Some((id, *mirror.creatures.get(&id)?.parts.first()?)));
-    if mirror.outline.as_ref().map(|o| (o.creature, o.root)) == want {
+    let Some(c) = selected.and_then(|id| creatures.iter().find(|c| c.id == id)).filter(|_| want.is_some()) else {
+        drop_outline(commands, mirror);
+        return;
+    };
+    let w = skin::rim_width(eye.distance(Vec3::from_array(c.parts[0].pos)));
+    if let Some(o) = mirror.outline.as_mut().filter(|o| Some((o.creature, o.root)) == want) {
+        if (w / o.width - 1.0).abs() > 0.03 {
+            o.width = w;
+            for &(e, shape) in &o.shells {
+                if let Ok(mut tf) = transforms.get_mut(e) {
+                    tf.scale = skin::grown(shape, w);
+                }
+            }
+        }
         return;
     }
-    if let Some(old) = mirror.outline.take() {
-        // Already gone if the body they hung on was despawned.
-        for e in old.shells {
-            commands.entity(e).try_despawn();
-        }
-    }
+    drop_outline(commands, mirror);
     let Some((id, root)) = want else { return };
-    let Some(c) = creatures.iter().find(|c| c.id == id) else { return };
-    let roots = &mirror.creatures[&id].parts;
-    let w = (c.parts.iter().map(|p| p.shape.bounding_radius()).fold(0.0, f32::max) * OUTLINE).clamp(0.025, 0.1);
-    let mut shells = Vec::with_capacity(roots.len());
-    for (p, &part) in c.parts.iter().zip(roots) {
-        let (mesh, tf) = match p.shape {
-            PartShape::Box { half } => (shared.cube.clone(), Transform::from_scale(Vec3::from_array(half) * 2.0 + 2.0 * w)),
+    let mut shells = Vec::with_capacity(c.parts.len());
+    for (k, (p, &part)) in c.parts.iter().zip(&mirror.creatures[&id].parts).enumerate() {
+        // The part's own mesh, a little bigger.
+        let mesh = match p.shape {
+            PartShape::Box { half } if skin::is_paddle(k, half) => shared.paddle.clone(),
+            PartShape::Box { .. } => shared.trunk.clone(),
             PartShape::Capsule { half_height, radius } => {
-                (meshes.add(Capsule3d::new(radius + w, half_height * 2.0)), Transform::IDENTITY)
+                let key = ((half_height * 200.0).round() as u32, (radius * 200.0).round() as u32);
+                let Some(m) = shared.capsules.get(&key) else { continue };
+                m.clone()
             }
         };
         let shell = commands
-            .spawn((Mesh3d(mesh), MeshMaterial3d(shared.outline_mat.clone()), tf, NotShadowCaster, NotShadowReceiver))
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(shared.outline_mat.clone()),
+                Transform::from_scale(skin::grown(p.shape, w)),
+                NotShadowCaster,
+                NotShadowReceiver,
+                ChildOf(part),
+            ))
             .id();
-        commands.entity(part).add_child(shell);
-        shells.push(shell);
+        shells.push((shell, p.shape));
     }
-    mirror.outline = Some(Outline { creature: id, root, shells });
+    mirror.outline = Some(Outline { creature: id, root, shells, width: w });
+}
+
+fn drop_outline(commands: &mut Commands, mirror: &mut Mirror) {
+    if let Some(old) = mirror.outline.take() {
+        // Already gone if the body they hung on was despawned.
+        for (e, _) in old.shells {
+            commands.entity(e).try_despawn();
+        }
+    }
 }
 
 /// A loaded or new world reuses ids, so drop every mirrored entity and start over.
@@ -487,7 +507,7 @@ fn reset_on_new_world(
     snap: Res<Snap>,
     mut mirror: ResMut<Mirror>,
     mut shared: ResMut<Shared3d>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut hides: Hides,
 ) {
     if snap.0.world_epoch == mirror.epoch {
         return;
@@ -501,13 +521,13 @@ fn reset_on_new_world(
         for e in c.parts {
             commands.entity(e).despawn();
         }
-        materials.remove(&c.material);
+        hides.remove(&c.material);
     }
     for d in mirror.dying.drain(..) {
         for e in d.parts {
             commands.entity(e).despawn();
         }
-        materials.remove(&d.material);
+        hides.remove(&d.material);
     }
     let mirror = &mut *mirror;
     for (_, e) in mirror
@@ -551,9 +571,11 @@ fn fruit_transform(f: &FruitView, full: f32) -> Transform {
     Transform::from_xyz(f.pos[0], f.pos[1] + lift, f.pos[2]).with_scale(Vec3::splat(s))
 }
 
-fn meat_transform(pos: [f32; 3], energy: f32) -> Transform {
+fn meat_transform(id: u64, pos: [f32; 3], energy: f32) -> Transform {
     let s = (0.35 + (energy / 40.0).sqrt() * 0.5).clamp(0.3, 1.4);
-    Transform::from_xyz(pos[0], pos[1] + 0.15 * s, pos[2]).with_scale(Vec3::new(s, s * 0.6, s))
+    Transform::from_xyz(pos[0], pos[1] + 0.15 * s, pos[2])
+        .with_rotation(Quat::from_rotation_y(skin::pick(id, 628) as f32 * 0.01))
+        .with_scale(Vec3::new(s, s * 0.6, s))
 }
 
 fn sync_food(
@@ -575,7 +597,7 @@ fn sync_food(
         for f in list {
             alive.insert(f.id);
             let tf = if is_meat {
-                meat_transform(f.pos, f.energy)
+                meat_transform(f.id, f.pos, f.energy)
             } else {
                 plant_transform(f.pos, f.energy, max, f.kind)
             };
@@ -591,7 +613,12 @@ fn sync_food(
                 None => {
                     let e = if is_meat {
                         commands
-                            .spawn((Mesh3d(shared.sphere.clone()), MeshMaterial3d(shared.meat_mat.clone()), tf, MeatOf(f.id)))
+                            .spawn((
+                                Mesh3d(shared.meat[skin::pick(f.id, shared.meat.len())].clone()),
+                                MeshMaterial3d(shared.meat_mat.clone()),
+                                tf,
+                                MeatOf(f.id),
+                            ))
                             .id()
                     } else {
                         let look = if f.kind == PlantKind::Grass { PlantLook::Grass } else { PlantLook::Tree };
@@ -664,7 +691,7 @@ fn sync_trees(
         alive.insert(f.id);
         place(&mut mirror.fruit, f.id, fruit_transform(f, full), &mut |tf| {
             commands
-                .spawn((Mesh3d(shared.sphere.clone()), MeshMaterial3d(shared.fruit_mat.clone()), tf, PlantOf(f.id)))
+                .spawn((Mesh3d(shared.fruit.clone()), MeshMaterial3d(shared.fruit_mat.clone()), tf, PlantOf(f.id)))
                 .id()
         });
     }
@@ -682,9 +709,9 @@ fn sync_obstacles(
     let mut alive = HashSet::new();
     for o in &snap.0.obstacles {
         alive.insert(o.id);
-        let (mesh, scale) = match o.shape {
-            ObstacleShape::Box { half } => (shared.cube.clone(), Vec3::from_array(half) * 2.0),
-            ObstacleShape::Ball { radius } => (shared.sphere.clone(), Vec3::splat(radius * 2.0)),
+        let (meshes, scale) = match o.shape {
+            ObstacleShape::Box { half } => (&shared.stones, Vec3::from_array(half) * 2.0),
+            ObstacleShape::Ball { radius } => (&shared.boulders, Vec3::splat(radius * 2.0)),
         };
         let tf = Transform::from_translation(Vec3::from_array(o.pos))
             .with_rotation(Quat::from_array(o.rot))
@@ -698,7 +725,7 @@ fn sync_obstacles(
             None => {
                 let mat = if o.dynamic { shared.boulder_mat.clone() } else { shared.rock_mat.clone() };
                 let e = commands
-                    .spawn((Mesh3d(mesh), MeshMaterial3d(mat), tf, ObstacleOf(o.id)))
+                    .spawn((Mesh3d(meshes[skin::pick(o.id, meshes.len())].clone()), MeshMaterial3d(mat), tf, ObstacleOf(o.id)))
                     .id();
                 mirror.obstacles.insert(o.id, e);
             }

@@ -11,6 +11,8 @@ use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
 use evolve_sim::body::{self, JointKind, PartShape};
 use evolve_sim::genome::Genome;
 
+use crate::skin::{self, Hides, SkinExt};
+
 pub struct PreviewPlugin;
 
 impl Plugin for PreviewPlugin {
@@ -32,6 +34,8 @@ pub struct Sketch {
     pub limbs: usize,
     pub hinges: usize,
     pub swivels: usize,
+    /// How much of a hunter it is, 0..1 (its markings show it).
+    pub diet: f32,
 }
 
 pub struct SketchPart {
@@ -71,6 +75,7 @@ pub fn sketch(g: &Genome) -> Sketch {
         limbs: plan.iter().filter(|p| !p.trunk).count(),
         hinges,
         swivels,
+        diet: g.traits.diet,
     }
 }
 
@@ -191,7 +196,7 @@ fn rebuild_preview(
     mut commands: Commands,
     mut pv: ResMut<ZooPreview>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut hides: Hides,
     mut camera: Query<&mut Transform, (With<Camera>, Without<PreviewFloor>)>,
     mut floor: Query<&mut Transform, With<PreviewFloor>>,
 ) {
@@ -206,19 +211,11 @@ fn rebuild_preview(
         commands.entity(old).despawn();
     }
     let layer = RenderLayers::layer(LAYER);
-    let trunk_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(color[0], color[1], color[2]),
-        perceptual_roughness: 0.55,
-        ..default()
-    });
-    let limb_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(color[0] * 0.8, color[1] * 0.8, color[2] * 0.8),
-        perceptual_roughness: 0.55,
-        ..default()
-    });
+    let body_mat = hides.add(color, [0.0; 3], SkinExt::new(color, sk.diet, id));
+    let materials = &mut hides.plain;
     let eye_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.03, 0.03, 0.03),
-        perceptual_roughness: 0.2,
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.12,
         ..default()
     });
     let marker = |materials: &mut Assets<StandardMaterial>, c: Color| {
@@ -228,9 +225,11 @@ fn rebuild_preview(
             ..default()
         })
     };
-    let hinge_mat = marker(&mut materials, Color::srgb(1.0, 0.85, 0.2));
-    let swivel_mat = marker(&mut materials, Color::srgb(0.95, 0.35, 0.9));
-    let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+    let hinge_mat = marker(materials, Color::srgb(1.0, 0.85, 0.2));
+    let swivel_mat = marker(materials, Color::srgb(0.95, 0.35, 0.9));
+    let trunk = meshes.add(skin::trunk_mesh());
+    let paddle = meshes.add(skin::paddle_mesh());
+    let eye = meshes.add(skin::eye_meshes().swap_remove(skin::pick(id, 4)));
     let ball = meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap());
     // Stand the body on the floor.
     let lift = Vec3::Y * sk.depth;
@@ -239,30 +238,25 @@ fn rebuild_preview(
         .with_children(|b| {
             for (k, p) in sk.parts.iter().enumerate() {
                 let at = Transform::from_translation(Vec3::from_array(p.pos)).with_rotation(Quat::from_array(p.rot));
-                let mat = if p.trunk { trunk_mat.clone() } else { limb_mat.clone() };
                 match p.shape {
                     PartShape::Box { half } => {
-                        let h = Vec3::from_array(half);
-                        b.spawn((Mesh3d(cube.clone()), MeshMaterial3d(mat), at.with_scale(h * 2.0), layer.clone()));
+                        let mesh = if p.trunk { &trunk } else { &paddle };
+                        let size = Vec3::from_array(half) * 2.0;
+                        body_mat.dress(&mut b.spawn((Mesh3d(mesh.clone()), at.with_scale(size), layer.clone())));
                         if k == 0 {
-                            let r = (h.y.min(h.z) * 0.45).clamp(0.035, 0.09);
                             for side in [-1.0, 1.0] {
                                 b.spawn((
-                                    Mesh3d(ball.clone()),
+                                    Mesh3d(eye.clone()),
                                     MeshMaterial3d(eye_mat.clone()),
-                                    Transform::from_xyz(h.x, h.y * 0.4, side * h.z * 0.45).with_scale(Vec3::splat(r)),
+                                    skin::eye_transform(half, side, 1.0),
                                     layer.clone(),
                                 ));
                             }
                         }
                     }
                     PartShape::Capsule { half_height, radius } => {
-                        b.spawn((
-                            Mesh3d(meshes.add(Capsule3d::new(radius, half_height * 2.0))),
-                            MeshMaterial3d(mat),
-                            at,
-                            layer.clone(),
-                        ));
+                        let mesh = meshes.add(skin::limb_mesh(radius, half_height));
+                        body_mat.dress(&mut b.spawn((Mesh3d(mesh), at, layer.clone())));
                     }
                 }
             }
