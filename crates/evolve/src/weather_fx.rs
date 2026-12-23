@@ -64,12 +64,17 @@ struct Rain(Handle<RainMaterial>);
 struct Bolt;
 
 const STREAKS: usize = 12_000;
+/// Streaks in the far layer, spread over a box `RAIN_FAR` times as wide.
+const FAR_STREAKS: usize = 7_000;
 
 /// The box of rain that wraps around the camera, m. Must match rain.wgsl.
 pub const RAIN_BOX: Vec3 = Vec3::new(44.0, 26.0, 44.0);
 /// Streaks fall at one of eight extra speeds, 0.25 m/s apart. After this many seconds each has
-/// fallen a whole number of boxes, so the clock for them can wrap without a jump.
-pub const RAIN_EXTRA_PERIOD: f64 = 104.0;
+/// fallen a whole number of boxes, near and far, so the clock for them can wrap without a jump.
+pub const RAIN_EXTRA_PERIOD: f64 = 312.0;
+/// How many times wider the far layer's box is, so rain shows at depth too and not only around
+/// the lens. Must match rain.wgsl.
+pub const RAIN_FAR: f32 = 3.0;
 
 /// How fast rain falls, before each streak's own extra speed. Must match rain.wgsl.
 pub fn rain_velocity(wind: Vec2, storm: f32) -> Vec3 {
@@ -182,12 +187,14 @@ fn setup(
 
 fn rain_mesh() -> Mesh {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
-    let mut positions = Vec::with_capacity(STREAKS * 4);
-    let mut uvs = Vec::with_capacity(STREAKS * 4);
-    let mut indices = Vec::with_capacity(STREAKS * 6);
-    for k in 0..STREAKS {
+    let mut positions = Vec::with_capacity((STREAKS + FAR_STREAKS) * 4);
+    let mut uvs = Vec::with_capacity((STREAKS + FAR_STREAKS) * 4);
+    let mut indices = Vec::with_capacity((STREAKS + FAR_STREAKS) * 6);
+    for k in 0..STREAKS + FAR_STREAKS {
+        // The far layer's sides are marked 2 instead of 1.
+        let side = if k < STREAKS { 1.0 } else { 2.0 };
         let seed = [rng.next(), rng.next(), rng.next()];
-        for uv in [[-1.0, 0.0], [1.0, 0.0], [-1.0, 1.0], [1.0, 1.0]] {
+        for uv in [[-side, 0.0], [side, 0.0], [-side, 1.0], [side, 1.0]] {
             positions.push(seed);
             uvs.push(uv);
         }

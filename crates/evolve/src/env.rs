@@ -522,9 +522,9 @@ fn update_env(
     let wind_now = env.wind;
     env.cloud_offset = (env.cloud_offset - (wind_now * dt * 4.0).as_dvec2()) % CLOUD_WRAP;
     // Rain falls by the integral of its speed, so a change of wind or storm changes how fast the
-    // streaks move, not where they are.
+    // streaks move, not where they are. Wrapped to the far streaks' box, a whole number of near ones.
     let fall = crate::weather_fx::rain_velocity(env.wind, env.storm).as_dvec3() * dt as f64;
-    let rain_box = crate::weather_fx::RAIN_BOX.as_dvec3();
+    let rain_box = crate::weather_fx::RAIN_BOX.as_dvec3() * crate::weather_fx::RAIN_FAR as f64;
     env.rain_fall = (env.rain_fall + fall).rem_euclid(rain_box);
     env.rain_time = (env.rain_time + dt as f64) % crate::weather_fx::RAIN_EXTRA_PERIOD;
 
@@ -542,12 +542,14 @@ fn update_env(
     let warm = (1.0 - smoothstep(0.02, 0.4, elev)) * smoothstep(-0.2, -0.02, elev);
     let tint = tint.powf(1.0 + 0.4 * warm);
     let sun_vis = smoothstep(-0.03, 0.1, elev);
-    let cloud_dim = (1.0 - 0.85 * env.cloud.powf(1.6)) * (1.0 - 0.5 * storm);
+    let cloud_dim = (1.0 - 0.82 * env.cloud.powf(1.6)) * (1.0 - 0.3 * storm);
     let sun_lux = 8_800.0 * sun_vis * (0.3 + 0.7 * sun_lum) * cloud_dim;
     let moon = -sun;
     let moon_vis = smoothstep(0.03, 0.2, moon.y);
-    let moon_tint = Vec3::new(0.62, 0.72, 1.0);
-    let moon_lux = 1_900.0 * moon_vis * (1.0 - 0.7 * env.cloud.powf(1.5));
+    // Silver rather than blue: the shadows keep the sky's blue, so the two differ in colour as well
+    // as brightness and a night isn't all one teal.
+    let moon_tint = Vec3::new(0.80, 0.82, 1.0);
+    let moon_lux = 2_000.0 * moon_vis * (1.0 - 0.7 * env.cloud.powf(1.5));
     let use_sun = elev > -0.03;
     let (ldir, lcolor, lux) = if use_sun { (sun, tint, sun_lux) } else { (moon, moon_tint, moon_lux) };
     let (mut dl, mut tf, mut casc) = light.into_inner();
@@ -597,15 +599,22 @@ fn update_env(
     let dusk_z = Vec3::new(0.09, 0.13, 0.38);
     let dusk_h = Vec3::new(0.34, 0.20, 0.29);
     let night_z = Vec3::new(0.003, 0.006, 0.020);
-    let night_h = Vec3::new(0.017, 0.028, 0.055);
+    let night_h = Vec3::new(0.020, 0.027, 0.058);
+    // With the sun just under the horizon the glow is left to the low sky, and the rest goes blue.
+    let sunk = 1.0 - smoothstep(-0.13, 0.03, elev);
+    let dusk_z = mix3(dusk_z, Vec3::new(0.055, 0.115, 0.36), sunk);
+    let dusk_h = mix3(dusk_h, Vec3::new(0.21, 0.23, 0.44), sunk);
     let clear_z = mix3(night_z, mix3(day_z, dusk_z, warm), sky_day);
     let clear_h = mix3(night_h, mix3(day_h, dusk_h, warm), sky_day);
-    let grey_day = mix3(Vec3::new(0.56, 0.61, 0.68), Vec3::new(0.17, 0.20, 0.245), storm);
+    // Under a storm the deck overhead is dark and the distance paler, so the land stands out
+    // against it instead of sinking into one murk.
+    let grey_day = mix3(Vec3::new(0.56, 0.61, 0.68), Vec3::new(0.27, 0.315, 0.37), storm);
     let grey = mix3(night_h * 0.8, grey_day, sky_day);
-    let mut zenith = mix3(clear_z, grey * (0.7 - 0.28 * storm), overcast);
+    let mut zenith = mix3(clear_z, grey * (0.7 - 0.42 * storm), overcast);
     let mut horizon = mix3(clear_h, grey, overcast);
     let dusk = Vec3::new(0.98, 0.25, 0.025) * warm * (1.0 - overcast);
-    let flash_light = Vec3::new(0.55, 0.6, 0.8) * flash * 0.6;
+    // Lightning lights the clouds it's in (env.wgsl) far more than the air all around.
+    let flash_light = Vec3::new(0.55, 0.6, 0.8) * flash * 0.3;
     zenith += flash_light;
     horizon += flash_light;
     let night = (1.0 - smoothstep(-0.2, 0.0, elev)) * (1.0 - overcast);
@@ -613,17 +622,21 @@ fn update_env(
     // Ambient: a little from all around (bounced off the ground), and more from the sky above, so
     // shadows are filled with blue and undersides stay darker than tops. Dim by night, never black.
     let open_sky = 1.0 - overcast;
-    let around_day = 230.0 * (1.0 + 0.2 * env.cloud) * (1.0 - 0.45 * storm);
-    let around = 50.0 + (around_day - 50.0) * daylight + flash * 2500.0;
+    let around_day = 230.0 * (1.0 + 0.2 * env.cloud) * (1.0 - 0.4 * storm);
+    let around = 42.0 + (around_day - 42.0) * daylight + flash * 2500.0;
     let around_col = mix3(Vec3::new(1.0, 0.96, 0.84), Vec3::new(0.95, 0.78, 0.74), warm * open_sky);
-    let around_col = mix3(Vec3::new(0.45, 0.6, 1.0), around_col, daylight);
+    let around_col = mix3(Vec3::new(0.46, 0.54, 1.0), around_col, daylight);
     ambient.color = Color::linear_rgb(around_col.x, around_col.y, around_col.z);
+    // Between sun and moon neither lights the land: the sky's afterglow has to, or dusk and dawn
+    // would be darker than midnight.
+    let twilight = smoothstep(-0.3, -0.08, elev) * (1.0 - smoothstep(0.0, 0.2, elev)) * (1.0 - 0.4 * overcast);
+    let around = around + 45.0 * twilight;
     ambient.brightness = around;
-    let above_day = 620.0 * (1.0 + 0.15 * env.cloud) * (1.0 - 0.6 * storm);
-    let above = 110.0 + (above_day - 110.0) * daylight;
+    let above_day = 620.0 * (1.0 + 0.15 * env.cloud) * (1.0 - 0.42 * storm);
+    let above = 105.0 + (above_day - 105.0) * daylight + 260.0 * twilight;
     let above_col = mix3(Vec3::new(0.58, 0.78, 1.12), Vec3::new(0.70, 0.66, 0.95), warm);
     let above_col = mix3(above_col, Vec3::new(0.80, 0.87, 1.0), overcast);
-    let above_col = mix3(Vec3::new(0.42, 0.6, 1.05), above_col, daylight);
+    let above_col = mix3(Vec3::new(0.44, 0.54, 1.08), above_col, daylight.max(0.6 * twilight));
     fill_light.intensity = above;
     let drawn = [
         above_col,
@@ -637,8 +650,12 @@ fn update_env(
         fill.drawn = drawn;
     }
 
-    // Fog: hazy far off, thick in rain and storms.
-    let vis = 4500.0 * (1.0 - 0.5 * env.cloud) * (1.0 - 0.5 * env.rain) * (1.0 - 0.45 * storm);
+    // Fog: hazy far off, thick in rain and storms. It thickens some more as the camera comes down
+    // among the trees, so the distance pales behind them there too, and thins out again for an
+    // overview, which has to stay clear.
+    let far_vis = 4500.0 * (1.0 - 0.5 * env.cloud) * (1.0 - 0.5 * env.rain) * (1.0 - 0.45 * storm);
+    let near_vis = far_vis * (0.5 + 0.08 * storm);
+    let vis = near_vis + (far_vis - near_vis) * smoothstep(20.0, 160.0, cam.distance);
     let density = 1.7308 / vis.max(80.0);
     let glow_k = (0.05 - 0.01 * warm) * (1.0 - overcast) * if use_sun { 1.0 } else { 0.5 };
     let glow_exp = 8.0 + 20.0 * smoothstep(0.0, 0.5, ldir.y);
@@ -649,10 +666,10 @@ fn update_env(
     fog.directional_light_exponent = glow_exp;
     clear.0 = Color::linear_rgb(horizon.x, horizon.y, horizon.z);
 
-    // Moonlight reads blue and pale; storms look a little washed out, clear days rich.
+    // Moonlight reads blue and pale; storms look a little washed out, low suns rich.
     let dark = 1.0 - smoothstep(-0.25, -0.04, elev);
-    grading.global.post_saturation = (1.06 + 0.08 * warm - 0.42 * dark) * (1.0 - 0.15 * storm);
-    grading.global.temperature = -0.15 * dark;
+    grading.global.post_saturation = (1.0 + 0.12 * warm - 0.30 * dark) * (1.0 - 0.15 * storm);
+    grading.global.temperature = -0.07 * dark;
 
     // Waves: longer and steeper with the wind, phases advancing in wall time.
     let speed = env.wind.length();
