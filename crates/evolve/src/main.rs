@@ -426,8 +426,11 @@ fn costs_text(mut costs: Vec<(&'static str, f32)>, from: f32) -> String {
 /// A frame this slow shows as a pause: logged, with how long since the last one, so pauses can
 /// be told apart from the simulation's (the runner logs its own slow passes), and with the stages
 /// that took the time: pauses that only show on somebody's own desktop can't be timed elsewhere.
-fn log_slow_frames(time: Res<Time<Real>>, frames: Res<FrameCount>, mut last: Local<f64>) {
-    let dt = time.delta_secs_f64();
+/// Timed here, from the end of one frame's updates to the next: Bevy's `Time` goes by when an
+/// earlier frame was drawn, so by the time it shows a pause, the costs are another frame's.
+fn log_slow_frames(time: Res<Time<Real>>, frames: Res<FrameCount>, mut last: Local<f64>, mut ended: Local<Option<Instant>>) {
+    let end = Instant::now();
+    let dt = ended.replace(end).map_or(0.0, |e| (end - e).as_secs_f64());
     let costs = std::mem::take(&mut *FRAME_COSTS.lock().unwrap_or_else(|e| e.into_inner()));
     let stages = std::mem::take(&mut *STAGES.lock().unwrap_or_else(|e| e.into_inner()));
     if dt > 0.1 && frames.0 > 120 {
