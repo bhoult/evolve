@@ -2,8 +2,8 @@
 //! kill, a birth, a fight, a swimmer, the fastest walker, a sunset, a storm), frames it, slowly
 //! circles it, and glides on to the next thing. Moving the camera yourself takes over. It keeps
 //! trees and hills out of the way: each shot starts from where none stands between the camera and
-//! its subject, circles back before one would, and turns to a clear view if the subject walks
-//! behind one.
+//! its subject and none fills the foreground, circles back before one would, and turns to a clear
+//! view if the subject walks behind one.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use bevy_egui::input::EguiWantsInput;
 use evolve_sim::snapshot::{CreatureView, HighlightKind, Snapshot, TreeView};
 
-use crate::camera::{FOLLOW_RATE, OrbitCam, center_of_mass, orbit_eye, spring};
+use crate::camera::{Chase, OrbitCam, above_ground, center_of_mass, orbit_eye, spring};
 use crate::env::{Env, VisualOverride};
 use crate::trees::{TreeShape, tree_shape};
 use crate::tools::ToolState;
@@ -108,14 +108,21 @@ struct Shot {
     distance: f32,
     /// Camera (focus, distance, yaw, pitch) when the shot began, to glide from.
     from: (Vec3, f32, f32, f32),
+    /// How fast the focus and the yaw were moving then: they coast to a stop as the glide takes
+    /// over, so leaving a runner behind doesn't start with a jerk.
+    from_rate: (Vec3, f32),
     glide: f64,
     /// How long it holds the shot, seconds.
     length: f64,
     /// Extra pull-back halfway through a long glide, so it flies over rather than through.
     arc: f32,
     focus: Vec3,
-    /// How fast `focus` is moving, for the spring that follows the subject.
+    /// How fast `focus` is moving, and what follows the subject with it.
     focus_vel: Vec3,
+    chase: Chase,
+    /// How much farther the camera draws back over the whole shot (less than 0: closes in), as a
+    /// fraction of its distance.
+    dolly: f32,
     /// The camera distance the shot is easing toward (two subjects drifting apart widen it).
     spread: f32,
     /// How much nearer than `spread` the camera comes, to see past trees.
@@ -177,12 +184,12 @@ impl Director {
         (self.rng >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    /// Less interest in what was just shown.
+    /// Less interest in what was just shown, the more so the more lately.
     fn novelty(&self, kind: Kind, subject: Option<u64>) -> f32 {
         let mut f = 1.0;
         for (i, (k, s)) in self.recent.iter().rev().enumerate() {
-            if *k == kind && i < 2 {
-                f *= 0.35;
+            if *k == kind {
+                f *= [0.3, 0.4, 0.6, 0.8].get(i).unwrap_or(&1.0);
             }
             if subject.is_some() && *s == subject && i < 5 {
                 f *= 0.25;
@@ -201,9 +208,10 @@ fn torso(c: &CreatureView) -> Vec3 {
     Vec3::from_array(c.parts[0].pos)
 }
 
-/// Rough radius of the whole body.
+/// Rough radius of the whole body about its center of mass, which is what shots look at (a long
+/// body measured from its head would be framed from twice too far).
 fn size(c: &CreatureView) -> f32 {
-    let t = torso(c);
+    let t = center_of_mass(c);
     c.parts.iter().map(|p| Vec3::from_array(p.pos).distance(t)).fold(0.0, f32::max) + 0.4
 }
 
@@ -362,31 +370,46 @@ fn hidden_by(snap: &Snapshot, c: &Candidate) -> f32 {
         return 0.0;
     };
     let (focus, distance, yaw) = frame(s, find(snap, c.other));
-    best_view(snap, focus, &subject_points(snap, c.subject, c.other), yaw, 0.38, distance).0
+    best_view(snap, focus, &subject_points(snap, c.subject, c.other), yaw, 0.38, distance, false).0
 }
 
 fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Candidate, now: f64) {
     let from = (cam.focus, cam.distance, cam.yaw, cam.pitch);
-    let r1 = d.random();
-    let r2 = d.random();
-    let (focus, distance, yaw, pitch, yaw_rate) = match find(snap, c.subject) {
+    let mut r = || d.random();
+    // Every part of a shot is drawn by itself, so no two are alike.
+    let (side, turn, tilt, near, rate, dolly) = (r(), r(), r(), r(), r(), r());
+    let mut place = c.place;
+    let (focus, distance, yaw, pitch, yaw_rate, dolly) = match find(snap, c.subject) {
         Some(s) => {
             let (focus, distance, side_on) = frame(s, find(snap, c.other));
             // From either side.
-            let side = if r1 < 0.5 { 0.0 } else { std::f32::consts::PI };
-            let yaw = side_on + side + (r2 - 0.5) * 0.8;
-            (focus, distance, yaw, 0.28 + 0.2 * r2, (r1 - 0.5) * 0.15)
+            let side = if side < 0.5 { 0.0 } else { std::f32::consts::PI };
+            let yaw = side_on + side + (turn - 0.5) * 0.9;
+            // Mostly the usual framing, now and then a close or a wide one. From low down the
+            // creature stands against the land and the sky; a wide shot looks from higher.
+            let (size, lift) = match near {
+                n if n < 0.25 => (0.78, 0.0),
+                n if n < 0.75 => (1.0, 0.04),
+                _ => (1.45, 0.12),
+            };
+            let rate = if rate < 0.5 { -0.03 - 0.1 * rate } else { 0.1 * rate - 0.02 };
+            // It creeps closer, or sometimes back.
+            (focus, distance * size, yaw, 0.18 + 0.24 * tilt + lift, rate, 0.1 - 0.3 * dolly)
         }
         None => {
             let reach = snap.terrain.size * 0.5 * snap.params.island_size;
             // Face the sun when it's low, so the sky glows behind the island.
             let yaw = if sky.sun.y < 0.25 {
-                (-sky.sun.x).atan2(-sky.sun.z)
+                (-sky.sun.x).atan2(-sky.sun.z) + (turn - 0.5) * 0.7
             } else {
-                r1 * std::f32::consts::TAU
+                turn * std::f32::consts::TAU
             };
-            let pitch = if sky.storm > 0.4 { 0.38 } else { 0.22 + 0.15 * r2 };
-            (c.place, (reach * 1.9).clamp(60.0, 400.0), yaw, pitch, 0.025)
+            let pitch = if sky.storm > 0.4 { 0.38 } else { 0.22 + 0.15 * tilt };
+            // The whole island, or nearer and over one side of it.
+            let a = side * std::f32::consts::TAU;
+            place += Vec3::new(a.cos(), 0.0, a.sin()) * reach * 0.35 * near;
+            let rate = if rate < 0.5 { -0.025 } else { 0.025 };
+            (place, (reach * (1.9 - 0.7 * near)).clamp(60.0, 400.0), yaw, pitch, rate, 0.12 - 0.24 * dolly)
         }
     };
     // From where no tree stands in the way, if there is such a place near the one chosen.
@@ -404,30 +427,39 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
         d.recent.pop_front();
     }
     d.since_vista = if c.kind == Kind::Vista { 0 } else { d.since_vista + 1 };
+    // Longer for a long way, a big turn, or a great change of distance, so none of them whips by.
+    let zoom = (distance * closer / cam.distance.max(0.1)).ln().abs();
+    let glide = (1.5 + jump / 80.0 + 0.45 * (yaw - from.2).abs() + 0.25 * zoom).min(4.5) as f64;
+    // The shot itself starts once the camera is there, and so does its caption, which would
+    // otherwise name what isn't in the picture yet. A long shot keeps its caption only for a
+    // while, then has a clean screen.
     let length = shot_length(d, c.kind);
-    // A long shot keeps its caption only for a while, then has a clean screen.
+    let there = now + CAPTION_AT * glide;
     d.caption = Some(Caption {
         title: c.title,
         detail: c.detail,
-        started: now,
-        until: now + length.min(10.0),
+        started: there,
+        until: there + length.min(10.0),
     });
     d.shot = Some(Shot {
         kind: c.kind,
         subject: c.subject,
         other: c.other,
-        place: c.place,
+        place,
         started: now,
         yaw,
         yaw_rate,
         pitch,
         distance,
         from,
-        glide: (1.6 + jump as f64 / 80.0).min(4.0),
-        length,
+        from_rate: (cam.vel, cam.spin),
+        glide,
+        length: length + glide,
         arc: (jump * 0.35).min(120.0),
         focus,
         focus_vel: Vec3::ZERO,
+        chase: Chase::default(),
+        dolly,
         spread: distance,
         closer,
         aim: None,
@@ -439,6 +471,15 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
         lost: None,
     });
 }
+
+/// How far into the glide to a shot its caption comes up, as a fraction of it: the subject is in
+/// the picture by then.
+const CAPTION_AT: f64 = 0.65;
+/// How far ahead of a walker the camera aims, against just keeping up with it (1): it has more
+/// of the picture before it than behind.
+const LEAD_ROOM: f32 = 1.35;
+/// How quickly the last shot's motion dies away as the camera leaves it, in 1/s.
+const COAST: f32 = 2.5;
 
 /// The widest any tree's leaves reach from its trunk, as a fraction of its height (see
 /// `tree_parts`).
@@ -453,12 +494,19 @@ const TRUNK_RADIUS: f32 = 0.045;
 /// and how far up its trunk shows below them.
 fn tree_parts(t: &TreeView) -> (&'static [(f32, f32)], f32) {
     match tree_shape(t.id) {
-        // Its lowest tier is the widest, and comes nearly to the ground.
-        TreeShape::Conifer => (&[(0.28, 0.37), (0.63, 0.28)], 0.15),
+        // A cone: its lowest boughs are the widest, and come nearly to the ground.
+        TreeShape::Conifer => (&[(0.28, 0.37), (0.55, 0.25), (0.75, 0.17), (0.92, 0.08)], 0.15),
         TreeShape::Broadleaf => (&[(0.62, 0.36)], 0.4),
         TreeShape::Poplar => (&[(0.55, 0.2), (0.8, 0.2)], 0.35),
     }
 }
+
+/// A tree's leaves as balls in the world: the middle and radius of each.
+pub fn crown(t: &TreeView) -> impl Iterator<Item = (Vec3, f32)> {
+    let (foot, height) = (Vec3::from_array(t.pos), t.height);
+    tree_parts(t).0.iter().map(move |&(up, r)| (foot + Vec3::Y * (up * height), r * height))
+}
+
 /// The middle of the picture kept clear: a cone about the sight line this wide (the tangent of
 /// its half-angle), narrow at the subject and wide at the camera, so a tree beside the lens that
 /// would fill half the frame counts as well as one dead in line.
@@ -468,6 +516,16 @@ const EYE_ROOM: f32 = 2.0;
 /// Meters of the cone's middle line through trees (each widened by the cone) that still count
 /// as a clear view.
 const CLEAR: f32 = 0.05;
+/// Meters of the same from which on a subject counts as hidden, and a shot of it is given up in
+/// time; less only brushes past it.
+const HIDDEN: f32 = 0.5;
+/// How much of the picture leaves in the foreground may fill (see `crowding`) before a shot
+/// starts from elsewhere, and before one under way turns from them: some leaves passing by give
+/// depth, a wall of them hides the place.
+const FEW_LEAVES: f32 = 0.08;
+const CROWDED: f32 = 0.25;
+/// What a picture full of leaves counts for against turning elsewhere, rad.
+const CROWDING_COST: f32 = 5.0;
 /// How briskly it turns to a clear view: the rate of a critically damped spring (per second), so
 /// the turn eases in and out; a turn of a radian is most of the way there in a second and a half.
 const STEER: f32 = 1.8;
@@ -500,12 +558,46 @@ fn trees_near(snap: &Snapshot, focus: Vec3, reach: f32) -> Vec<&TreeView> {
 /// Where the camera would be, kept above the ground and the water as `camera::apply_camera` keeps
 /// it.
 fn eye(snap: &Snapshot, focus: Vec3, yaw: f32, pitch: f32, distance: f32) -> Vec3 {
-    let mut p = orbit_eye(focus, yaw, pitch, distance);
-    if snap.terrain.res >= 3 {
-        p.y = p.y.max(snap.terrain.height_at(p.x, p.z) + 0.5);
+    above_ground(snap, orbit_eye(focus, yaw, pitch, distance), snap.params.water_level + 0.6)
+}
+
+/// How much of the picture from `eye` looking at `focus` is filled by leaves well in front of it,
+/// 0..1. `tree_cover` keeps only the middle clear; a crown right beside the lens hides nothing
+/// there and can still fill a third of the frame.
+fn crowding(trees: &[&TreeView], eye: Vec3, focus: Vec3) -> f32 {
+    // Looks through a grid of spots over a wide picture (the camera's field of view, 16:9).
+    const ACROSS: usize = 9;
+    const DOWN: usize = 6;
+    const HALF: Vec2 = Vec2::new(0.83, 0.466);
+    let view = Transform::from_translation(eye).looking_at(focus, Vec3::Y).rotation.inverse();
+    let front = 0.75 * eye.distance(focus);
+    let ray = |k: usize| {
+        let (i, j) = ((k % ACROSS) as f32 + 0.5, (k / ACROSS) as f32 + 0.5);
+        let at = Vec2::new(i / ACROSS as f32, j / DOWN as f32) * 2.0 - 1.0;
+        (HALF * at).extend(-1.0).normalize()
+    };
+    let rays: [Vec3; ACROSS * DOWN] = std::array::from_fn(ray);
+    let mut filled = [false; ACROSS * DOWN];
+    for (c, r) in trees.iter().flat_map(|t| crown(t)) {
+        let to = c - eye;
+        let far = to.length_squared();
+        if far > (front + r).powi(2) {
+            continue;
+        }
+        let to = view * to;
+        if to.z > r {
+            continue;
+        }
+        for (ray, filled) in rays.iter().zip(&mut filled) {
+            let k = to.dot(*ray);
+            let inside = r * r - (far - k * k);
+            if inside > 0.0 {
+                let half = inside.sqrt();
+                *filled |= k + half > 0.0 && k - half < front;
+            }
+        }
     }
-    p.y = p.y.max(snap.params.water_level + 0.6);
-    p
+    filled.iter().filter(|f| **f).count() as f32 / rays.len() as f32
 }
 
 /// How much of the sight line from `eye` to `at` runs through trees, in meters, each tree widened
@@ -522,6 +614,7 @@ fn tree_cover(trees: &[&TreeView], eye: Vec3, at: Vec3) -> f32 {
     let along = |a: f32, b: f32| (b.min(len) - a.max(0.0)).max(0.0);
     let widen = |k: f32| CONE * (full - k).clamp(0.0, full);
     let mut cover = 0.0;
+    let at_subject = at;
     for t in trees {
         let foot = Vec3::from_array(t.pos);
         let (balls, trunk_top) = tree_parts(t);
@@ -531,7 +624,10 @@ fn tree_cover(trees: &[&TreeView], eye: Vec3, at: Vec3) -> f32 {
             let leaves = radius * t.height + LEAF_MARGIN;
             cover += (leaves + EYE_ROOM - to.length()).max(0.0);
             let k = to.dot(dir);
-            let r = leaves + widen(k);
+            // A subject at the foot of the tree or under it has these leaves round it whichever
+            // way one looks. Only what is dead in line tells a good side from a bad one.
+            let round_subject = at_subject.distance(foot + Vec3::Y * (at * t.height)) < radius * t.height;
+            let r = leaves + if round_subject { 0.0 } else { widen(k) };
             let off = to.length_squared() - k * k;
             if off < r * r {
                 let half = (r * r - off).sqrt();
@@ -591,23 +687,36 @@ fn view_cover(snap: &Snapshot, trees: &[&TreeView], focus: Vec3, subjects: &[Vec
     subjects.iter().map(|&at| tree_cover(trees, eye, at) + ground_cover(snap, eye, at)).sum()
 }
 
-/// A view of `subjects` with no tree in the way, turned as little as will do from (`yaw`,
-/// `pitch`, `distance`) about `focus`: round either way, higher, a little lower, or nearer. As
-/// (turn, pitch, how much nearer). With no clear view, the least blocked if it is much better
-/// than this one; None if this one will do.
+/// A view of `subjects` with no tree in the way and few in the foreground, turned as little as
+/// will do from (`yaw`, `pitch`, `distance`) about `focus`: round either way, higher, a little
+/// lower, or nearer. As (turn, pitch, how much nearer). With no clear view, the least blocked if
+/// it is much better than this one; None if this one will do.
 fn clear_view(snap: &Snapshot, focus: Vec3, subjects: &[Vec3], yaw: f32, pitch: f32, distance: f32) -> Option<(f32, f32, f32)> {
-    best_view(snap, focus, subjects, yaw, pitch, distance).1
+    best_view(snap, focus, subjects, yaw, pitch, distance, true).1
 }
 
-/// The search behind `clear_view`, with how much tree is left in the view it settles on.
-fn best_view(snap: &Snapshot, focus: Vec3, subjects: &[Vec3], yaw: f32, pitch: f32, distance: f32) -> (f32, Option<(f32, f32, f32)>) {
+/// The search behind `clear_view`, with how much tree is left in the view it settles on. Without
+/// `tidy` any view with nothing in the way will do, whatever is in the foreground.
+fn best_view(
+    snap: &Snapshot,
+    focus: Vec3,
+    subjects: &[Vec3],
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    tidy: bool,
+) -> (f32, Option<(f32, f32, f32)>) {
     let trees = trees_near(snap, focus, distance + 1.0);
     if subjects.is_empty() {
         return (0.0, None);
     }
     let cover = |turn: f32, pitch: f32, closer: f32| view_cover(snap, &trees, focus, subjects, (yaw + turn, pitch, distance * closer));
+    let crowd = |turn: f32, pitch: f32, closer: f32| {
+        if tidy { crowding(&trees, eye(snap, focus, yaw + turn, pitch, distance * closer), focus) } else { 0.0 }
+    };
     let here = cover(0.0, pitch, 1.0);
-    if here <= CLEAR {
+    let crowded = crowd(0.0, pitch, 1.0);
+    if here <= CLEAR && crowded <= FEW_LEAVES {
         return (here, None);
     }
     let mut tries = Vec::new();
@@ -622,17 +731,29 @@ fn best_view(snap: &Snapshot, focus: Vec3, subjects: &[Vec3], yaw: f32, pitch: f
         }
     }
     tries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The clear view that asks the least of turning and leaves together; staying put is one.
+    let mut best = (here <= CLEAR).then_some((CROWDING_COST * crowded, here, None));
     let mut least = (here, None);
-    for (_, turn, pitch, closer) in tries {
+    for (cost, turn, pitch, closer) in tries {
+        // The rest cost more in turning alone.
+        if best.as_ref().is_some_and(|b| cost >= b.0) {
+            break;
+        }
         let c = cover(turn, pitch, closer);
         if c <= CLEAR {
-            return (c, Some((turn, pitch, closer)));
-        }
-        if c < least.0 {
+            let score = cost + CROWDING_COST * crowd(turn, pitch, closer);
+            if best.as_ref().is_none_or(|b| score < b.0) {
+                best = Some((score, c, Some((turn, pitch, closer))));
+            }
+        } else if c < least.0 {
             least = (c, Some((turn, pitch, closer)));
         }
     }
-    if least.0 < here * 0.5 { least } else { (here, None) }
+    match best {
+        Some((_, c, view)) => (c, view),
+        None if least.0 < here * 0.6 => least,
+        None => (here, None),
+    }
 }
 
 /// Keeps trees and hills from coming between the camera and its subjects: before circling into
@@ -642,15 +763,20 @@ fn keep_trees_out(shot: &mut Shot, snap: &Snapshot, subjects: &[Vec3], now: f64,
     let (focus, spread) = (shot.focus, shot.spread);
     let trees = trees_near(snap, focus, spread + 1.0);
     let cover = |yaw: f32, pitch: f32, closer: f32| view_cover(snap, &trees, focus, subjects, (yaw, pitch, spread * closer));
+    let crowd = |yaw: f32, pitch: f32, closer: f32| crowding(&trees, eye(snap, focus, yaw, pitch, spread * closer), focus);
+    let good = |yaw: f32, pitch: f32, closer: f32| cover(yaw, pitch, closer) <= CLEAR && crowd(yaw, pitch, closer) <= CROWDED;
     if !subjects.is_empty() {
-        if cover(shot.yaw, shot.pitch, shot.closer) > CLEAR {
+        let covered = cover(shot.yaw, shot.pitch, shot.closer);
+        if covered <= HIDDEN {
+            shot.hidden = None;
+        } else if shot.aim.is_none() {
             // Hidden only once there's nowhere clear left to turn to.
-            if shot.aim.is_none() {
-                shot.hidden.get_or_insert(now);
-            }
+            shot.hidden.get_or_insert(now);
+        }
+        if !good(shot.yaw, shot.pitch, shot.closer) {
             // It keeps to the view it's turning to while that stays clear, rather than swaying
             // between gaps as the subject moves.
-            let committed = shot.aim.is_some_and(|(yaw, pitch, closer)| cover(yaw, pitch, closer) <= CLEAR);
+            let committed = shot.aim.is_some_and(|(yaw, pitch, closer)| good(yaw, pitch, closer));
             if !committed && now - shot.searched > 0.25 {
                 shot.searched = now;
                 if let Some((turn, pitch, closer)) = clear_view(snap, focus, subjects, shot.yaw, shot.pitch, spread * shot.closer) {
@@ -658,9 +784,8 @@ fn keep_trees_out(shot: &mut Shot, snap: &Snapshot, subjects: &[Vec3], now: f64,
                 }
             }
         } else {
-            shot.hidden = None;
             let ahead = shot.yaw + shot.yaw_rate * LOOK_AHEAD;
-            if shot.aim.is_none() && now - shot.turned_back > 4.0 && cover(ahead, shot.pitch, shot.closer) > CLEAR {
+            if shot.aim.is_none() && now - shot.turned_back > 4.0 && !good(ahead, shot.pitch, shot.closer) {
                 shot.yaw_rate = -shot.yaw_rate;
                 shot.turned_back = now;
             }
@@ -830,9 +955,9 @@ fn direct(
     let held = now - shot.started;
     // Where the shot wants the camera now.
     let mut target = shot.place;
-    let mut distance = shot.distance;
+    let mut distance = shot.distance * (1.0 + shot.dolly * smoothstep(held / shot.length));
     if let Some(s) = find(snap, shot.subject) {
-        // The body's center of mass, not its torso, and followed by a spring: a creature
+        // The body's center of mass, not its torso, and followed softly: a creature
         // thrashing about would otherwise shake the camera with it.
         target = center_of_mass(s);
         if let Some(o) = find(snap, shot.other) {
@@ -843,20 +968,33 @@ fn direct(
     } else if shot.subject.is_some() {
         target = shot.focus;
     }
-    spring(&mut shot.focus, &mut shot.focus_vel, target, FOLLOW_RATE, dt);
+    shot.chase.step(&mut shot.focus, &mut shot.focus_vel, target, LEAD_ROOM, 0.5 * distance, dt);
     shot.spread += (distance - shot.spread) * (1.0 - (-1.5 * dt).exp());
     circle(shot, dt);
     let subjects = subject_points(snap, shot.subject, shot.other);
     keep_trees_out(shot, snap, &subjects, now, dt);
-    let distance = shot.spread * shot.closer;
-    let yaw = shot.yaw;
-    let s = smoothstep(held / shot.glide);
-    let (f0, d0, y0, p0) = shot.from;
+    let (focus, distance, yaw, pitch) = glide(shot, held);
+    if dt > 0.0 {
+        // For whoever moves the camera next to coast on from.
+        cam.vel = (focus - cam.focus) / dt;
+        cam.spin = (yaw - cam.yaw) / dt;
+    }
+    cam.driven = true;
     cam.follow = false;
-    cam.focus = f0.lerp(shot.focus, s);
-    cam.distance = d0 + (distance - d0) * s + shot.arc * (std::f32::consts::PI * s).sin();
-    cam.yaw = y0 + (yaw - y0) * s;
-    cam.pitch = p0 + (shot.pitch - p0) * s;
+    (cam.focus, cam.distance, cam.yaw, cam.pitch) = (focus, distance, yaw, pitch);
+}
+
+/// Where the camera is `held` seconds into a shot (focus, distance, yaw, pitch): on its way from
+/// where it was, and then at the shot's own view.
+fn glide(shot: &Shot, held: f64) -> (Vec3, f32, f32, f32) {
+    let s = smoothstep(held / shot.glide.max(1e-3));
+    let (f0, d0, y0, p0) = shot.from;
+    let coast = (1.0 - (-COAST * held as f32).exp()) / COAST;
+    let (f0, y0) = (f0 + shot.from_rate.0 * coast, y0 + shot.from_rate.1 * coast);
+    // By ratio, not by meters: things then grow in the picture at an even pace, instead of all
+    // at once at the end of a long way in.
+    let distance = d0 * (shot.spread * shot.closer / d0).powf(s) + shot.arc * (std::f32::consts::PI * s).sin();
+    (f0.lerp(shot.focus, s), distance, y0 + (shot.yaw - y0) * s, p0 + (shot.pitch - p0) * s)
 }
 
 #[cfg(test)]
@@ -967,11 +1105,14 @@ mod tests {
             pitch: 0.3,
             distance: 12.0,
             from: (Vec3::ZERO, 12.0, yaw, 0.3),
+            from_rate: (Vec3::ZERO, 0.0),
             glide: 0.0,
             length: 60.0,
             arc: 0.0,
             focus: Vec3::ZERO,
             focus_vel: Vec3::ZERO,
+            chase: Chase::default(),
+            dolly: 0.0,
             spread: 12.0,
             closer: 1.0,
             aim: None,
@@ -1037,12 +1178,80 @@ mod tests {
         }
         let snap = world(trees);
         let subject = [Vec3::new(1.5, 0.5, 1.5)];
-        assert!(best_view(&snap, subject[0], &subject, 0.0, 0.38, 12.0).0 > CLEAR, "no clear view");
+        assert!(best_view(&snap, subject[0], &subject, 0.0, 0.38, 12.0, false).0 > CLEAR, "no clear view");
         let mut shot = circling(0.0, 0.05);
         shot.focus = subject[0];
         for k in 0..200 {
             keep_trees_out(&mut shot, &snap, &subject, k as f64 * 0.05, 0.05);
         }
         assert!(shot.hidden.is_some_and(|t| 10.0 - t > HIDDEN_FOR), "hidden since {:?}", shot.hidden);
+    }
+
+    #[test]
+    fn a_crown_beside_the_lens_is_kept_out_of_the_foreground() {
+        // Off the sight line, so nothing is hidden, but right by the camera.
+        let subject = [Vec3::new(0.0, 0.5, 0.0)];
+        let (yaw, pitch, distance) = (0.0, 0.45, 14.0);
+        let snap = world(vec![tree(1, -5.2, 7.2, 8.0)]);
+        let trees = trees_near(&snap, Vec3::ZERO, distance + 1.0);
+        let at = |yaw: f32, pitch: f32, distance: f32| crowding(&trees, eye(&snap, Vec3::ZERO, yaw, pitch, distance), Vec3::ZERO);
+        assert!(view_cover(&snap, &trees, Vec3::ZERO, &subject, (yaw, pitch, distance)) <= CLEAR);
+        let before = at(yaw, pitch, distance);
+        assert!(before > FEW_LEAVES, "{before}");
+        let (turn, pitch, closer) = clear_view(&snap, Vec3::ZERO, &subject, yaw, pitch, distance).expect("a tidier view");
+        let after = at(yaw + turn, pitch, distance * closer);
+        assert!(after < before * 0.7, "{before} to {after}");
+        assert!(turn.abs() < 1.5, "without going right round: {turn}");
+        // From the far side it's behind the subject: part of the scene, not in front of it.
+        assert_eq!(at(yaw + std::f32::consts::PI, 0.45, distance), 0.0);
+    }
+
+    #[test]
+    fn a_subject_at_the_foot_of_a_tree_is_seen_from_the_open_side() {
+        for shape in [TreeShape::Conifer, TreeShape::Broadleaf] {
+            // Three meters south (+z) of the trunk, the camera starting north of it.
+            let t = TreeView { id: id_of(shape, 0), ..tree(1, 0.0, 0.0, 11.0) };
+            let snap = world(vec![t]);
+            let focus = Vec3::new(0.0, 0.5, 3.0);
+            let (left, view) = best_view(&snap, focus, &[focus], std::f32::consts::PI, 0.3, 10.0, true);
+            let (turn, ..) = view.unwrap_or_else(|| panic!("{shape:?}: stayed behind the tree"));
+            // A conifer's boughs hang to the ground: only from its own side is the subject in
+            // sight. Under a broadleaf it's enough to look past the trunk.
+            if shape == TreeShape::Conifer {
+                assert!(wrap(std::f32::consts::PI + turn).abs() < 1.4, "turned {turn}");
+            }
+            assert!(left <= HIDDEN, "{shape:?}: {left} m in the way");
+        }
+    }
+
+    #[test]
+    fn a_glide_leaves_and_arrives_without_a_jerk() {
+        let mut shot = circling(2.0, 0.0);
+        shot.from = (Vec3::new(40.0, 0.0, 0.0), 150.0, 0.0, 0.7);
+        shot.from_rate = (Vec3::X * 3.0, 0.08);
+        shot.glide = 3.0;
+        assert_eq!(glide(&shot, 0.0), (shot.from.0, 150.0, 0.0, 0.7));
+        let h = 1.0 / 60.0;
+        let (a, b) = (glide(&shot, 0.0), glide(&shot, h));
+        assert!(((b.0 - a.0) / h as f32).distance(Vec3::X * 3.0) < 1.0, "it leaves as fast as it was going");
+        assert!(((b.2 - a.2) / h as f32 - 0.08).abs() < 0.03);
+        // Things never more than about double in size in a third of a second.
+        for k in 0..180 {
+            let (d0, d1) = (glide(&shot, k as f64 * h).1, glide(&shot, (k + 20) as f64 * h).1);
+            assert!(d0 / d1 < 2.2, "{d0} to {d1}");
+        }
+        let end = glide(&shot, 3.0);
+        assert!(end.0.length() < 1e-3 && (end.1 - 12.0).abs() < 1e-3 && (end.2 - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn what_was_just_shown_waits_its_turn() {
+        let mut d = Director::default();
+        for k in [Kind::Call, Kind::Star, Kind::Call] {
+            d.recent.push_back((k, Some(7)));
+        }
+        assert!(d.novelty(Kind::Call, None) < d.novelty(Kind::Star, None));
+        assert!(d.novelty(Kind::Star, None) < d.novelty(Kind::Vista, None));
+        assert!(d.novelty(Kind::Vista, Some(7)) < 0.1);
     }
 }

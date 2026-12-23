@@ -7,7 +7,9 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::input::{EguiWantsInput, egui_wants_any_keyboard_input};
 use evolve_sim::Command;
+use evolve_sim::body::PartShape;
 use evolve_sim::sim::ObstacleShape;
+use evolve_sim::snapshot::CreatureView;
 
 use crate::camera::MainCamera;
 use crate::scene::TerrainMesh;
@@ -203,6 +205,38 @@ fn totem_on_ray(ray: Ray3d, totems: &[([f32; 3], evolve_sim::acts::TotemKind)]) 
         .map(|(_, base)| base)
 }
 
+/// How near a creature a click still takes it, as an angle: about 9 pixels on a screen 900 high.
+const NEAR_MISS: f32 = 0.01;
+
+/// The creature a click just missed, if any: the nearest to the ray (origin, direction) by angle,
+/// no farther off than `reach` m, where the ray strikes something. A creature seen from afar is a
+/// few pixels wide and on the move, too small to have to hit exactly. Gives its id, the part, and
+/// that part's middle.
+fn near_miss(ray: Ray3d, creatures: &[CreatureView], reach: f32) -> Option<(u64, u16, Vec3)> {
+    let mut best = None;
+    let mut least = NEAR_MISS;
+    for c in creatures {
+        for (k, p) in c.parts.iter().enumerate() {
+            let at = Vec3::from_array(p.pos);
+            let along = (at - ray.origin).dot(*ray.direction);
+            if along < 0.5 || along > reach + 1.0 {
+                continue;
+            }
+            // From its skin, or thereabouts: a limb counts as no thicker than it is.
+            let thick = match p.shape {
+                PartShape::Box { half: [x, y, z] } => x.min(y).min(z),
+                PartShape::Capsule { radius, .. } => radius,
+            };
+            let off = (ray.origin + *ray.direction * along).distance(at) - thick;
+            if off / along < least {
+                least = off / along;
+                best = Some((c.id, k as u16, at));
+            }
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn use_tool(
     window: Single<&Window, With<PrimaryWindow>>,
@@ -275,8 +309,12 @@ fn use_tool(
     let filter = |e: Entity| pickable.contains(e);
     let settings = MeshRayCastSettings::default().with_filter(&filter);
     let hits: &[(Entity, RayMeshHit)] = ray_cast.cast_ray(ray, &settings);
-    let Some((entity, hit)) = hits.first() else {
-        if pressed && tools.tool == Tool::Select {
+    let first = hits.first();
+    let missed = |reach: f32| (tools.tool == Tool::Select).then(|| near_miss(ray, &snap.0.creatures, reach)).flatten();
+    let Some((entity, hit)) = first else {
+        if let Some((id, part, at)) = missed(f32::MAX) {
+            take(&link, &mut tools, id, part, Vec3::ZERO, at);
+        } else if pressed && tools.tool == Tool::Select {
             link.cmd(Command::Select(None));
         }
         return;
@@ -335,7 +373,6 @@ fn use_tool(
     let size = tools.obstacle_size;
     match (tools.tool, kind) {
         (Tool::Select, Hit::Creature { id, part }) => {
-            link.cmd(Command::Select(Some(id)));
             let local = snap
                 .0
                 .creatures
@@ -344,15 +381,7 @@ fn use_tool(
                 .and_then(|c| c.parts.get(part as usize))
                 .map(|p| Quat::from_array(p.rot).inverse() * (point - Vec3::from_array(p.pos)))
                 .unwrap_or(Vec3::ZERO);
-            link.cmd(Command::GrabCreature {
-                creature: id,
-                part: part as usize,
-                local: local.to_array(),
-                target: (point + Vec3::Y * 0.5).to_array(),
-            });
-            tools.drag = Some(Drag {
-                height: point.y + 0.5,
-            });
+            take(&link, &mut tools, id, part, local, point);
         }
         (Tool::Select, Hit::Obstacle(id)) => {
             if let Some(o) = snap.0.obstacles.iter().find(|o| o.id == id && o.dynamic) {
@@ -367,7 +396,10 @@ fn use_tool(
                 });
             }
         }
-        (Tool::Select, _) => link.cmd(Command::Select(None)),
+        (Tool::Select, _) => match missed(hit.distance) {
+            Some((id, part, at)) => take(&link, &mut tools, id, part, Vec3::ZERO, at),
+            None => link.cmd(Command::Select(None)),
+        },
         (Tool::Meat, _) => link.cmd(Command::SpawnMeat {
             pos: point.to_array(),
         }),
@@ -430,6 +462,21 @@ fn use_tool(
         (Tool::Quake | Tool::Landfall, _) => tools.summon = Some((tools.tool, point)),
         _ => {}
     }
+}
+
+/// Selects a creature and takes hold of it: by the spot `local` on one of its parts, which is at
+/// `point` in the world.
+fn take(link: &SimLink, tools: &mut ToolState, id: u64, part: u16, local: Vec3, point: Vec3) {
+    link.cmd(Command::Select(Some(id)));
+    link.cmd(Command::GrabCreature {
+        creature: id,
+        part: part as usize,
+        local: local.to_array(),
+        target: (point + Vec3::Y * 0.5).to_array(),
+    });
+    tools.drag = Some(Drag {
+        height: point.y + 0.5,
+    });
 }
 
 fn hotkeys(keys: Res<ButtonInput<KeyCode>>, snap: Res<Snap>, link: Res<SimLink>, mut tools: ResMut<ToolState>) {
@@ -527,5 +574,58 @@ fn pick_test(
         fake.pressed = false;
     } else if f == begin + 91 {
         fake.pos = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evolve_sim::snapshot::PartView;
+
+    fn creature(id: u64, at: Vec3) -> CreatureView {
+        CreatureView {
+            id,
+            color: [1.0; 3],
+            parts: vec![PartView {
+                pos: at.to_array(),
+                rot: Quat::IDENTITY.to_array(),
+                shape: PartShape::Box { half: [0.4, 0.2, 0.2] },
+            }],
+            energy: 1.0,
+            health: 1.0,
+            diet: 0.0,
+            generation: 0,
+            age: 0.0,
+            neurons: 0,
+            attacking: false,
+            mating: false,
+            drowning: false,
+            heaven: false,
+            in_water: 0.0,
+            score: 0.0,
+            mass: 1.0,
+            children: 0,
+            kills: 0,
+            food: 0.0,
+            distance: 0.0,
+            voice: [0.0; 4],
+            call: 0.0,
+            call_pitch: 0.0,
+            speed: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_click_just_beside_a_far_creature_takes_it() {
+        let ray = Ray3d::new(Vec3::ZERO, Dir3::NEG_Z);
+        let got = |c: &[CreatureView], reach: f32| near_miss(ray, c, reach).map(|h| h.0);
+        // Half a meter beside it: a few pixels from 100 m, a good way off from 5 m.
+        assert_eq!(got(&[creature(1, Vec3::new(0.8, 0.0, -100.0))], 200.0), Some(1));
+        assert_eq!(got(&[creature(1, Vec3::new(0.8, 0.0, -5.0))], 200.0), None);
+        // Not behind a hill, nor behind the camera; and of two, the one nearer the cursor.
+        assert_eq!(got(&[creature(1, Vec3::new(0.8, 0.0, -100.0))], 50.0), None);
+        assert_eq!(got(&[creature(1, Vec3::new(0.0, 0.0, 100.0))], 200.0), None);
+        let two = [creature(1, Vec3::new(0.9, 0.0, -100.0)), creature(2, Vec3::new(-0.5, 0.0, -90.0))];
+        assert_eq!(got(&two, 200.0), Some(2));
     }
 }
