@@ -241,6 +241,7 @@ impl Plugin for EnvPlugin {
         load_shader_library!(app, "shaders/env.wgsl");
         load_shader_library!(app, "shaders/heights.wgsl");
         load_shader_library!(app, "shaders/ground.wgsl");
+        load_shader_library!(app, "shaders/inland.wgsl");
         embedded_asset!(app, "shaders/grass.wgsl");
         embedded_asset!(app, "shaders/sky.wgsl");
         embedded_asset!(app, "shaders/water.wgsl");
@@ -668,11 +669,16 @@ fn update_env(
         let kk = std::f32::consts::TAU / len;
         let over_peak = (len / peak).ln().max(0.0);
         let present = (-over_peak * over_peak / (2.0 * 0.35 * 0.35)).exp();
-        let d = Vec2::from_angle(WAVE_SPREAD[i]).rotate(wdir);
+        // Turning a wave turns it about the middle of the map, sweeping it past far out: each keeps
+        // to a fixed heading and dies down before taking the next (as water.wgsl's `heading`).
+        let step = std::f32::consts::TAU / 12.0;
+        let at = wdir.to_angle() / step + i as f32 * 0.618;
+        let x = 2.0 * at.rem_euclid(1.0) - 1.0;
+        let d = Vec2::from_angle((at.floor() + 0.5 - i as f32 * 0.618) * step + WAVE_SPREAD[i]);
         let omega = (9.81 * kk).sqrt();
         env.wave_phase[i] = (env.wave_phase[i] + omega * dt) % std::f32::consts::TAU;
         waves[i] = Vec4::new(d.x, d.y, kk, env.wave_phase[i]);
-        amps[i] = steep * len / std::f32::consts::TAU * WAVE_WEIGHT[i] * 0.8 * present;
+        amps[i] = steep * len / std::f32::consts::TAU * WAVE_WEIGHT[i] * 0.8 * present * 1.18 * (1.0 - x.powi(4));
     }
     env.wave_crest = amps.iter().sum();
     env.waves = waves;

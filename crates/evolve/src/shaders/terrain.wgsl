@@ -21,7 +21,8 @@
     mesh_view_bindings::{lights, view},
 }
 #endif
-#import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow, sky_clear, sky_over}
+#import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
+#import evolve::inland::{lake_surface, shallows, inland_mirror, water_light}
 
 // Water depth and soil moisture at each grid point, two half floats per u32 (scene.rs).
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage, read> surface: array<u32>;
@@ -92,9 +93,17 @@ fn catmull_rom(t: f32) -> vec4<f32> {
     return vec4<f32>(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 
+/// Cubic B-spline weights: smoother than Catmull-Rom, but blurring what it passes.
+fn b_spline(t: f32) -> vec4<f32> {
+    let u = 1.0 - t;
+    return vec4<f32>(u * u * u, 4.0 - 6.0 * t * t + 3.0 * t * t * t, 4.0 - 6.0 * u * u + 3.0 * u * u * u, t * t * t) / 6.0;
+}
+
 /// Water depth (m) and soil moisture at a spot, interpolated smoothly over the 4x4 grid points
 /// around it (bicubic), so stream banks curve instead of following the triangles. Kept within
 /// the four nearest points' range, so a stream's edge can't ring below zero or above its depth.
+/// Shallow water is smoothed more than that: a stream running aslant over the grid is a chain of
+/// points, and passed through exactly its banks bulged at each.
 fn surface_at(xz: vec2<f32>) -> vec2<f32> {
     let size = env.world.y;
     let res = i32(env.world.z);
@@ -108,6 +117,10 @@ fn surface_at(xz: vec2<f32>) -> vec2<f32> {
     let f = g - vec2<f32>(f32(j), f32(i));
     let wx = catmull_rom(f.x);
     let wz = catmull_rom(f.y);
+    let sx = b_spline(f.x);
+    let sz = b_spline(f.y);
+    var smooth_depth = 0.0;
+    var lake_near = 0.0;
     var acc = vec2<f32>(0.0);
     var lo = vec2<f32>(1e9);
     var hi = vec2<f32>(-1e9);
@@ -116,6 +129,8 @@ fn surface_at(xz: vec2<f32>) -> vec2<f32> {
         for (var b = 0; b < 4; b++) {
             let v = surface_point(i + a - 1, j + b - 1, res);
             row += v * wx[b];
+            smooth_depth += min(v.x, 0.15) * sx[b] * sz[a];
+            lake_near += smoothstep(0.15, 0.4, v.x) * sx[b] * sz[a];
             if (a == 1 || a == 2) && (b == 1 || b == 2) {
                 lo = min(lo, v);
                 hi = max(hi, v);
@@ -123,7 +138,11 @@ fn surface_at(xz: vec2<f32>) -> vec2<f32> {
         }
         acc += row * wz[a];
     }
-    return clamp(acc, lo, hi);
+    acc = clamp(acc, lo, hi);
+    // (A third deeper, to make up for what the blur takes off a stream a point or two wide. Not
+    // by deep water, which it would spill up the bank.)
+    acc.x = mix(smooth_depth * 1.35, acc.x, min(lake_near * 8.0, 1.0));
+    return acc;
 }
 
 fn lin(c: vec3<f32>) -> vec3<f32> {
@@ -131,10 +150,11 @@ fn lin(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn caustics(p: vec2<f32>, t: f32) -> f32 {
-    let a = vnoise(p * 1.4 + vec2<f32>(t * 0.35, t * 0.2));
-    let b = vnoise(p * 1.4 * 1.31 + vec2<f32>(-t * 0.27, t * 0.31) + 7.3);
-    let line = 1.0 - abs(a - b) * 3.0;
-    return pow(clamp(line, 0.0, 1.0), 5.0);
+    // A net of light, bright where the nearest of two drifting scatters of points is far.
+    let bent = p + (vec2<f32>(vnoise(p * 0.9 + t * 0.2), vnoise(p * 0.9 - t * 0.17 + 5.3)) - 0.5) * 0.7;
+    let a = nearest_point(bent * 1.3 + vec2<f32>(t * 0.21, t * 0.12)).z;
+    let b = nearest_point(vec2<f32>(bent.y, -bent.x) * 1.7 + vec2<f32>(-t * 0.16, t * 0.19) + 7.3).z;
+    return pow(smoothstep(0.2, 0.75, min(a, b)), 3.0);
 }
 
 /// 1 while noise of frequency `f` (per meter) is well resolved, fading to 0 before it aliases.
@@ -370,76 +390,41 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         grad = vec2<f32>(ay.y * sx - ax.y * sy, ax.x * sy - ay.x * sx) / det;
     }
 
+    // Where the water deepens as fast as the ground falls it stands against a bank, not runs.
+    let wx = dpdx(water);
+    let wy = dpdy(water);
+    var deepens = vec2<f32>(0.0);
+    if (abs(det) > 1e-8) {
+        deepens = vec2<f32>(ay.y * wx - ax.y * wy, ax.x * wy - ay.x * wx) / det;
+    }
+    let stands = smoothstep(0.15, 0.5, dot(deepens, n.xz) / max(dot(n.xz, n.xz), 1e-4));
+
     // The surface of deep water: a second mesh over lakes, ponds and deep streams (scene.rs),
     // flagged by a UV of -1. Sky reflections and sun glints over a dark body, see-through
     // where it thins out at the shore. Lakes lie level (their normal is up); streams follow their
     // bed and carry their ripples downstream. See-through, so never drawn deferred.
 #ifndef PREPASS_PIPELINE
     if (lake) {
-        let fall = length(n.xz);
-        let downhill = n.xz / max(fall, 1e-4);
-        let drift = downhill * t * (0.3 + 5.0 * fall) + vec2<f32>(t * 0.05, 0.0);
-        let q1 = p.xz * 2.3 - drift;
-        let q2 = p.xz * 0.9 - drift * 0.6;
-        let ripple = (vec2<f32>(vnoise(q1), vnoise(q1 + 17.3)) - 0.5) * 0.12 * band(px, 2.3)
-            + (vec2<f32>(vnoise(q2 + 5.1), vnoise(q2 + 23.7)) - 0.5) * 0.08 * band(px, 0.9);
-        let stirred = creature_ripples(p.xz, t, px);
-        let wn_ = normalize(n + vec3<f32>(-ripple.x - stirred.x, 0.0, -ripple.y - stirred.y));
-        let v = pbr.V;
-        let ndv_ = clamp(dot(wn_, v), 0.0, 1.0);
-        let fres = 0.02 + 0.98 * pow(1.0 - ndv_, 5.0);
-        var rr = reflect(-v, wn_);
-        rr.y = abs(rr.y);
-        let incoming = env.ambient.rgb * 1.2 + env.sun_color.rgb * max(env.sun.y, 0.0) * 0.35
-            + env.moon_color.rgb * max(env.moon.y, 0.0) * 0.35;
-        let body = mix(vec3<f32>(0.03, 0.2, 0.2), vec3<f32>(0.006, 0.04, 0.065), smoothstep(0.3, 4.0, water)) * incoming;
-        // The sun glitters off facets that tilt just right, as on the sea (water.wgsl), more
-        // spread out where the ripples are too fine to draw.
-        let hs = normalize(v + env.sun.xyz);
-        let tilt = wn_.xz / max(wn_.y, 0.1) - hs.xz / max(hs.y, 0.05);
-        let facets = 0.002 + 0.004 * (1.0 - band(px, 2.3));
-        let mirror = 0.02 + 0.98 * pow(1.0 - max(dot(v, hs), 0.0), 5.0);
-        let sparkle = mirror * exp(-dot(tilt, tilt) / (2.0 * facets)) / (6.2831853 * facets) / (4.0 * max(v.y, 0.1));
-        let glint = sparkle / (1.0 + sparkle / 14.0) * smoothstep(-0.02, 0.03, env.sun.y) * cloud_shadow(p);
-        // Clouds show in it, softly.
-        let clear = sky_clear(rr, false);
-        let mirrored = mix(clear, sky_over(clear, p, rr, 2, false), 0.6);
-        // The deeper the water looked through, the less of its bed shows.
-        let trans = exp(-water / max(v.y, 0.15) * 0.7);
-        let foam = clamp(stirred.z, 0.0, 1.0);
-        let through = max(1.0 - trans * (1.0 - fres), 0.05);
-        let seen = (body * (1.0 - trans) * (1.0 - fres) + mirrored * fres + env.sun_color.rgb * glint) / through;
-        let lake_col = mix(seen, incoming * 0.8, foam * 0.8);
-        let alpha = max(smoothstep(0.1, 0.35, water) * min(through, 0.98), foam * 0.9);
+        let seen = lake_surface(p, n, pbr.V, water, creature_ripples(p.xz, t, px), cloud_shadow(p), ax, ay);
         var surface_out: FragmentOutput;
-        surface_out.color = main_pass_post_lighting_processing(pbr, vec4<f32>(lake_col, alpha));
+        surface_out.color = main_pass_post_lighting_processing(pbr, seen);
         return surface_out;
     }
 #endif
 
-    let cover = smoothstep(0.005, 0.05, water) * on_land;
-    if (cover > 0.001) {
-        // Shallows show their bed through tinted water; a lake metres deep is dark blue-green.
-        let deep = smoothstep(0.03, 0.5, water);
-        let abyss = smoothstep(0.5, 4.0, water);
-        let shallows = mix(col * 0.5, lin(vec3<f32>(0.12, 0.25, 0.27)), deep * 0.7);
-        let body = mix(shallows, lin(vec3<f32>(0.03, 0.10, 0.13)), abyss * 0.85);
-        col = mix(col, body, cover);
-        rough = mix(rough, 0.05, cover);
+    var cover = 0.0;
+    if (water > 0.006 && on_land > 0.0) {
         // A stream lies along its bed and runs down it; a pond lies level.
-        let running = smoothstep(0.015, 0.06, length(grad));
-        let fall = length(n.xz) * running;
-        let downhill = n.xz / max(length(n.xz), 1e-4);
-        // Ripples carried downstream, faster where it falls faster; a pond only shivers. Each
-        // octave fades out before it's fine enough to alias.
-        let drift = downhill * t * (0.3 + 5.0 * fall) + vec2<f32>(t * 0.05, 0.0);
-        let q1 = p.xz * 2.3 - drift;
-        let q2 = p.xz * 0.9 - drift * 0.6;
-        let ripple = (vec2<f32>(vnoise(q1), vnoise(q1 + 17.3)) - 0.5) * 0.16 * band(px, 2.3)
-            + (vec2<f32>(vnoise(q2 + 5.1), vnoise(q2 + 23.7)) - 0.5) * 0.1 * band(px, 0.9);
+        let running = smoothstep(0.015, 0.06, length(grad)) * (1.0 - stands);
+        let shown = shallows(p.xz, col, n, water, running, n1, px);
+        cover = shown.cover * on_land;
+        col = mix(col, shown.color, on_land);
+        // Not so smooth that a bend in the bed mirrors the moon as one white blot: the sky it does
+        // mirror is added at the end.
+        rough = mix(rough, 0.2, cover);
         let surface = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), n, running));
         let stirred = creature_ripples(p.xz, t, px);
-        pbr.N = normalize(mix(pbr.N, normalize(surface + vec3<f32>(-ripple.x - stirred.x, 0.0, -ripple.y - stirred.y)), cover));
+        pbr.N = normalize(mix(pbr.N, normalize(surface - vec3<f32>(shown.slope.x + stirred.x, 0.0, shown.slope.y + stirred.y)), cover));
         col = mix(col, vec3<f32>(0.8), clamp(stirred.z, 0.0, 1.0) * cover * 0.7);
     }
 
@@ -493,7 +478,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let fresnel = 0.02 + 0.98 * pow(1.0 - wn, 5.0);
         var r = reflect(-pbr.V, pbr.N);
         r.y = abs(r.y);
-        out.color = vec4<f32>(mix(out.color.rgb, sky_clear(r, false), fresnel * open), out.color.a);
+        out.color = vec4<f32>(mix(out.color.rgb, inland_mirror(p, r, water_light(), false), fresnel * open), out.color.a);
     }
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     return out;
