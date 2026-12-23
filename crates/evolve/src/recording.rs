@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
-use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::render::view::screenshot::{Capturing, Screenshot, ScreenshotCaptured};
 use bevy_egui::input::egui_wants_any_keyboard_input;
 
 /// Frames per second of the video.
@@ -35,7 +35,9 @@ impl Plugin for RecordingPlugin {
         app.init_resource::<Recorder>()
             .add_systems(Startup, record_at_launch)
             .add_systems(Update, hotkey.run_if(not(egui_wants_any_keyboard_input)))
-            .add_systems(Update, (control, capture).chain().after(hotkey))
+            .add_systems(Update, control.after(hotkey))
+            // After everything else that might ask for a picture of the window this frame.
+            .add_systems(PostUpdate, capture)
             .add_systems(Last, stop_on_exit);
     }
 }
@@ -193,7 +195,15 @@ fn control(mut rec: ResMut<Recorder>) {
 
 /// Asks for this frame's image of the window (once per video frame). It arrives a frame or two
 /// later.
-fn capture(mut commands: Commands, mut rec: ResMut<Recorder>, mut exits: MessageReader<AppExit>) {
+///
+/// Bevy captures a window once a frame and passes over a second request, so a frame someone else
+/// wants (F12, an assistant's picture, `--screenshot`) is left to them.
+fn capture(
+    mut commands: Commands,
+    mut rec: ResMut<Recorder>,
+    mut exits: MessageReader<AppExit>,
+    waiting: Query<(), (With<Screenshot>, Without<Capturing>)>,
+) {
     let Some(s) = rec.session.as_mut() else {
         return;
     };
@@ -203,7 +213,7 @@ fn capture(mut commands: Commands, mut rec: ResMut<Recorder>, mut exits: Message
     }
     let at = s.started.elapsed();
     let slot = (at.as_secs_f64() * FPS as f64) as u64;
-    if s.slot.is_some_and(|last| slot <= last) {
+    if s.slot.is_some_and(|last| slot <= last) || !waiting.is_empty() {
         return;
     }
     s.slot = Some(slot);
