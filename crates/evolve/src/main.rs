@@ -33,7 +33,8 @@ mod water;
 mod weather_fx;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bevy::diagnostic::{FrameCount, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
@@ -340,7 +341,9 @@ fn main() -> AppExit {
         ))
         .add_systems(PreUpdate, refresh_snapshot)
         .add_systems(Update, (auto_screenshot, load_after))
-        .add_systems(Last, log_slow_frames);
+        .add_systems(First, || lap(&MAIN_LAP, "waiting for the last frame to be drawn"))
+        .add_systems(Last, ((|| lap(&MAIN_LAP, "all the updates")), log_slow_frames).chain());
+    time_drawing(&mut app);
     // Only when asked: Solari draws every opaque material deferred from the moment it's added.
     #[cfg(feature = "raytracing")]
     if raytracing {
@@ -372,36 +375,84 @@ fn refresh_snapshot(link: Res<SimLink>, time: Res<Time>, mut snap: ResMut<Snap>,
         .collect();
 }
 
+/// Times the stages of drawing a frame, which happens on a thread of its own while the next
+/// frame's updates run, for `log_slow_frames`.
+fn time_drawing(app: &mut App) {
+    use bevy::render::{Render, RenderApp, RenderSystems as On};
+    let Some(render) = app.get_sub_app_mut(RenderApp) else {
+        return;
+    };
+    let stage = |name: &'static str| move || lap(&DRAW_LAP, name);
+    render.add_systems(
+        Render,
+        (
+            stage("").before(On::ExtractCommands),
+            stage("sending meshes and textures").after(On::PrepareMeshes).before(On::ManageViews),
+            // Bevy asks the window for its next picture among the views, and waits there for the
+            // monitor (or for a desktop that's behind).
+            stage("waiting for the window").after(On::ManageViews).before(On::Queue),
+            stage("sorting what to draw").after(On::Prepare).before(On::Render),
+            stage("drawing").after(On::Render).before(On::Cleanup),
+        ),
+    );
+}
+
+/// When the last stage of the main thread's frame, and of drawing, ended (see `lap`).
+static MAIN_LAP: Mutex<Option<Instant>> = Mutex::new(None);
+static DRAW_LAP: Mutex<Option<Instant>> = Mutex::new(None);
+/// Milliseconds each stage of the frame took, for `log_slow_frames`.
+static STAGES: Mutex<Vec<(&'static str, f32)>> = Mutex::new(Vec::new());
+
+/// Ends a stage of the frame: notes how long it has been since the last one ended. One without a
+/// name only starts the clock.
+fn lap(last: &Mutex<Option<Instant>>, name: &'static str) {
+    let now = Instant::now();
+    let before = last.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    if let Some(before) = before
+        && !name.is_empty()
+    {
+        STAGES.lock().unwrap_or_else(|e| e.into_inner()).push((name, (now - before).as_secs_f32() * 1000.0));
+    }
+}
+
+/// The costs of at least `from` ms, dearest first, as text.
+fn costs_text(mut costs: Vec<(&'static str, f32)>, from: f32) -> String {
+    costs.retain(|c| c.1 >= from);
+    costs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let texts: Vec<String> = costs.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect();
+    if texts.is_empty() { "none".to_string() } else { texts.join(", ") }
+}
+
 /// A frame this slow shows as a pause: logged, with how long since the last one, so pauses can
-/// be told apart from the simulation's (the runner logs its own slow passes).
+/// be told apart from the simulation's (the runner logs its own slow passes), and with the stages
+/// that took the time: pauses that only show on somebody's own desktop can't be timed elsewhere.
 fn log_slow_frames(time: Res<Time<Real>>, frames: Res<FrameCount>, mut last: Local<f64>) {
     let dt = time.delta_secs_f64();
     let costs = std::mem::take(&mut *FRAME_COSTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let stages = std::mem::take(&mut *STAGES.lock().unwrap_or_else(|e| e.into_inner()));
     if dt > 0.1 && frames.0 > 120 {
         let now = time.elapsed_secs_f64();
-        let mut costs: Vec<(&str, f32)> = costs.into_iter().filter(|c| c.1 >= 1.0).collect();
-        costs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let costs: Vec<String> = costs.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect();
         eprintln!(
-            "evolve: slow frame {:.0} ms (frame {}, {:.1} s since the last slow one); updates over 1 ms: {}",
+            "evolve: slow frame {:.0} ms (frame {}, {:.1} s since the last slow one); stages over 5 ms: {}; updates over 1 ms: {}",
             dt * 1000.0,
             frames.0,
             now - *last,
-            if costs.is_empty() { "none (so the time went to drawing)".to_string() } else { costs.join(", ") }
+            costs_text(stages, 5.0),
+            costs_text(costs, 1.0)
         );
         *last = now;
     }
 }
 
 /// Milliseconds the costly update systems took this frame, for `log_slow_frames`.
-pub static FRAME_COSTS: std::sync::Mutex<Vec<(&'static str, f32)>> = std::sync::Mutex::new(Vec::new());
+pub static FRAME_COSTS: Mutex<Vec<(&'static str, f32)>> = Mutex::new(Vec::new());
 
 /// Times a system: records how long it ran in `FRAME_COSTS` when dropped.
-pub struct FrameCost(&'static str, std::time::Instant);
+pub struct FrameCost(&'static str, Instant);
 
 impl FrameCost {
     pub fn start(name: &'static str) -> Self {
-        Self(name, std::time::Instant::now())
+        Self(name, Instant::now())
     }
 }
 

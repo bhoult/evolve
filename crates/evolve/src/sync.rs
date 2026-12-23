@@ -129,12 +129,64 @@ struct Mirror {
     epoch: u64,
     creatures: HashMap<u64, CreatureEnt>,
     dying: Vec<Dying>,
-    plants: HashMap<u64, Entity>,
-    trees: HashMap<u64, Entity>,
-    fruit: HashMap<u64, Entity>,
-    meat: HashMap<u64, Entity>,
-    obstacles: HashMap<u64, Entity>,
+    plants: Placed,
+    trees: Placed,
+    fruit: Placed,
+    meat: Placed,
+    obstacles: Placed,
     outline: Option<Outline>,
+}
+
+/// Things that mostly stay where they are (plants, meat, stones), by id: each one's entity, where
+/// it was last put, and the round it was last seen in. There can be twenty thousand, gone over
+/// with every snapshot: they are found by a quick hash, and an entity is touched only when its
+/// thing has moved or grown (Bevy sends everything touched to the GPU again).
+#[derive(Default)]
+struct Placed {
+    round: u32,
+    map: bevy::platform::collections::HashMap<u64, (Entity, Transform, u32)>,
+}
+
+impl Placed {
+    /// Puts a thing at `tf`, making its entity with `spawn` if it's new.
+    fn place(&mut self, id: u64, tf: Transform, transforms: &mut Query<&mut Transform>, spawn: impl FnOnce(Transform) -> Entity) {
+        let round = self.round;
+        let (entity, at, seen) = self.map.entry(id).or_insert_with(|| (spawn(tf), tf, round));
+        *seen = round;
+        if moved(at, &tf)
+            && let Ok(mut t) = transforms.get_mut(*entity)
+        {
+            *t = tf;
+            *at = tf;
+        }
+    }
+
+    /// Ends a round in which `count` things were placed: those not among them are gone.
+    fn sweep(&mut self, count: usize, commands: &mut Commands) {
+        let round = self.round;
+        self.round = round.wrapping_add(1);
+        if self.map.len() == count {
+            return;
+        }
+        self.map.retain(|_, (entity, _, seen)| {
+            let keep = *seen == round;
+            if !keep {
+                commands.entity(*entity).despawn();
+            }
+            keep
+        });
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Entity> + '_ {
+        self.map.drain().map(|(_, (entity, ..))| entity)
+    }
+}
+
+/// Whether a thing's place, size or turn changed enough to show.
+fn moved(a: &Transform, b: &Transform) -> bool {
+    (a.scale - b.scale).length_squared() > 1e-4
+        || (a.translation - b.translation).length_squared() > 1e-6
+        || a.rotation.dot(b.rotation).abs() < 1.0 - 1e-6
 }
 
 /// The rim round the selected creature: a shell on each body part (see `outline`).
@@ -530,7 +582,7 @@ fn reset_on_new_world(
         hides.remove(&d.material);
     }
     let mirror = &mut *mirror;
-    for (_, e) in mirror
+    for e in mirror
         .plants
         .drain()
         .chain(mirror.trees.drain())
@@ -586,58 +638,28 @@ fn sync_food(
     mut transforms: Query<&mut Transform>,
 ) {
     let _cost = crate::FrameCost::start("sync_food");
+    if !snap.is_changed() {
+        return;
+    }
     let snap = &snap.0;
     let max = snap.params.plant_max_energy;
     let mirror = &mut *mirror;
-    for (list, map, is_meat) in [
-        (&snap.plants, &mut mirror.plants, false),
-        (&snap.meat, &mut mirror.meat, true),
-    ] {
-        let mut alive = HashSet::with_capacity(list.len());
-        for f in list {
-            alive.insert(f.id);
-            let tf = if is_meat {
-                meat_transform(f.id, f.pos, f.energy)
-            } else {
-                plant_transform(f.pos, f.energy, max, f.kind)
-            };
-            match map.get(&f.id) {
-                Some(&e) => {
-                    if let Ok(mut t) = transforms.get_mut(e)
-                        && ((t.scale - tf.scale).length_squared() > 1e-4
-                            || (t.translation - tf.translation).length_squared() > 1e-6)
-                    {
-                        *t = tf;
-                    }
-                }
-                None => {
-                    let e = if is_meat {
-                        commands
-                            .spawn((
-                                Mesh3d(shared.meat[skin::pick(f.id, shared.meat.len())].clone()),
-                                MeshMaterial3d(shared.meat_mat.clone()),
-                                tf,
-                                MeatOf(f.id),
-                            ))
-                            .id()
-                    } else {
-                        let look = if f.kind == PlantKind::Grass { PlantLook::Grass } else { PlantLook::Tree };
-                        commands
-                            .spawn((Mesh3d(shared.plant.clone()), MeshMaterial3d(shared.plant_mat.clone()), tf, PlantOf(f.id), look))
-                            .id()
-                    };
-                    map.insert(f.id, e);
-                }
-            }
-        }
-        map.retain(|id, e| {
-            let keep = alive.contains(id);
-            if !keep {
-                commands.entity(*e).despawn();
-            }
-            keep
+    for f in &snap.plants {
+        mirror.plants.place(f.id, plant_transform(f.pos, f.energy, max, f.kind), &mut transforms, |tf| {
+            let look = if f.kind == PlantKind::Grass { PlantLook::Grass } else { PlantLook::Tree };
+            commands
+                .spawn((Mesh3d(shared.plant.clone()), MeshMaterial3d(shared.plant_mat.clone()), tf, PlantOf(f.id), look))
+                .id()
         });
     }
+    mirror.plants.sweep(snap.plants.len(), &mut commands);
+    for f in &snap.meat {
+        mirror.meat.place(f.id, meat_transform(f.id, f.pos, f.energy), &mut transforms, |tf| {
+            let mesh = shared.meat[skin::pick(f.id, shared.meat.len())].clone();
+            commands.spawn((Mesh3d(mesh), MeshMaterial3d(shared.meat_mat.clone()), tf, MeatOf(f.id))).id()
+        });
+    }
+    mirror.meat.sweep(snap.meat.len(), &mut commands);
 }
 
 /// Trees (drawn by trees.rs once they appear here) and their fruit, hanging and fallen.
@@ -648,54 +670,29 @@ fn sync_trees(
     mut mirror: ResMut<Mirror>,
     mut transforms: Query<&mut Transform>,
 ) {
+    let _cost = crate::FrameCost::start("sync_trees");
+    if !snap.is_changed() {
+        return;
+    }
     let snap = &snap.0;
     let mirror = &mut *mirror;
-    let mut place = |map: &mut HashMap<u64, Entity>, id: u64, tf: Transform, spawn: &mut dyn FnMut(Transform) -> Entity| {
-        match map.get(&id) {
-            Some(&e) => {
-                if let Ok(mut t) = transforms.get_mut(e)
-                    && ((t.scale - tf.scale).length_squared() > 1e-4
-                        || (t.translation - tf.translation).length_squared() > 1e-6
-                        || t.rotation.angle_between(tf.rotation) > 1e-3)
-                {
-                    *t = tf;
-                }
-            }
-            None => {
-                map.insert(id, spawn(tf));
-            }
-        }
-    };
-    let mut alive = HashSet::with_capacity(snap.trees.len());
     for t in &snap.trees {
-        alive.insert(t.id);
-        place(&mut mirror.trees, t.id, tree_transform(t), &mut |tf| {
+        mirror.trees.place(t.id, tree_transform(t), &mut transforms, |tf| {
             commands
                 .spawn((Mesh3d(shared.plant.clone()), MeshMaterial3d(shared.plant_mat.clone()), tf, PlantOf(t.id), PlantLook::Tree))
                 .id()
         });
     }
-    let gone = |map: &mut HashMap<u64, Entity>, alive: &HashSet<u64>, commands: &mut Commands| {
-        map.retain(|id, e| {
-            let keep = alive.contains(id);
-            if !keep {
-                commands.entity(*e).despawn();
-            }
-            keep
-        });
-    };
-    gone(&mut mirror.trees, &alive, &mut commands);
+    mirror.trees.sweep(snap.trees.len(), &mut commands);
     let full = snap.params.fruit_energy;
-    let mut alive = HashSet::with_capacity(snap.fruit.len());
     for f in &snap.fruit {
-        alive.insert(f.id);
-        place(&mut mirror.fruit, f.id, fruit_transform(f, full), &mut |tf| {
+        mirror.fruit.place(f.id, fruit_transform(f, full), &mut transforms, |tf| {
             commands
                 .spawn((Mesh3d(shared.fruit.clone()), MeshMaterial3d(shared.fruit_mat.clone()), tf, PlantOf(f.id)))
                 .id()
         });
     }
-    gone(&mut mirror.fruit, &alive, &mut commands);
+    mirror.fruit.sweep(snap.fruit.len(), &mut commands);
 }
 
 fn sync_obstacles(
@@ -706,9 +703,11 @@ fn sync_obstacles(
     mut transforms: Query<&mut Transform>,
 ) {
     let _cost = crate::FrameCost::start("sync_obstacles");
-    let mut alive = HashSet::new();
+    if !snap.is_changed() {
+        return;
+    }
+    let obstacles = &mut mirror.obstacles;
     for o in &snap.0.obstacles {
-        alive.insert(o.id);
         let (meshes, scale) = match o.shape {
             ObstacleShape::Box { half } => (&shared.stones, Vec3::from_array(half) * 2.0),
             ObstacleShape::Ball { radius } => (&shared.boulders, Vec3::splat(radius * 2.0)),
@@ -716,26 +715,12 @@ fn sync_obstacles(
         let tf = Transform::from_translation(Vec3::from_array(o.pos))
             .with_rotation(Quat::from_array(o.rot))
             .with_scale(scale);
-        match mirror.obstacles.get(&o.id) {
-            Some(&e) => {
-                if let Ok(mut t) = transforms.get_mut(e) {
-                    *t = tf;
-                }
-            }
-            None => {
-                let mat = if o.dynamic { shared.boulder_mat.clone() } else { shared.rock_mat.clone() };
-                let e = commands
-                    .spawn((Mesh3d(meshes[skin::pick(o.id, meshes.len())].clone()), MeshMaterial3d(mat), tf, ObstacleOf(o.id)))
-                    .id();
-                mirror.obstacles.insert(o.id, e);
-            }
-        }
+        obstacles.place(o.id, tf, &mut transforms, |tf| {
+            let mat = if o.dynamic { shared.boulder_mat.clone() } else { shared.rock_mat.clone() };
+            commands
+                .spawn((Mesh3d(meshes[skin::pick(o.id, meshes.len())].clone()), MeshMaterial3d(mat), tf, ObstacleOf(o.id)))
+                .id()
+        });
     }
-    mirror.obstacles.retain(|id, e| {
-        let keep = alive.contains(id);
-        if !keep {
-            commands.entity(*e).despawn();
-        }
-        keep
-    });
+    obstacles.sweep(snap.0.obstacles.len(), &mut commands);
 }

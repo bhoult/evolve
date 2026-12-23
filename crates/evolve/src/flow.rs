@@ -228,7 +228,8 @@ fn update_flow(
         }
         let (a, r) = (flow.rand() * std::f32::consts::TAU, radius * flow.rand().sqrt());
         let pos = center + Vec2::new(a.cos(), a.sin()) * r;
-        if pos.x.abs() >= half || pos.y.abs() >= half || t.height_at(pos.x, pos.y) <= sea {
+        // Most of these land on dry ground: that's looked at first, being the cheapest to tell.
+        if pos.x.abs() >= half || pos.y.abs() >= half || t.water_at(pos.x, pos.y) < MIN_DEPTH * 1.5 || t.height_at(pos.x, pos.y) <= sea {
             continue;
         }
         let (depth, fall, _) = water_here(t, pos);
