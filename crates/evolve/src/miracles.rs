@@ -1,25 +1,32 @@
 //! Miracles and acts of god. When the hand of god (you) touches a creature, it shows: feeding it
 //! is a blessing (a shaft of golden light from the sky, a halo, rising motes and a choir), killing
-//! it a smite (lightning out of a clear sky, then fire where it fell), removing it takes it up (a
-//! white shaft and a rush of light upward). A meteor called down streaks in trailing fire and
-//! smoke, and its impact throws up a fireball, a mushroom of smoke, a ring of dust and flying
-//! rock, then burns. Drawn as two meshes of camera-facing shafts and sparks: one glowing (added
-//! to what's behind), one of smoke, dust and debris (blended over it), with a real light at each.
+//! it a smite (lightning out of a clear sky, then fire and smoke where it fell), removing it takes
+//! it up (a white shaft and a rush of light upward). A meteor called down streaks in trailing fire
+//! and smoke, and its impact throws up a fireball that rolls up into a mushroom of smoke, a shock
+//! ring over the ground, dust and smoking rock, then burns. Drawn as one mesh of camera-facing
+//! sprites and ribbons (see shaders/miracle.wgsl), sorted back to front so fire shows through
+//! smoke, with a real light at each.
 
-use bevy::asset::RenderAssetUsages;
+use bevy::asset::{RenderAssetUsages, embedded_asset};
 use bevy::camera::visibility::NoFrustumCulling;
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues};
+use bevy::pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    AsBindGroup, Buffer, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension, TextureFormat,
+};
 use bevy::render::view::{ColorGrading, ColorGradingGlobal};
+use bevy::shader::ShaderRef;
 use evolve_sim::acts::TotemKind;
 use evolve_sim::snapshot::HighlightKind;
 
 use crate::audio::{PlaySound, Sfx};
 use crate::camera::{MainCamera, OrbitCam};
-use crate::env::EnvSystems;
+use crate::env::{Env, EnvGpu, EnvSystems, shader};
 use crate::tools::{Tool, ToolState};
+use crate::water::{Heights, WaterSystems};
 use crate::weather_fx::CallLightning;
 use crate::{SimLink, Snap};
 
@@ -27,14 +34,86 @@ pub struct MiraclesPlugin;
 
 impl Plugin for MiraclesPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup)
+        embedded_asset!(app, "shaders/miracle.wgsl");
+        app.add_plugins(MaterialPlugin::<MiracleMaterial>::default())
+            .add_systems(Startup, setup)
             .add_systems(Update, (watch, animate, draw).chain().after(EnvSystems))
+            .add_systems(Update, follow_heights.after(WaterSystems))
             .add_systems(Update, scripted);
     }
 }
 
-/// Most sparks in the air at once.
-const MAX_SPARKS: usize = 4000;
+/// What the sprites, the ribbons and the great wave are drawn with.
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub struct MiracleMaterial {
+    #[storage(100, read_only, buffer)]
+    env: Buffer,
+    #[storage(101, read_only, buffer)]
+    heights: Buffer,
+    #[texture(102)]
+    #[sampler(103)]
+    noise: Handle<Image>,
+    /// Drawn over see-through things with less of it, however near they are: the sea lies all
+    /// around the camera, and the wave stands on it.
+    over: f32,
+}
+
+impl Material for MiracleMaterial {
+    fn vertex_shader() -> ShaderRef {
+        shader("miracle.wgsl")
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        shader("miracle.wgsl")
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Premultiplied
+    }
+
+    fn depth_bias(&self) -> f32 {
+        self.over
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(
+        _: &MaterialPipeline,
+        desc: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        desc.primitive.cull_mode = None;
+        Ok(())
+    }
+}
+
+/// Most sprites in the air at once.
+const MAX_SPARKS: usize = 2500;
+
+/// What a sprite looks like. Must match miracle.wgsl.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Look {
+    /// A dot of light.
+    Glow = 0,
+    Flame = 1,
+    /// Smoke or dust, or (hot) a rolling ball of fire.
+    Smoke = 2,
+    Rock = 3,
+    /// A drop or froth of water.
+    Drop = 4,
+    /// A shaft or streak of light (a ribbon).
+    Shaft = 5,
+    /// A ring spreading over the ground (a ribbon).
+    Ring = 6,
+    Wave = 7,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -74,6 +153,8 @@ struct Swirl {
     age: f32,
     life: f32,
     size: f32,
+    seed: f32,
+    look: Look,
     color: Vec4,
 }
 
@@ -85,22 +166,31 @@ fn funnel(height: f32) -> f32 {
 /// Seconds a meteor takes to come down.
 const FALL: f32 = 1.8;
 
-/// Seconds a chunk of land takes to come down.
+/// Seconds a chunk of land takes to come down, and how long it still shows where it fell, while the
+/// ground rises to take its place under the dust.
 const LAND_FALL: f32 = 2.4;
+const LAND_LINGER: f32 = 0.25;
 
-/// A meteor, or a chunk of land (with its mesh: earth and a grassy top), on its way down.
+/// A meteor, or a chunk of land (with its mesh), on its way down.
 struct Flight {
     from: Vec3,
     to: Vec3,
     t0: f32,
     /// A meteor's glow (a chunk of land has none).
     light: Option<Entity>,
-    chunk: Option<[Entity; 2]>,
+    chunk: Option<Entity>,
+    /// Whether the sim has been told it landed.
+    landed: bool,
 }
 
 impl Flight {
     fn length(&self) -> f32 {
         if self.chunk.is_some() { LAND_FALL } else { FALL }
+    }
+
+    /// Where it is, `u` (0..1) of its way down: faster as it falls.
+    fn at(&self, u: f32) -> Vec3 {
+        self.from.lerp(self.to, u.powf(1.3))
     }
 }
 
@@ -119,9 +209,15 @@ struct Miracle {
     burst: bool,
     /// Its light (a landfall gives none).
     light: Option<Entity>,
+    /// The light its fire throws on the smoke around it, and how far that reaches, m.
+    glow: Vec3,
+    reach: f32,
 }
 
+/// Something in the air, or a flame. The colors are linear, with alpha.
+#[derive(Clone, Copy)]
 struct Spark {
+    look: Look,
     pos: Vec3,
     vel: Vec3,
     /// Upward acceleration (negative falls).
@@ -131,8 +227,54 @@ struct Spark {
     age: f32,
     life: f32,
     size: [f32; 2],
-    /// Linear color with alpha, at birth and at death.
     color: [Vec4; 2],
+    /// Smoke's fire: how hot it is at birth (1 is flame), and the seconds it takes to cool.
+    heat: f32,
+    cool: f32,
+    /// How long a streak it draws, in seconds of its flight.
+    trail: f32,
+    /// Smoke it gives off on its way, puffs a second.
+    sheds: f32,
+    seed: f32,
+}
+
+/// The defaults of each kind of sprite.
+const LIGHT: Spark = Spark {
+    look: Look::Glow,
+    pos: Vec3::ZERO,
+    vel: Vec3::ZERO,
+    lift: 0.0,
+    drag: 1.0,
+    age: 0.0,
+    life: 1.0,
+    size: [0.1, 0.05],
+    color: [Vec4::ONE, Vec4::ZERO],
+    heat: 0.0,
+    cool: 1.0,
+    trail: 0.0,
+    sheds: 0.0,
+    seed: 0.0,
+};
+const FLAME: Spark = Spark { look: Look::Flame, lift: 1.5, drag: 0.8, color: [Vec4::ONE, Vec4::new(0.9, 0.8, 0.7, 0.5)], ..LIGHT };
+const SMOKE: Spark = Spark { look: Look::Smoke, lift: 0.3, drag: 0.5, ..LIGHT };
+const ROCK: Spark = Spark { look: Look::Rock, lift: -9.8, drag: 0.9, color: [EARTH, EARTH], ..LIGHT };
+const DROP: Spark = Spark { look: Look::Drop, lift: -9.8, drag: 0.9, ..LIGHT };
+
+const EARTH: Vec4 = Vec4::new(0.14, 0.1, 0.07, 1.0);
+
+/// Smoke or dust of one color, as thick as `alpha` at first.
+fn haze(r: f32, g: f32, b: f32, alpha: f32) -> [Vec4; 2] {
+    [Vec4::new(r, g, b, alpha), Vec4::new(r * 1.15, g * 1.15, b * 1.15, 0.0)]
+}
+
+/// Dust off the ground.
+fn dust(alpha: f32) -> [Vec4; 2] {
+    haze(0.42, 0.34, 0.25, alpha)
+}
+
+/// A light's color fading to another as it dies.
+fn embers(a: [f32; 3], b: [f32; 3]) -> [Vec4; 2] {
+    [Vec3::from_array(a).extend(1.0), Vec3::from_array(b).extend(0.0)]
 }
 
 #[derive(Resource)]
@@ -144,19 +286,18 @@ struct Miracles {
     swirls: Vec<Swirl>,
     /// Funnel bits owed to each whirlwind (by seed), carried between frames.
     swirl_owed: std::collections::HashMap<u32, f32>,
-    /// Glowing sparks, and smoke, dust and debris.
+    /// Everything in the air.
     sparks: Vec<Spark>,
-    smoke: Vec<Spark>,
     rng: u64,
     mesh: Handle<Mesh>,
-    smoke_mesh: Handle<Mesh>,
+    material: Handle<MiracleMaterial>,
     /// A chunk of land: earth below, grass on top.
-    chunk: [(Handle<Mesh>, Handle<StandardMaterial>); 2],
+    chunk: (Handle<Mesh>, Handle<StandardMaterial>),
     /// Bubbles owed to the springs, carried between frames.
     spring_owed: f32,
     /// The tsunami's wall of water (shaped once; moved, turned and scaled to the wave each frame).
     wave: Option<Entity>,
-    wave_look: (Handle<Mesh>, Handle<StandardMaterial>),
+    wave_look: (Handle<Mesh>, Handle<MiracleMaterial>),
     /// The totems standing: where, what kind, and their pole, head and light.
     totems: Vec<(Vec3, TotemKind, [Entity; 3])>,
     /// Pole, then a head for each kind (love, war, fear).
@@ -194,7 +335,7 @@ impl Miracles {
     /// come back from the new world's snapshot if it has them.
     fn clear(&mut self, commands: &mut Commands) {
         for f in self.flights.drain(..) {
-            for e in f.light.into_iter().chain(f.chunk.into_iter().flatten()) {
+            for e in f.light.into_iter().chain(f.chunk) {
                 commands.entity(e).despawn();
             }
         }
@@ -212,7 +353,6 @@ impl Miracles {
             commands.entity(e).despawn();
         }
         self.sparks.clear();
-        self.smoke.clear();
         self.swirls.clear();
         self.swirl_owed.clear();
         self.spring_owed = 0.0;
@@ -227,14 +367,15 @@ impl Miracles {
 
     fn spark(&mut self, s: Spark) {
         if self.sparks.len() < MAX_SPARKS {
-            self.sparks.push(s);
+            let seed = self.rand();
+            self.sparks.push(Spark { seed, ..s });
         }
     }
 
-    fn puff(&mut self, s: Spark) {
-        if self.smoke.len() < MAX_SPARKS {
-            self.smoke.push(s);
-        }
+    /// Where a random way along the ground points.
+    fn outward(&mut self) -> Vec3 {
+        let a = self.range(0.0, std::f32::consts::TAU);
+        Vec3::new(a.cos(), 0.0, a.sin())
     }
 
     /// A random direction, at least `min_up` upward (0 level, 1 straight up).
@@ -249,92 +390,126 @@ impl Miracles {
 #[derive(Component)]
 struct MiracleMesh;
 
-#[derive(Component)]
-struct SmokeMesh;
-
 /// How long the wall of water is across its front, m (more than the world's diagonal).
 const WAVE_SPAN: f32 = 420.0;
 
 /// The tsunami's water as a sheet, in its own frame: x along its crest, z the way it travels
-/// (0 at the crest), y its height at full strength. Foam white along the crest, deep green-blue
-/// on its face and behind.
+/// (0 at the crest), y its height at full strength; its normals hold only its slope. Close rows on
+/// the face, ever wider ones over the flood behind.
 fn wave_mesh() -> Mesh {
-    use evolve_sim::acts::{TSUNAMI_HEIGHT, tsunami_profile};
-    let cols = 140;
-    let back = evolve_sim::acts::TSUNAMI_BACK;
-    let rows: Vec<f32> = (0..=30).map(|k| -back + (back + 6.0) * (k as f32 / 30.0).powf(0.7)).collect();
-    let (mut positions, mut normals, mut colors, mut indices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    use evolve_sim::acts::{TSUNAMI_BACK, TSUNAMI_HEIGHT, tsunami_profile};
+    let cols = 180;
+    let behind = (0..=22).map(|k| -TSUNAMI_BACK * (1.0 - k as f32 / 22.0).powf(2.4));
+    let rows: Vec<f32> = behind.chain((1..=12).map(|k| k as f32 * 0.5)).collect();
+    let mut buf = Buf::default();
     for &q in &rows {
-        let h = TSUNAMI_HEIGHT * tsunami_profile(q);
-        let slope = TSUNAMI_HEIGHT * (tsunami_profile(q + 0.5) - tsunami_profile(q - 0.5));
-        let n = Vec3::new(0.0, 1.0, -slope).normalize();
-        let foam = (1.0 - (q / 3.0).abs()).clamp(0.0, 1.0);
-        let body = if q > 0.0 { Vec3::new(0.08, 0.3, 0.36) } else { Vec3::new(0.1, 0.36, 0.42) };
-        let c = body.lerp(Vec3::new(0.92, 0.96, 1.0), foam);
-        let alpha = if h < 0.05 { 0.0 } else { 0.92 };
+        let slope = TSUNAMI_HEIGHT * (tsunami_profile((q + 0.4).min(6.0)) - tsunami_profile(q - 0.4)) / 0.8;
         for i in 0..=cols {
             let x = (i as f32 / cols as f32 - 0.5) * WAVE_SPAN;
-            positions.push([x, h, q]);
-            normals.push(n.to_array());
-            colors.push([c.x, c.y, c.z, alpha]);
+            buf.vertex(Vec3::new(x, TSUNAMI_HEIGHT * tsunami_profile(q), q), Vec4::ONE, [x, q], [Look::Wave as i32 as f32, 0.0, 0.0, 0.0], Vec3::X * slope);
         }
     }
-    let w = cols as u32 + 1;
-    for r in 0..rows.len() as u32 - 1 {
-        for i in 0..cols as u32 {
-            let (a, b) = (r * w + i, (r + 1) * w + i);
-            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
-        }
-    }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-        .with_inserted_indices(Indices::U32(indices))
+    buf.grid(0, rows.len() as u32, cols as u32 + 1);
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    buf.write(&mut mesh);
+    mesh
 }
 
-/// A soft round dot.
-fn dot_image() -> Image {
-    const N: usize = 32;
-    let mut data = Vec::with_capacity(N * N * 4);
-    for y in 0..N {
-        for x in 0..N {
-            let dx = (x as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-            let dy = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-            let r = (dx * dx + dy * dy).sqrt();
-            let a = (1.0 - r).clamp(0.0, 1.0);
-            data.extend_from_slice(&[255, 255, 255, (a * a * 255.0) as u8]);
+/// A clod of earth torn out of the ground, as wide as 1 and lying at its middle: a rough cone of
+/// soil and rock below, a grassy top.
+fn chunk_mesh() -> Mesh {
+    let mut mesh = Sphere::new(1.0).mesh().ico(5).expect("a small icosphere");
+    let lump = |p: Vec3| {
+        let wave = |f: f32, o: f32| ((p.x * f + o).sin() + (p.y * f * 1.3 + o * 2.0).sin() + (p.z * f * 0.9 + o * 3.0).sin()) / 3.0;
+        wave(3.1, 1.0) * 0.5 + wave(7.3, 4.0) * 0.3 + wave(15.0, 2.0) * 0.2
+    };
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    if let Some(VertexAttributeValues::Float32x3(at)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+        for p in at.iter_mut() {
+            let v = Vec3::from_array(*p);
+            let n = lump(v);
+            let top = v.y > 0.12;
+            let flat = if top { Vec3::new(v.x, 0.14 + 0.05 * n + 0.03 * v.y, v.z) } else { v };
+            // Narrowing to a ragged root below.
+            let deep = (-v.y).max(0.0);
+            let wide = if top { 1.0 + 0.05 * n } else { (1.0 - 0.45 * deep) * (1.0 + 0.22 * n) };
+            *p = [flat.x * wide, flat.y * if top { 1.0 } else { 1.0 + 0.35 * n }, flat.z * wide];
+            let layers = 0.75 + 0.35 * (v.y * 14.0 + n * 3.0).sin().abs();
+            let c = if top {
+                Vec3::new(0.075, 0.15, 0.035) * (1.0 + 0.5 * n)
+            } else if v.y > 0.0 {
+                Vec3::new(0.055, 0.036, 0.02)
+            } else {
+                Vec3::new(0.16, 0.115, 0.075) * layers
+            };
+            colors.push(c.extend(1.0).to_array());
         }
     }
-    Image::new(
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.compute_smooth_normals();
+    mesh
+}
+
+/// Soft noise that tiles: a few layers of smoothed random dots, stretched to use the whole range.
+fn noise_image() -> Image {
+    const N: usize = 128;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut sum = vec![0.0f32; N * N];
+    for (cells, weight) in [(8usize, 1.0f32), (16, 0.55), (32, 0.3), (64, 0.15)] {
+        let dots: Vec<f32> = (0..cells * cells)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 40) as f32 / (1u64 << 24) as f32
+            })
+            .collect();
+        for y in 0..N {
+            for x in 0..N {
+                let (u, v) = (x as f32 / N as f32 * cells as f32, y as f32 / N as f32 * cells as f32);
+                let (i, j) = (u as usize, v as usize);
+                let ease = |t: f32| t * t * (3.0 - 2.0 * t);
+                let (fx, fy) = (ease(u.fract()), ease(v.fract()));
+                let at = |i: usize, j: usize| dots[(j % cells) * cells + i % cells];
+                let top = at(i, j) + (at(i + 1, j) - at(i, j)) * fx;
+                let low = at(i, j + 1) + (at(i + 1, j + 1) - at(i, j + 1)) * fx;
+                sum[y * N + x] += (top + (low - top) * fy) * weight;
+            }
+        }
+    }
+    let (lo, hi) = sum.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let data = sum.iter().map(|v| ((v - lo) / (hi - lo) * 255.0) as u8).collect();
+    let mut image = Image::new(
         Extent3d { width: N as u32, height: N as u32, depth_or_array_layers: 1 },
         TextureDimension::D2,
         data,
-        TextureFormat::Rgba8UnormSrgb,
+        TextureFormat::R8Unorm,
         RenderAssetUsages::RENDER_WORLD,
-    )
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
 }
 
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut miracle_materials: ResMut<Assets<MiracleMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    gpu: Res<EnvGpu>,
+    heights: Res<Heights>,
 ) {
+    let look = MiracleMaterial { env: gpu.buffer.clone(), heights: heights.buffer.clone(), noise: images.add(noise_image()), over: 3000.0 };
+    let wave_look = (meshes.add(wave_mesh()), miracle_materials.add(MiracleMaterial { over: 1000.0, ..look.clone() }));
+    let material = miracle_materials.add(look);
     let mesh = meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
-    let material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(images.add(dot_image())),
-        unlit: true,
-        fog_enabled: false,
-        alpha_mode: AlphaMode::Add,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
     commands.spawn((
         Mesh3d(mesh.clone()),
-        MeshMaterial3d(material),
+        MeshMaterial3d(material.clone()),
         Transform::default(),
         Visibility::Hidden,
         NoFrustumCulling,
@@ -342,38 +517,10 @@ fn setup(
         NotShadowReceiver,
         MiracleMesh,
     ));
-    // Smoke, dust and debris are lit by the sky like everything else, and darken what's behind.
-    let smoke_mesh = meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
-    let smoke_material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(images.add(dot_image())),
-        alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 1.0,
-        reflectance: 0.0,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    commands.spawn((
-        Mesh3d(smoke_mesh.clone()),
-        MeshMaterial3d(smoke_material),
-        Transform::default(),
-        Visibility::Hidden,
-        NoFrustumCulling,
-        NotShadowCaster,
-        NotShadowReceiver,
-        SmokeMesh,
-    ));
-    let chunk = [
-        (
-            meshes.add(Sphere::new(1.0).mesh().ico(2).expect("a small icosphere")),
-            materials.add(StandardMaterial { base_color: Color::srgb(0.36, 0.27, 0.18), perceptual_roughness: 1.0, ..default() }),
-        ),
-        (
-            meshes.add(Cylinder::new(1.0, 1.0)),
-            materials.add(StandardMaterial { base_color: Color::srgb(0.3, 0.5, 0.2), perceptual_roughness: 1.0, ..default() }),
-        ),
-    ];
+    let chunk = (
+        meshes.add(chunk_mesh()),
+        materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 1.0, reflectance: 0.1, ..default() }),
+    );
     let wood = materials.add(StandardMaterial { base_color: Color::srgb(0.28, 0.2, 0.13), perceptual_roughness: 0.9, ..default() });
     let heads = [TotemKind::Love, TotemKind::War, TotemKind::Fear].map(|k| {
         let c = totem_color(k);
@@ -389,18 +536,6 @@ fn setup(
         wood,
         heads,
     );
-    let wave_look = (
-        meshes.add(wave_mesh()),
-        materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.12,
-            reflectance: 0.5,
-            double_sided: true,
-            cull_mode: None,
-            ..default()
-        }),
-    );
     commands.insert_resource(Miracles {
         wave: None,
         wave_look,
@@ -415,11 +550,22 @@ fn setup(
         swirls: Vec::new(),
         swirl_owed: Default::default(),
         sparks: Vec::new(),
-        smoke: Vec::new(),
         rng: 0x2545_F491_4F6C_DD1D,
         mesh,
-        smoke_mesh,
+        material,
     });
+}
+
+/// The heights buffer is a new one when the terrain changes size.
+fn follow_heights(heights: Res<Heights>, st: Res<Miracles>, mut materials: ResMut<Assets<MiracleMaterial>>) {
+    if !heights.is_changed() {
+        return;
+    }
+    for h in [&st.material, &st.wave_look.1] {
+        if let Some(m) = materials.get_mut(h) {
+            m.heights = heights.buffer.clone();
+        }
+    }
 }
 
 /// Starts a miracle for each new act of god in the snapshot.
@@ -465,40 +611,33 @@ fn watch(
         // Dust bursting out of the crack, and earth thrown up along it.
         for w in path.windows(2) {
             let (a, b) = (Vec3::new(w[0][0], 0.0, w[0][1]), Vec3::new(w[1][0], 0.0, w[1][1]));
-            for _ in 0..14 {
+            for _ in 0..11 {
                 let p = a.lerp(b, st.rand());
                 let ground = snap.terrain.height_at(p.x, p.z);
-                let life = st.range(2.0, 4.5);
-                let size = st.range(0.8, 1.6);
-                let vel = Vec3::new(st.range(-0.8, 0.8), st.range(1.0, 4.0), st.range(-0.8, 0.8));
-                st.puff(Spark {
-                    pos: Vec3::new(p.x, ground + 0.2, p.z),
-                    vel,
-                    lift: 0.3,
-                    drag: 0.4,
-                    age: 0.0,
-                    life,
-                    size: [size, size * 3.0],
-                    color: [Vec4::new(0.5, 0.44, 0.36, 0.55), Vec4::new(0.55, 0.5, 0.43, 0.0)],
-                });
+                let size = st.range(0.7, 1.3);
+                let spark = Spark {
+                    pos: Vec3::new(p.x, ground + 0.1, p.z),
+                    vel: Vec3::new(st.range(-0.8, 0.8), st.range(1.0, 5.0), st.range(-0.8, 0.8)),
+                    drag: 0.3,
+                    life: st.range(2.0, 5.0),
+                    size: [size, size * 3.2],
+                    color: dust(0.7),
+                    ..SMOKE
+                };
+                st.spark(spark);
             }
-            for _ in 0..6 {
+            for _ in 0..7 {
                 let p = a.lerp(b, st.rand());
                 let ground = snap.terrain.height_at(p.x, p.z);
-                let dir = st.direction(0.5);
-                let speed = st.range(3.0, 7.0);
-                let life = st.range(0.8, 1.6);
-                let size = st.range(0.1, 0.25);
-                st.puff(Spark {
+                let size = st.range(0.1, 0.28);
+                let spark = Spark {
                     pos: Vec3::new(p.x, ground + 0.2, p.z),
-                    vel: dir * speed,
-                    lift: -9.8,
-                    drag: 0.9,
-                    age: 0.0,
-                    life,
+                    vel: st.direction(0.5) * st.range(3.0, 8.0),
+                    life: st.range(1.2, 2.4),
                     size: [size, size],
-                    color: [Vec4::new(0.24, 0.19, 0.14, 1.0), Vec4::new(0.24, 0.19, 0.14, 0.8)],
-                });
+                    ..ROCK
+                };
+                st.spark(spark);
             }
         }
     }
@@ -513,15 +652,15 @@ fn watch(
     if let Some((Tool::Landfall, to)) = tools.summon {
         tools.summon = None;
         let from = to + Vec3::new(st.range(-30.0, 30.0), 380.0, st.range(-30.0, 30.0));
-        let [(earth_mesh, earth_mat), (grass_mesh, grass_mat)] = st.chunk.clone();
-        let r = evolve_sim::acts::LANDFALL_RADIUS;
-        let earth = commands
-            .spawn((Mesh3d(earth_mesh), MeshMaterial3d(earth_mat), Transform::from_translation(from).with_scale(Vec3::new(r, r * 0.45, r))))
+        let (mesh, material) = st.chunk.clone();
+        let chunk = commands
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::from_translation(from).with_scale(Vec3::new(1.0, 0.75, 1.0) * evolve_sim::acts::LANDFALL_RADIUS),
+            ))
             .id();
-        let grass = commands
-            .spawn((Mesh3d(grass_mesh), MeshMaterial3d(grass_mat), Transform::from_translation(from).with_scale(Vec3::new(r * 0.92, 0.6, r * 0.92))))
-            .id();
-        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: None, chunk: Some([earth, grass]) });
+        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: None, chunk: Some(chunk), landed: false });
         sounds.write(PlaySound { sfx: Sfx::Whoosh, at: to, gain: 0.8, floor: 0.3 });
     }
     // A meteor called down: it comes in from beyond where it will land, as seen from the camera,
@@ -536,7 +675,7 @@ fn watch(
                 Transform::from_translation(from),
             ))
             .id();
-        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: Some(light), chunk: None });
+        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: Some(light), chunk: None, landed: false });
         sounds.write(PlaySound { sfx: Sfx::Whoosh, at: to, gain: 1.0, floor: 0.35 });
     }
     if fresh {
@@ -574,7 +713,7 @@ fn watch(
                 ))
                 .id()
         });
-        st.miracles.push(Miracle { kind, subject: h.subject, at, size: h.strength.max(0.3), t0: now, owed: [0.0; 3], burst: false, light });
+        st.miracles.push(Miracle { kind, subject: h.subject, at, size: h.strength.max(0.3), t0: now, owed: [0.0; 3], burst: false, light, glow: Vec3::ZERO, reach: 1.0 });
     }
 }
 
@@ -664,11 +803,18 @@ fn ungrade(c: Vec3, g: &ColorGradingGlobal) -> Vec3 {
     (Vec3::splat(luma) + (c - luma) / g.post_saturation.clamp(0.5, 1.0)).max(Vec3::ZERO)
 }
 
-/// Rises over `rise` seconds, holds, and fades out over the last `fade` seconds of `length`.
+/// Rises over `rise` seconds, holds, and fades out over the last `fade` seconds of `length`,
+/// starting and stopping gently.
 fn envelope(age: f32, rise: f32, fade: f32, length: f32) -> f32 {
     let up = (age / rise.max(1e-3)).clamp(0.0, 1.0);
     let down = ((length - age) / fade.max(1e-3)).clamp(0.0, 1.0);
-    up.min(down)
+    let e = up.min(down);
+    e * e * (3.0 - 2.0 * e)
+}
+
+/// A fire's unsteady light.
+fn flicker(age: f32) -> f32 {
+    0.75 + 0.25 * (age * 23.0).sin() * (age * 7.3 + 1.0).sin()
 }
 
 /// Moves the miracles with their creatures, gives off sparks, ages the sparks and sets the lights.
@@ -678,6 +824,7 @@ fn animate(
     snap: Res<Snap>,
     time: Res<Time>,
     link: Res<SimLink>,
+    env: Res<Env>,
     mut st: ResMut<Miracles>,
     mut lights: Query<(&mut PointLight, &mut Transform)>,
     mut chunks: Query<&mut Transform, Without<PointLight>>,
@@ -690,86 +837,92 @@ fn animate(
     let dt = time.delta_secs().min(0.1);
     // Meteors coming down, trailing fire and smoke; on arrival the sim does the rest.
     let mut flights = std::mem::take(&mut st.flights);
-    flights.retain(|f| {
+    flights.retain_mut(|f| {
         let u = ((now - f.t0) / f.length()).clamp(0.0, 1.0);
         if u >= 1.0 {
-            match f.chunk {
-                Some(chunk) => {
-                    link.cmd(evolve_sim::Command::Landfall { at: f.to.to_array() });
-                    for e in chunk {
-                        commands.entity(e).despawn();
-                    }
-                }
-                None => link.cmd(evolve_sim::Command::Meteor { at: f.to.to_array() }),
+            if !std::mem::replace(&mut f.landed, true) {
+                link.cmd(match f.chunk {
+                    Some(_) => evolve_sim::Command::Landfall { at: f.to.to_array() },
+                    None => evolve_sim::Command::Meteor { at: f.to.to_array() },
+                });
             }
-            if let Some(e) = f.light {
+            if f.chunk.is_some() && now - f.t0 < f.length() + LAND_LINGER {
+                return true;
+            }
+            for e in f.light.into_iter().chain(f.chunk) {
                 commands.entity(e).despawn();
             }
             return false;
         }
-        let pos = f.from.lerp(f.to, u.powf(1.3));
+        let pos = f.at(u);
         let back = (f.from - f.to).normalize();
+        // How far it has come since the last frame: what it trails is spread over all of that.
+        let step = f.from.distance(f.to) * dt / f.length() * 1.3;
         if let Some(chunk) = f.chunk {
-            // A tumbling clod of earth trailing dust.
+            // A tumbling clod of earth trailing dust and crumbs.
             let r = evolve_sim::acts::LANDFALL_RADIUS;
-            let spin = Quat::from_rotation_y(u * 2.0) * Quat::from_rotation_x((u * 7.0).sin() * 0.15);
-            if let Ok(mut tf) = chunks.get_mut(chunk[0]) {
+            // It rights itself just before it lands.
+            let tumble = 1.0 - u * u * u;
+            let spin = Quat::from_rotation_y(u * 2.0) * Quat::from_rotation_x((u * 7.0).sin() * 0.35 * tumble);
+            if let Ok(mut tf) = chunks.get_mut(chunk) {
                 tf.translation = pos;
                 tf.rotation = spin;
             }
-            if let Ok(mut tf) = chunks.get_mut(chunk[1]) {
-                tf.translation = pos + spin * Vec3::Y * (r * 0.4);
-                tf.rotation = spin;
+            for _ in 0..st.count(42.0, dt) {
+                let off = Vec3::new(st.range(-0.8, 0.8), st.range(-0.3, 0.2), st.range(-0.8, 0.8)) * r;
+                let size = st.range(1.2, 2.4);
+                let spark = Spark {
+                    pos: pos + off + back * st.range(0.0, 3.0 + step),
+                    vel: -back * 12.0,
+                    lift: 0.0,
+                    drag: 0.2,
+                    life: st.range(1.8, 3.4),
+                    size: [size, size * 2.8],
+                    color: dust(0.5),
+                    ..SMOKE
+                };
+                st.spark(spark);
             }
-            for _ in 0..st.count(90.0, dt) {
-                let off =Vec3::new(st.range(-1.0, 1.0), st.range(-0.3, 0.3), st.range(-1.0, 1.0)) * r;
-                let life = st.range(1.5, 3.0);
-                let size = st.range(1.0, 2.0);
-                let behind = st.range(2.0, 8.0);
-                st.puff(Spark {
-                    pos: pos + off + back * behind,
-                    vel: Vec3::ZERO,
-                    lift: 0.2,
-                    drag: 0.5,
-                    age: 0.0,
-                    life,
-                    size: [size, size * 3.0],
-                    color: [Vec4::new(0.45, 0.38, 0.3, 0.6), Vec4::new(0.5, 0.45, 0.38, 0.0)],
-                });
+            for _ in 0..st.count(30.0, dt) {
+                let off = Vec3::new(st.range(-0.8, 0.8), -0.4, st.range(-0.8, 0.8)) * r;
+                let size = st.range(0.15, 0.5);
+                let spark = Spark { pos: pos + off, vel: -back * st.range(60.0, 100.0), life: st.range(1.0, 2.0), size: [size, size], ..ROCK };
+                st.spark(spark);
             }
             return true;
         }
-        for _ in 0..st.count(400.0, dt) {
+        for _ in 0..st.count(130.0, dt) {
             let jitter = Vec3::new(st.range(-1.0, 1.0), st.range(-1.0, 1.0), st.range(-1.0, 1.0));
-            let life = st.range(0.25, 0.6);
-            let size = st.range(0.6, 1.4);
-            let behind = st.range(0.0, 6.0);
-            st.spark(Spark {
-                pos: pos + back * behind,
-                vel: jitter * 2.0,
-                lift: 0.0,
+            let size = st.range(0.12, 0.3);
+            let spark = Spark {
+                pos: pos + back * st.range(0.0, step) + jitter,
+                vel: jitter * 5.0 - back * st.range(20.0, 90.0),
+                lift: -4.0,
                 drag: 0.3,
-                age: 0.0,
-                life,
+                life: st.range(0.4, 1.0),
                 size: [size, size * 0.3],
-                color: [Vec4::new(8.0, 5.0, 2.0, 1.0), Vec4::new(3.0, 0.6, 0.08, 0.0)],
-            });
+                color: embers([7.0, 4.0, 1.5], [3.0, 0.6, 0.08]),
+                trail: 0.03,
+                ..LIGHT
+            };
+            st.spark(spark);
         }
-        for _ in 0..st.count(120.0, dt) {
-            let jitter = Vec3::new(st.range(-1.0, 1.0), st.range(-0.5, 1.0), st.range(-1.0, 1.0));
-            let life = st.range(2.0, 4.0);
-            let size = st.range(0.8, 1.6);
-            let behind = st.range(2.0, 10.0);
-            st.puff(Spark {
-                pos: pos + back * behind,
-                vel: jitter,
-                lift: 0.3,
-                drag: 0.5,
-                age: 0.0,
-                life,
-                size: [size, size * 3.0],
-                color: [Vec4::new(0.25, 0.23, 0.22, 0.7), Vec4::new(0.5, 0.48, 0.46, 0.0)],
-            });
+        // Fire that cools to smoke as it falls behind.
+        for _ in 0..st.count(110.0, dt) {
+            let jitter = Vec3::new(st.range(-1.0, 1.0), st.range(-0.6, 1.0), st.range(-1.0, 1.0));
+            let size = st.range(0.9, 1.6);
+            let spark = Spark {
+                pos: pos + back * (1.5 + st.range(0.0, step)) + jitter * 0.6,
+                vel: jitter * 1.4 - back * 10.0,
+                drag: 0.3,
+                life: st.range(2.2, 4.5),
+                size: [size, size * 3.2],
+                color: haze(0.16, 0.145, 0.135, 0.75),
+                heat: 1.5,
+                cool: 0.22,
+                ..SMOKE
+            };
+            st.spark(spark);
         }
         if let Some(Ok((mut light, mut tf))) = f.light.map(|e| lights.get_mut(e)) {
             light.intensity = 4.0e6 * u;
@@ -806,112 +959,148 @@ fn animate(
             Kind::Blessing => {
                 let e = envelope(age, 0.4, 2.0, m.kind.length());
                 // Golden motes rising around it, and a few falling down the shaft from above.
-                for _ in 0..emit(m, 0, 70.0 * e) {
-                    let pos = st.around(at - Vec3::Y * s * 0.5, s * 1.3);
-                    let vel = Vec3::new(st.range(-0.2, 0.2), st.range(0.6, 1.6), st.range(-0.2, 0.2));
-                    let life = st.range(1.4, 2.6);
-                    let size = st.range(0.05, 0.11);
-                    st.spark(Spark {
-                        pos,
-                        vel,
+                for _ in 0..emit(m, 0, 60.0 * e) {
+                    let size = st.range(0.04, 0.1);
+                    let spark = Spark {
+                        pos: st.around(at - Vec3::Y * s * 0.5, s * 1.3),
+                        vel: Vec3::new(st.range(-0.2, 0.2), st.range(0.6, 1.6), st.range(-0.2, 0.2)),
                         lift: 0.3,
                         drag: 0.7,
-                        age: 0.0,
-                        life,
+                        life: st.range(1.4, 2.6),
                         size: [size, size * 0.4],
-                        color: [Vec4::new(4.0, 3.2, 1.4, 1.0), Vec4::new(2.5, 1.6, 0.5, 0.0)],
-                    });
+                        color: embers([4.0, 3.0, 1.2], [2.5, 1.4, 0.4]),
+                        ..LIGHT
+                    };
+                    st.spark(spark);
                 }
                 for _ in 0..emit(m, 1, 18.0 * e) {
                     let high = st.range(12.0, 30.0);
-                    let pos = st.around(at + Vec3::Y * high, s * 0.8 + 0.4);
-                    let fall = st.range(6.0, 10.0);
-                    st.spark(Spark {
-                        pos,
-                        vel: Vec3::new(0.0, -fall, 0.0),
-                        lift: 0.0,
-                        drag: 1.0,
-                        age: 0.0,
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * high, s * 0.8 + 0.4),
+                        vel: Vec3::new(0.0, -st.range(6.0, 10.0), 0.0),
                         life: 3.0,
-                        size: [0.09, 0.05],
-                        color: [Vec4::new(4.0, 3.6, 2.2, 0.9), Vec4::new(3.0, 2.4, 1.0, 0.0)],
-                    });
+                        size: [0.07, 0.04],
+                        color: embers([4.0, 3.4, 1.9], [3.0, 2.2, 0.9]),
+                        trail: 0.04,
+                        ..LIGHT
+                    };
+                    st.spark(spark);
                 }
                 (Color::srgb(1.0, 0.82, 0.45), 600_000.0 * e)
             }
             Kind::Smite => {
                 // Sparks thrown out by the strike, then fire and embers where it fell.
+                let reach = 0.6 + s;
                 if first {
-                    for _ in 0..90 {
+                    for _ in 0..70 {
                         let dir = Vec3::new(st.range(-1.0, 1.0), st.range(0.2, 1.0), st.range(-1.0, 1.0)).normalize_or(Vec3::Y);
-                        let speed = st.range(3.0, 11.0);
-                        let life = st.range(0.5, 1.3);
-                        st.spark(Spark {
+                        let spark = Spark {
                             pos: at,
-                            vel: dir * speed,
+                            vel: dir * st.range(3.0, 13.0),
                             lift: -9.8,
                             drag: 0.4,
-                            age: 0.0,
-                            life,
-                            size: [0.07, 0.03],
-                            color: [Vec4::new(6.0, 5.0, 3.0, 1.0), Vec4::new(3.0, 0.8, 0.1, 0.0)],
-                        });
+                            life: st.range(0.5, 1.4),
+                            size: [0.05, 0.02],
+                            color: embers([7.0, 5.5, 3.2], [3.0, 0.8, 0.1]),
+                            trail: 0.035,
+                            ..LIGHT
+                        };
+                        st.spark(spark);
+                    }
+                    // A ball of fire, gone to smoke in a moment.
+                    for _ in 0..12 {
+                        let dir = st.direction(0.0);
+                        let spark = Spark {
+                            pos: at + dir * 0.3 * reach,
+                            vel: dir * st.range(1.5, 4.0) * reach,
+                            lift: 1.2,
+                            drag: 0.12,
+                            life: st.range(1.6, 3.2),
+                            size: [0.5 * reach, 1.5 * reach],
+                            color: haze(0.1, 0.09, 0.085, 0.75),
+                            heat: 1.4,
+                            cool: 0.35,
+                            ..SMOKE
+                        };
+                        st.spark(spark);
+                    }
+                    for _ in 0..12 {
+                        let out = st.outward();
+                        let size = st.range(0.3, 0.6) * reach;
+                        let spark = Spark {
+                            pos: at + out * s * 0.5 - Vec3::Y * s * 0.7,
+                            vel: out * st.range(3.0, 6.0) + Vec3::Y * 0.4,
+                            drag: 0.08,
+                            life: st.range(1.2, 2.4),
+                            size: [size, size * 3.0],
+                            color: dust(0.5),
+                            ..SMOKE
+                        };
+                        st.spark(spark);
                     }
                 }
-                let burn = (1.0 - age / (m.kind.length() - 0.5)).clamp(0.0, 1.0);
-                for _ in 0..emit(m, 0, 140.0 * burn * (0.6 + s)) {
-                    let pos = st.around(at - Vec3::Y * s * 0.6, s * 0.9 + 0.2);
-                    let vel = Vec3::new(st.range(-0.3, 0.3), st.range(1.0, 2.6), st.range(-0.3, 0.3));
-                    let life = st.range(0.45, 0.95);
-                    let size = st.range(0.22, 0.4) * (0.6 + s);
-                    st.spark(Spark {
-                        pos,
-                        vel,
-                        lift: 1.5,
-                        drag: 0.8,
-                        age: 0.0,
-                        life,
-                        size: [size, size * 0.25],
-                        color: [Vec4::new(5.0, 2.0, 0.35, 0.9), Vec4::new(2.0, 0.25, 0.03, 0.0)],
-                    });
+                let burn = (1.0 - age / (m.kind.length() - 0.9)).clamp(0.0, 1.0).sqrt();
+                for _ in 0..emit(m, 0, 34.0 * burn) {
+                    let size = st.range(0.3, 0.6) * reach * (0.5 + 0.5 * burn);
+                    let spark = Spark {
+                        pos: st.around(at - Vec3::Y * s * 0.3, s * 0.8 + 0.15),
+                        vel: Vec3::new(st.range(-0.2, 0.2), st.range(0.6, 1.6), st.range(-0.2, 0.2)),
+                        life: st.range(0.45, 0.9),
+                        size: [size, size * 0.6],
+                        ..FLAME
+                    };
+                    st.spark(spark);
                 }
-                for _ in 0..emit(m, 1, 30.0 * burn) {
-                    let pos = st.around(at, s * 0.8 + 0.2);
-                    let vel = Vec3::new(st.range(-0.6, 0.6), st.range(1.0, 3.0), st.range(-0.6, 0.6));
-                    let life = st.range(1.5, 3.0);
-                    st.spark(Spark {
-                        pos,
-                        vel,
+                for _ in 0..emit(m, 1, 20.0 * burn) {
+                    let spark = Spark {
+                        pos: st.around(at, s * 0.8 + 0.2),
+                        vel: Vec3::new(st.range(-0.6, 0.6), st.range(1.0, 3.0), st.range(-0.6, 0.6)),
                         lift: 0.4,
                         drag: 0.6,
-                        age: 0.0,
-                        life,
-                        size: [0.045, 0.02],
-                        color: [Vec4::new(5.0, 1.8, 0.3, 1.0), Vec4::new(2.0, 0.3, 0.05, 0.0)],
-                    });
+                        life: st.range(1.5, 3.0),
+                        size: [0.04, 0.02],
+                        color: embers([5.0, 1.8, 0.3], [2.0, 0.3, 0.05]),
+                        trail: 0.03,
+                        ..LIGHT
+                    };
+                    st.spark(spark);
                 }
-                let flicker = 0.75 + 0.25 * (age * 23.0).sin() * (age * 7.3 + 1.0).sin();
-                (Color::srgb(1.0, 0.5, 0.18), 500_000.0 * burn.sqrt() * flicker)
+                for _ in 0..emit(m, 2, 9.0 * burn) {
+                    let size = st.range(0.3, 0.5) * reach;
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * reach * 0.7, s * 0.4 + 0.1),
+                        vel: Vec3::Y * st.range(1.4, 2.4),
+                        drag: 0.7,
+                        life: st.range(2.5, 4.5),
+                        size: [size, size * 4.0],
+                        color: haze(0.07, 0.065, 0.06, 0.55),
+                        heat: 0.6,
+                        cool: 0.3,
+                        ..SMOKE
+                    };
+                    st.spark(spark);
+                }
+                m.glow = Vec3::new(2.0, 0.75, 0.2) * burn * flicker(age);
+                m.reach = 1.6 * reach;
+                (Color::srgb(1.0, 0.5, 0.18), 1.5e6 * (-age / 0.1).exp() + 500_000.0 * burn * flicker(age))
             }
             Kind::Ascension => {
                 let e = envelope(age, 0.15, 2.2, m.kind.length());
                 if first {
-                    for _ in 0..160 {
+                    for _ in 0..130 {
                         let rise = st.range(-s, s);
-                        let pos = st.around(at + Vec3::Y * rise, s * 1.1);
-                        let life = st.range(1.2, 2.4);
-                        let vel = Vec3::new(st.range(-0.4, 0.4), st.range(2.0, 7.0), st.range(-0.4, 0.4));
-                        let lift = st.range(4.0, 9.0);
-                        st.spark(Spark {
-                            pos,
-                            vel,
-                            lift,
+                        let spark = Spark {
+                            pos: st.around(at + Vec3::Y * rise, s * 1.1),
+                            vel: Vec3::new(st.range(-0.4, 0.4), st.range(2.0, 7.0), st.range(-0.4, 0.4)),
+                            lift: st.range(4.0, 9.0),
                             drag: 0.9,
-                            age: 0.0,
-                            life,
-                            size: [0.1, 0.03],
-                            color: [Vec4::new(3.5, 3.8, 4.5, 1.0), Vec4::new(1.5, 1.8, 3.0, 0.0)],
-                        });
+                            life: st.range(1.2, 2.4),
+                            size: [0.08, 0.03],
+                            color: embers([3.5, 3.8, 4.5], [1.5, 1.8, 3.0]),
+                            trail: 0.05,
+                            ..LIGHT
+                        };
+                        st.spark(spark);
                     }
                 }
                 (Color::srgb(0.85, 0.9, 1.0), 450_000.0 * e)
@@ -919,62 +1108,52 @@ fn animate(
             Kind::Manna => {
                 let e = envelope(age, 0.3, 1.5, m.kind.length());
                 // Golden flakes drifting down over the spot.
-                for _ in 0..emit(m, 0, 140.0 * (1.0 - age / 2.5).max(0.0)) {
+                for _ in 0..emit(m, 0, 130.0 * (1.0 - age / 2.5).max(0.0)) {
                     let high = st.range(15.0, 30.0);
-                    let pos = st.around(at + Vec3::Y * high, s);
-                    let fall = st.range(3.0, 6.0);
-                    let drift = Vec3::new(st.range(-0.6, 0.6), -fall, st.range(-0.6, 0.6));
-                    let life = st.range(3.0, 5.0);
-                    st.spark(Spark {
-                        pos,
-                        vel: drift,
-                        lift: 0.0,
-                        drag: 1.0,
-                        age: 0.0,
-                        life,
-                        size: [0.12, 0.08],
-                        color: [Vec4::new(4.0, 3.4, 1.8, 1.0), Vec4::new(3.0, 2.4, 1.0, 0.0)],
-                    });
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * high, s),
+                        vel: Vec3::new(st.range(-0.6, 0.6), -st.range(3.0, 6.0), st.range(-0.6, 0.6)),
+                        life: st.range(3.0, 5.0),
+                        size: [0.11, 0.07],
+                        color: embers([4.0, 3.2, 1.6], [3.0, 2.2, 0.9]),
+                        ..LIGHT
+                    };
+                    st.spark(spark);
                 }
                 (Color::srgb(1.0, 0.85, 0.5), 500_000.0 * e)
             }
             Kind::Landfall => {
                 if first {
-                    // A ring of dust racing out from under it, and earth flung up.
-                    for _ in 0..220 {
-                        let a = st.range(0.0, std::f32::consts::TAU);
-                        let out = Vec3::new(a.cos(), 0.0, a.sin());
-                        let speed = st.range(0.8, 1.6) * s;
-                        let life = st.range(2.0, 3.5);
-                        let size = st.range(1.2, 2.0);
-                        let rise = st.range(0.0, 2.0);
-                        st.puff(Spark {
-                            pos: at + out * s * 0.9 - Vec3::Y * 2.0,
+                    // Dust racing out from under it and boiling up around it, and earth flung up.
+                    for k in 0..96 {
+                        let out = st.outward();
+                        let low = k % 3 != 0;
+                        let size = st.range(1.4, 2.4);
+                        let speed = if low { st.range(1.0, 2.2) } else { st.range(0.2, 0.7) } * s;
+                        let rise = if low { st.range(0.0, 2.0) } else { st.range(4.0, 11.0) };
+                        let spark = Spark {
+                            pos: at + out * s * st.range(0.7, 1.0) - Vec3::Y * 2.0,
                             vel: out * speed + Vec3::Y * rise,
                             lift: 0.2,
                             drag: 0.15,
-                            age: 0.0,
-                            life,
-                            size: [size, size * 3.5],
-                            color: [Vec4::new(0.5, 0.44, 0.35, 0.6), Vec4::new(0.55, 0.5, 0.43, 0.0)],
-                        });
+                            life: st.range(2.4, 5.0),
+                            size: [size, size * 3.2],
+                            color: dust(0.75),
+                            ..SMOKE
+                        };
+                        st.spark(spark);
                     }
-                    for _ in 0..120 {
-                        let dir = st.direction(0.4);
-                        let speed = st.range(5.0, 14.0);
-                        let life = st.range(1.0, 2.2);
-                        let size = st.range(0.15, 0.35);
-                        let pos = st.around(at, s * 0.8);
-                        st.puff(Spark {
-                            pos,
-                            vel: dir * speed,
-                            lift: -9.8,
-                            drag: 0.9,
-                            age: 0.0,
-                            life,
+                    for k in 0..80 {
+                        let size = st.range(0.15, 0.5);
+                        let spark = Spark {
+                            pos: st.around(at, s * 0.9),
+                            vel: st.direction(0.4) * st.range(6.0, 16.0),
+                            life: st.range(1.6, 3.2),
                             size: [size, size],
-                            color: [Vec4::new(0.26, 0.2, 0.14, 1.0), Vec4::new(0.26, 0.2, 0.14, 0.8)],
-                        });
+                            sheds: if k % 9 == 0 { 12.0 } else { 0.0 },
+                            ..ROCK
+                        };
+                        st.spark(spark);
                     }
                 }
                 (Color::WHITE, 0.0)
@@ -982,146 +1161,171 @@ fn animate(
             Kind::Impact => {
                 let (r, crater) = (s, evolve_sim::acts::CRATER);
                 if first {
-                    // The fireball.
-                    for _ in 0..260 {
-                        let dir = st.direction(-0.1);
-                        let speed = st.range(4.0, 18.0);
-                        let life = st.range(0.6, 1.5);
-                        let size = st.range(1.5, 2.5);
-                        st.spark(Spark {
-                            pos: at,
-                            vel: dir * speed,
-                            lift: 2.5,
-                            drag: 0.08,
-                            age: 0.0,
-                            life,
-                            size: [size, size * 1.6],
-                            color: [Vec4::new(10.0, 6.0, 2.0, 1.0), Vec4::new(4.0, 0.8, 0.1, 0.0)],
-                        });
-                    }
-                    // A mushroom of smoke.
-                    for _ in 0..110 {
-                        let pos = st.around(at, crater * 0.7);
-                        let out = Vec3::new(pos.x - at.x, 0.0, pos.z - at.z);
-                        let vel = Vec3::Y * st.range(4.0, 11.0) + out * st.range(0.3, 1.0);
-                        let life = st.range(4.0, 8.0);
-                        let size = st.range(1.5, 2.5);
-                        st.puff(Spark {
-                            pos,
+                    // The fireball, rolling up into a mushroom of smoke: a base bursting outward,
+                    // a stem behind, and a cap that rises fastest and spreads.
+                    for k in 0..84 {
+                        let out = st.outward();
+                        let size = st.range(1.4, 2.2);
+                        let (vel, drag, heat, cool, life) = match k % 3 {
+                            0 => (out * st.range(5.0, 13.0) + Vec3::Y * st.range(1.0, 7.0), 0.06, 1.5, 0.45, st.range(2.5, 4.5)),
+                            1 => (out * st.range(0.3, 2.0) + Vec3::Y * st.range(4.0, 13.0), 0.3, 1.4, 0.7, st.range(4.0, 7.0)),
+                            _ => (out * st.range(1.0, 5.0) + Vec3::Y * st.range(14.0, 19.0), 0.27, 1.6, 1.0, st.range(5.5, 8.5)),
+                        };
+                        let spark = Spark {
+                            pos: at + out * crater * st.range(0.0, 0.5) + Vec3::Y * 0.5,
                             vel,
-                            lift: 0.6,
-                            drag: 0.35,
-                            age: 0.0,
+                            lift: 0.8,
+                            drag,
                             life,
                             size: [size, size * 3.0],
-                            color: [Vec4::new(0.16, 0.14, 0.13, 0.85), Vec4::new(0.45, 0.43, 0.41, 0.0)],
-                        });
+                            color: haze(0.1, 0.088, 0.08, 0.9),
+                            heat,
+                            cool,
+                            ..SMOKE
+                        };
+                        st.spark(spark);
                     }
-                    // Rock and earth flung out.
-                    for _ in 0..150 {
-                        let dir = st.direction(0.35);
-                        let speed = st.range(7.0, 20.0);
-                        let life = st.range(1.2, 2.6);
-                        let size = st.range(0.12, 0.35);
-                        st.puff(Spark {
+                    for _ in 0..90 {
+                        let spark = Spark {
                             pos: at + Vec3::Y * 0.5,
-                            vel: dir * speed,
+                            vel: st.direction(0.1) * st.range(9.0, 32.0),
                             lift: -9.8,
-                            drag: 0.9,
-                            age: 0.0,
-                            life,
+                            drag: 0.45,
+                            life: st.range(0.7, 2.0),
+                            size: [0.13, 0.05],
+                            color: embers([8.0, 5.0, 2.0], [3.0, 0.7, 0.08]),
+                            trail: 0.04,
+                            ..LIGHT
+                        };
+                        st.spark(spark);
+                    }
+                    // Rock and earth flung out, the biggest trailing smoke.
+                    for k in 0..90 {
+                        let big = k % 9 == 0;
+                        let size = if big { st.range(0.4, 0.6) } else { st.range(0.12, 0.38) };
+                        let spark = Spark {
+                            pos: at + Vec3::Y * 0.5,
+                            vel: st.direction(0.35) * st.range(9.0, 21.0),
+                            life: st.range(1.6, 3.4),
                             size: [size, size],
-                            color: [Vec4::new(0.24, 0.19, 0.14, 1.0), Vec4::new(0.24, 0.19, 0.14, 0.8)],
-                        });
+                            sheds: if big { 16.0 } else { 0.0 },
+                            ..ROCK
+                        };
+                        st.spark(spark);
                     }
-                    // A ring of dust racing out along the ground.
-                    for _ in 0..150 {
-                        let a = st.range(0.0, std::f32::consts::TAU);
-                        let out = Vec3::new(a.cos(), 0.0, a.sin());
-                        let speed = st.range(0.6, 1.3) * r;
-                        let life = st.range(1.8, 3.2);
-                        let size = st.range(1.0, 1.6);
-                        let rise = st.range(0.0, 1.5);
-                        st.puff(Spark {
-                            pos: at + out * crater + Vec3::Y * 0.4,
-                            vel: out * speed + Vec3::Y * rise,
+                    // Dust racing out along the ground.
+                    for _ in 0..70 {
+                        let out = st.outward();
+                        let size = st.range(0.9, 1.6);
+                        let spark = Spark {
+                            pos: at + out * crater + Vec3::Y * 0.3,
+                            vel: out * st.range(1.0, 2.1) * r + Vec3::Y * st.range(0.0, 1.8),
                             lift: 0.2,
-                            drag: 0.15,
-                            age: 0.0,
-                            life,
-                            size: [size, size * 3.5],
-                            color: [Vec4::new(0.55, 0.48, 0.38, 0.6), Vec4::new(0.6, 0.55, 0.48, 0.0)],
-                        });
+                            drag: 0.12,
+                            life: st.range(2.0, 4.2),
+                            size: [size, size * 3.4],
+                            color: dust(0.6),
+                            ..SMOKE
+                        };
+                        st.spark(spark);
                     }
                 }
-                // Then the crater burns.
-                let burn = ((m.kind.length() - 1.5 - age) / (m.kind.length() - 2.0)).clamp(0.0, 1.0);
-                for _ in 0..emit(m, 0, 220.0 * burn) {
-                    let pos = st.around(at + Vec3::Y * 0.2, crater * 0.8);
-                    let vel = Vec3::new(st.range(-0.3, 0.3), st.range(1.5, 3.5), st.range(-0.3, 0.3));
-                    let life = st.range(0.5, 1.1);
-                    let size = st.range(0.4, 0.8);
-                    st.spark(Spark {
-                        pos,
-                        vel,
-                        lift: 1.5,
-                        drag: 0.8,
-                        age: 0.0,
-                        life,
-                        size: [size, size * 0.25],
-                        color: [Vec4::new(5.0, 2.0, 0.35, 0.9), Vec4::new(2.0, 0.25, 0.03, 0.0)],
-                    });
+                // Then the crater burns, less and less.
+                let burn = ((m.kind.length() - 1.8 - age) / (m.kind.length() - 2.3)).clamp(0.0, 1.0).sqrt();
+                for _ in 0..emit(m, 0, 60.0 * burn) {
+                    let size = st.range(0.6, 1.3) * (0.4 + 0.6 * burn);
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * size * 0.5, crater * 0.75),
+                        vel: Vec3::new(st.range(-0.3, 0.3), st.range(1.0, 2.6), st.range(-0.3, 0.3)),
+                        life: st.range(0.5, 1.1),
+                        size: [size, size * 0.6],
+                        ..FLAME
+                    };
+                    st.spark(spark);
                 }
-                for _ in 0..emit(m, 1, 25.0 * burn) {
-                    let pos = st.around(at + Vec3::Y * 0.5, crater * 0.6);
-                    let life = st.range(3.0, 6.0);
-                    let size = st.range(0.8, 1.4);
-                    let rise = st.range(1.0, 2.5);
-                    st.puff(Spark {
-                        pos,
-                        vel: Vec3::Y * rise,
-                        lift: 0.3,
+                for _ in 0..emit(m, 2, 16.0 * burn) {
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * 0.5, crater * 0.7),
+                        vel: Vec3::new(st.range(-0.8, 0.8), st.range(2.0, 5.0), st.range(-0.8, 0.8)),
+                        lift: 0.5,
                         drag: 0.6,
-                        age: 0.0,
-                        life,
-                        size: [size, size * 4.0],
-                        color: [Vec4::new(0.12, 0.11, 0.1, 0.6), Vec4::new(0.4, 0.39, 0.38, 0.0)],
-                    });
+                        life: st.range(1.5, 3.5),
+                        size: [0.07, 0.03],
+                        color: embers([5.0, 1.8, 0.3], [2.0, 0.3, 0.05]),
+                        trail: 0.03,
+                        ..LIGHT
+                    };
+                    st.spark(spark);
                 }
-                let flash = 1.2e7 * (-age / 0.08).exp();
-                let flicker = 0.75 + 0.25 * (age * 23.0).sin() * (age * 7.3 + 1.0).sin();
-                (Color::srgb(1.0, 0.55, 0.2), flash + 1.5e6 * burn.sqrt() * flicker)
+                for _ in 0..emit(m, 1, 11.0 * burn) {
+                    let size = st.range(0.9, 1.5);
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * 1.5, crater * 0.5),
+                        vel: Vec3::Y * st.range(1.8, 3.4),
+                        drag: 0.7,
+                        life: st.range(3.5, 6.0),
+                        size: [size, size * 3.6],
+                        color: haze(0.075, 0.068, 0.062, 0.6),
+                        heat: 0.7,
+                        cool: 0.5,
+                        ..SMOKE
+                    };
+                    st.spark(spark);
+                }
+                let flash = (-age / 0.12).exp();
+                m.glow = Vec3::new(2.0, 0.75, 0.2) * (burn * flicker(age) + 2.0 * (-age / 0.5).exp());
+                m.reach = crater * 1.3;
+                (Color::srgb(1.0, 0.55, 0.2), 1.2e7 * flash + 3.0e6 * (-age / 0.8).exp() + 1.5e6 * burn * flicker(age))
             }
         };
         if let Some(Ok((mut light, mut tf))) = m.light.map(|e| lights.get_mut(e)) {
             let c = ungrade(Vec3::from_array(light_color.to_linear().to_f32_array_no_alpha()), &grading.global);
             light.color = Color::linear_rgb(c.x, c.y, c.z);
             light.intensity = light_power;
-            tf.translation = at + Vec3::Y * (1.0 + s);
+            tf.translation = at + Vec3::Y * (1.0 + s.min(4.0));
         }
         true
     });
     st.miracles = miracles;
+
+    let wind = Vec3::new(env.wind.x, 0.0, env.wind.y) * 0.5;
+    let mut shed = Vec::new();
     for p in &mut st.sparks {
         p.age += dt;
         p.vel.y += p.lift * dt;
         p.vel *= p.drag.powf(dt);
-        p.pos += p.vel * dt;
-    }
-    st.sparks.retain(|p| p.age < p.life);
-    for p in &mut st.smoke {
-        p.age += dt;
-        p.vel.y += p.lift * dt;
-        p.vel *= p.drag.powf(dt);
+        if p.look == Look::Smoke {
+            // Slowed smoke goes with the wind.
+            p.vel += wind * (1.0 - p.drag.powf(dt));
+        }
         p.pos += p.vel * dt;
         // Debris and dust stop at the ground.
-        let ground = snap.terrain.height_at(p.pos.x, p.pos.z);
-        if p.pos.y < ground && snap.terrain.res >= 3 {
-            p.pos.y = ground;
-            p.vel = Vec3::ZERO;
+        if matches!(p.look, Look::Smoke | Look::Rock | Look::Drop) && snap.terrain.res >= 3 {
+            let ground = snap.terrain.height_at(p.pos.x, p.pos.z);
+            if p.pos.y < ground {
+                p.pos.y = ground;
+                p.vel = if p.look == Look::Smoke { Vec3::new(p.vel.x, 0.0, p.vel.z) } else { Vec3::ZERO };
+                p.sheds = 0.0;
+            }
+        }
+        if p.sheds > 0.0 && p.vel.length_squared() > 4.0 {
+            shed.push((p.pos, p.vel, p.sheds, p.size[0]));
         }
     }
-    st.smoke.retain(|p| p.age < p.life);
+    st.sparks.retain(|p| p.age < p.life);
+    for (pos, vel, rate, size) in shed {
+        for _ in 0..st.count(rate, dt) {
+            let spark = Spark {
+                pos: pos - vel * dt * st.rand(),
+                vel: vel * 0.1,
+                life: st.range(0.9, 1.9),
+                size: [size * 0.8, size * 2.6],
+                color: haze(0.2, 0.17, 0.145, 0.6),
+                ..SMOKE
+            };
+            st.spark(spark);
+        }
+    }
 
     // Totems: put up and taken down with the world's, each glowing, with what it stirs drifting
     // round its head and its reach marked faintly on the ground. (Matched by where they stand,
@@ -1175,16 +1379,17 @@ fn animate(
             let a = st.range(0.0, std::f32::consts::TAU);
             let ring = Vec3::new(a.cos(), 0.0, a.sin()) * evolve_sim::acts::TOTEM_REACH;
             let ground = snap.terrain.height_at(pos.x + ring.x, pos.z + ring.z);
-            st.spark(Spark {
+            let spark = Spark {
                 pos: Vec3::new(pos.x + ring.x, ground + 0.3, pos.z + ring.z),
                 vel: Vec3::Y * 0.3,
                 lift: 0.0,
                 drag: 1.0,
-                age: 0.0,
                 life: 1.5,
                 size: [0.3, 0.1],
                 color: [(c * 2.0).extend(0.5), (c * 2.0).extend(0.0)],
-            });
+                ..LIGHT
+            };
+            st.spark(spark);
         }
         for _ in 0..st.count(14.0, dt) {
             let around = st.around(head, 1.2);
@@ -1192,29 +1397,31 @@ fn animate(
             match kind {
                 TotemKind::Fear => {
                     let vel = Vec3::new(st.range(-0.6, 0.6), st.range(0.2, 0.8), st.range(-0.6, 0.6));
-                    st.puff(Spark {
+                    let spark = Spark {
                         pos: around,
                         vel,
                         lift: 0.1,
                         drag: 0.6,
-                        age: 0.0,
                         life,
                         size: [0.4, 1.2],
-                        color: [Vec4::new(0.2, 0.08, 0.3, 0.6), Vec4::new(0.12, 0.05, 0.2, 0.0)],
-                    });
+                        color: haze(0.09, 0.03, 0.15, 0.7),
+                        ..SMOKE
+                    };
+                    st.spark(spark);
                 }
                 _ => {
                     let vel = Vec3::new(st.range(-0.3, 0.3), st.range(0.5, 1.5), st.range(-0.3, 0.3));
-                    st.spark(Spark {
+                    let spark = Spark {
                         pos: around,
                         vel,
                         lift: 0.2,
                         drag: 0.7,
-                        age: 0.0,
                         life,
                         size: [0.12, 0.05],
                         color: [(c * 4.0).extend(1.0), (c * 2.0).extend(0.0)],
-                    });
+                        ..LIGHT
+                    };
+                    st.spark(spark);
                 }
             }
         }
@@ -1240,7 +1447,7 @@ fn animate(
             }
             let along = Vec3::new(-way.z, 0.0, way.x);
             let half = snap.terrain.half();
-            for _ in 0..st.count(400.0, dt) {
+            for _ in 0..st.count(260.0, dt) {
                 let x = st.range(-half * 1.4, half * 1.4);
                 let p = origin + along * x;
                 if p.x.abs() > half || p.z.abs() > half {
@@ -1254,16 +1461,18 @@ fn animate(
                 let life = st.range(0.8, 1.8);
                 let size = if spray { st.range(0.15, 0.3) } else { st.range(1.2, 2.8) };
                 let vel = way * st.range(6.0, 11.0) + Vec3::Y * st.range(1.0, if spray { 7.0 } else { 3.0 });
-                st.puff(Spark {
-                    pos: Vec3::new(p.x, crest, p.z),
+                let look = if spray { DROP } else { SMOKE };
+                let spark = Spark {
+                    pos: Vec3::new(p.x, crest - 0.6, p.z),
                     vel,
-                    lift: if spray { -9.8 } else { 0.0 },
+                    lift: if spray { -9.8 } else { -1.5 },
                     drag: 0.5,
-                    age: 0.0,
                     life,
                     size: [size, size * if spray { 0.6 } else { 1.8 }],
-                    color: [Vec4::new(0.95, 0.97, 1.0, 0.85), Vec4::new(0.9, 0.95, 1.0, 0.0)],
-                });
+                    color: [Vec4::new(0.9, 0.95, 1.0, if spray { 0.9 } else { 0.5 }), Vec4::new(0.9, 0.95, 1.0, 0.0)],
+                    ..look
+                };
+                st.spark(spark);
             }
         }
         None => {
@@ -1295,16 +1504,17 @@ fn animate(
         let vel = if froth { Vec3::ZERO } else { Vec3::new(st.range(-0.5, 0.5), st.range(1.5, 3.0), st.range(-0.5, 0.5)) };
         let life = st.range(0.6, 1.2);
         let (size, alpha) = if froth { ([0.4, 0.7], 0.55) } else { ([0.18, 0.1], 0.95) };
-        st.puff(Spark {
+        let spark = Spark {
             pos,
             vel,
             lift: if froth { 0.0 } else { -9.8 },
             drag: 0.9,
-            age: 0.0,
             life,
             size,
             color: [Vec4::new(0.9, 0.95, 1.0, alpha), Vec4::new(0.85, 0.92, 1.0, 0.0)],
-        });
+            ..DROP
+        };
+        st.spark(spark);
     }
     // Whirlwinds: their funnels, debris and the dust at their feet.
     for &([x, z], s, seed) in &snap.whirlwinds {
@@ -1313,17 +1523,17 @@ fn animate(
         }
         let ground = snap.terrain.height_at(x, z).max(snap.params.water_level);
         let owed = st.swirl_owed.entry(seed).or_insert(0.0);
-        *owed += 320.0 * s * dt;
+        *owed += 210.0 * s * dt;
         let n = owed.floor();
         *owed -= n;
         for _ in 0..n as usize {
-            let debris = st.rand() < 0.2;
+            let debris = st.rand() < 0.3;
             let height = if debris { st.range(0.0, 8.0) } else { st.range(0.0, 1.0).powi(2) * 32.0 };
             let (size, color) = if debris {
                 let leaf = st.rand() < 0.3;
-                (st.range(0.1, 0.25), if leaf { Vec4::new(0.25, 0.45, 0.18, 1.0) } else { Vec4::new(0.24, 0.19, 0.14, 1.0) })
+                (st.range(0.1, 0.28), if leaf { Vec4::new(0.12, 0.24, 0.06, 1.0) } else { EARTH })
             } else {
-                (st.range(1.0, 2.6), Vec4::new(0.5, 0.45, 0.38, 0.32))
+                (st.range(0.8, 1.5) + 0.07 * height, dust(0.6)[0])
             };
             let swirl = Swirl {
                 whirl: seed,
@@ -1334,6 +1544,8 @@ fn animate(
                 age: 0.0,
                 life: st.range(2.0, 4.0),
                 size,
+                seed: st.rand(),
+                look: if debris { Look::Rock } else { Look::Smoke },
                 color,
             };
             if st.swirls.len() < MAX_SPARKS {
@@ -1347,16 +1559,17 @@ fn animate(
             let out = Vec3::new(a.cos(), 0.0, a.sin());
             let life = st.range(1.5, 3.0);
             let size = st.range(1.2, 2.2);
-            st.puff(Spark {
+            let spark = Spark {
                 pos: Vec3::new(x, ground + 0.3, z) + out * r,
                 vel: out * 2.0 + Vec3::new(-out.z, 0.0, out.x) * 6.0,
                 lift: 0.5,
                 drag: 0.4,
-                age: 0.0,
                 life,
                 size: [size, size * 2.5],
-                color: [Vec4::new(0.52, 0.46, 0.37, 0.4), Vec4::new(0.55, 0.5, 0.42, 0.0)],
-            });
+                color: dust(0.5),
+                ..SMOKE
+            };
+            st.spark(spark);
         }
     }
     let live: std::collections::HashSet<u32> = snap.whirlwinds.iter().map(|w| w.2).collect();
@@ -1371,63 +1584,22 @@ fn animate(
     st.swirls.retain(|p| p.age < p.life && p.height < 40.0);
 }
 
-type CameraView = (With<MainCamera>, Without<MiracleMesh>, Without<SmokeMesh>);
-type GlowView = (With<MiracleMesh>, Without<SmokeMesh>);
-type SmokeView = (With<SmokeMesh>, Without<MiracleMesh>);
+type CameraView = (With<MainCamera>, Without<MiracleMesh>);
 
-/// Builds the mesh: each shaft as a camera-facing ribbon from high in the sky down to its
-/// creature, soft at the edges and fading with height, a halo at the creature, and every spark
-/// as a small glowing dot.
+/// Builds the mesh: shock rings over the ground, each shaft as a camera-facing ribbon from high in
+/// the sky down to its creature, a halo at the creature, then everything in the air from the
+/// farthest to the nearest.
 fn draw(
     mut st: ResMut<Miracles>,
     mut meshes: ResMut<Assets<Mesh>>,
     time: Res<Time>,
     snap: Res<Snap>,
-    cam: Single<(&Transform, &ColorGrading), CameraView>,
-    ent: Single<(&mut Transform, &mut Visibility), GlowView>,
-    smoke_ent: Single<(&mut Transform, &mut Visibility), SmokeView>,
+    cam: Single<&Transform, CameraView>,
+    ent: Single<(&mut Transform, &mut Visibility), With<MiracleMesh>>,
 ) {
-    let (cam, grading) = cam.into_inner();
     let st = &mut *st;
     let (mut tf, mut vis) = ent.into_inner();
-    let snap_whirls = &snap.0.whirlwinds;
-    let ground_at = |x: f32, z: f32| snap.0.terrain.height_at(x, z).max(snap.0.params.water_level);
-    let cam_pos = cam.translation;
-    let right = cam.right().as_vec3();
-    let up = cam.up().as_vec3();
-    // Smoke, dust and debris, lit as if facing up and toward the camera.
-    {
-        let (mut stf, mut svis) = smoke_ent.into_inner();
-        let want = if st.smoke.is_empty() && st.swirls.is_empty() { Visibility::Hidden } else { Visibility::Inherited };
-        if *svis != want {
-            *svis = want;
-        }
-        if want == Visibility::Inherited {
-            stf.translation = cam_pos;
-            let mut buf = Buf { origin: cam_pos, right, up, ..default() };
-            for p in &st.smoke {
-                let u = (p.age / p.life).clamp(0.0, 1.0);
-                let size = p.size[0] + (p.size[1] - p.size[0]) * u;
-                buf.quad(p.pos, size, p.color[0].lerp(p.color[1], u));
-            }
-            for p in &st.swirls {
-                let Some(&([x, z], s, _)) = snap_whirls.iter().find(|w| w.2 == p.whirl) else {
-                    continue;
-                };
-                let ground = ground_at(x, z);
-                let r = funnel(p.height) * p.out;
-                let pos = Vec3::new(x + p.angle.cos() * r, ground + p.height, z + p.angle.sin() * r);
-                let u = (p.age / p.life).clamp(0.0, 1.0);
-                let fade = (u * 6.0).min(1.0) * (1.0 - u) * s.max(0.2);
-                buf.quad(pos, p.size, p.color * Vec4::new(1.0, 1.0, 1.0, fade));
-            }
-            let normal = (-cam.forward().as_vec3() + Vec3::Y * 0.8).normalize().to_array();
-            if let Some(m) = meshes.get_mut(&st.smoke_mesh) {
-                buf.write(m, normal);
-            }
-        }
-    }
-    let empty = st.miracles.is_empty() && st.sparks.is_empty() && st.flights.iter().all(|f| f.chunk.is_some());
+    let empty = st.miracles.is_empty() && st.sparks.is_empty() && st.swirls.is_empty() && st.flights.is_empty();
     let want = if empty { Visibility::Hidden } else { Visibility::Inherited };
     if *vis != want {
         *vis = want;
@@ -1435,125 +1607,288 @@ fn draw(
     if empty {
         return;
     }
+    let ground_at = |x: f32, z: f32| snap.0.terrain.height_at(x, z).max(snap.0.params.water_level);
     let now = time.elapsed_secs();
-    // Built around the camera so it sorts after the water.
+    let cam_pos = cam.translation;
+    // Built around the camera, whose numbers are small there.
     tf.translation = cam_pos;
-    let mut buf = Buf { origin: cam_pos, right, up, ..default() };
-    buf.grading = Some(grading.global.clone());
-    // Each meteor's blazing head.
+    let mut buf = Buf { origin: cam_pos, right: cam.right().as_vec3(), up: cam.up().as_vec3(), ahead: cam.forward().as_vec3(), ..default() };
+    // The fires lighting the smoke around them: where, their light and how far it reaches.
+    let mut fires: Vec<(Vec3, Vec3, f32)> = st.miracles.iter().filter(|m| m.glow != Vec3::ZERO).map(|m| (m.at + Vec3::Y, m.glow, m.reach)).collect();
+    // Each meteor's blazing head, and the streak it burns down the sky.
     for f in st.flights.iter().filter(|f| f.chunk.is_none()) {
         let u = ((now - f.t0) / FALL).clamp(0.0, 1.0);
-        let pos = f.from.lerp(f.to, u.powf(1.3));
-        buf.quad(pos, 2.5, Vec4::new(8.0, 7.0, 5.0, 1.0));
-        buf.quad(pos, 7.0, Vec4::new(3.0, 1.6, 0.6, 0.5));
+        let (pos, back) = (f.at(u), (f.from - f.to).normalize());
+        let tail = 70.0f32.min(pos.distance(f.from));
+        buf.ribbon(pos, pos + back * tail, [2.4, 0.5], 0.004, Vec4::new(5.0, 1.9, 0.5, 0.8), now * 3.0);
+        buf.ribbon(pos, pos + back * tail * 0.4, [1.5, 0.3], 0.003, Vec4::new(8.0, 6.0, 3.5, 1.0), now * 5.0);
+        buf.sprite(Look::Glow, pos, 2.6, 2.6, Vec4::new(10.0, 8.0, 5.5, 1.0), 0.5, 0.0, 0.0, Vec3::ZERO);
+        buf.sprite(Look::Glow, pos, 9.0, 9.0, Vec4::new(3.0, 1.5, 0.5, 0.45), 0.5, 0.0, 0.0, Vec3::ZERO);
+        fires.push((pos, Vec3::new(3.0, 1.4, 0.5), 6.0));
     }
     for m in &st.miracles {
         let age = now - m.t0;
+        // A ring over the ground: how far out, how wide, its color and how much of it is dust.
+        let spread = |secs: f32, to: f32| {
+            let t = (age / secs).clamp(0.0, 1.0);
+            (to * (1.0 - (1.0 - t).powi(3)), (1.0 - t) * (1.0 - t))
+        };
+        let foot = m.at - Vec3::Y * m.size;
         let (shaft, halo, color, height) = match m.kind {
             Kind::Blessing => {
                 let e = envelope(age, 0.4, 2.0, m.kind.length());
                 let pulse = 1.0 + 0.15 * (age * 5.0).sin();
+                let (r, a) = spread(1.6, m.size * 3.0 + 3.0);
+                buf.ring(foot, r, 1.2 + 0.2 * r, Vec4::new(2.4, 1.5, 0.4, 0.7 * a), 0.0, &ground_at);
                 (e, e * pulse, Vec3::new(2.4, 1.6, 0.45), 160.0)
             }
             Kind::Ascension => {
                 let e = envelope(age, 0.15, 2.2, m.kind.length());
-                (e, (1.0 - age / 1.0).max(0.0) * 2.0, Vec3::new(2.2, 2.4, 2.9), 200.0)
+                let (r, a) = spread(0.9, m.size * 3.0 + 3.0);
+                buf.ring(foot, r, 1.0 + 0.2 * r, Vec4::new(2.2, 2.4, 2.9, 0.7 * a), 0.0, &ground_at);
+                (e, (1.0 - age).max(0.0) * 2.0, Vec3::new(2.2, 2.4, 2.9), 200.0)
             }
-            // The bolt is the lightning's own; here, the glow of the fire.
+            // The bolt is the lightning's own; here, its flash and the glow of the fire.
             Kind::Smite => {
-                let burn = (1.0 - age / (m.kind.length() - 0.5)).clamp(0.0, 1.0);
-                (0.0, burn * 0.6, Vec3::new(2.5, 0.9, 0.2), 0.0)
+                let burn = (1.0 - age / (m.kind.length() - 0.9)).clamp(0.0, 1.0).sqrt();
+                let (r, a) = spread(0.5, m.size * 4.0 + 4.0);
+                buf.ring(foot, r, 1.0 + 0.3 * r, Vec4::new(2.4, 2.2, 2.0, 0.6 * a), 0.0, &ground_at);
+                let flash = (-age / 0.09).exp();
+                let wide = 3.0 + 2.0 * m.size;
+                buf.sprite(Look::Glow, m.at, wide, wide, Vec4::new(6.0, 6.2, 7.5, flash), 0.5, 0.0, 0.0, Vec3::ZERO);
+                (0.0, burn * flicker(age) * 0.6, Vec3::new(2.5, 0.8, 0.15), 0.0)
             }
-            Kind::Landfall => (0.0, 0.0, Vec3::ZERO, 0.0),
+            Kind::Landfall => {
+                let (r, a) = spread(1.1, m.size * 3.4);
+                buf.ring(m.at, r.max(m.size), 3.0 + 0.2 * r, Vec4::new(0.55, 0.47, 0.37, 0.75 * a), 1.0, &ground_at);
+                (0.0, 0.0, Vec3::ZERO, 0.0)
+            }
             Kind::Manna => (envelope(age, 0.3, 1.5, m.kind.length()) * 0.4, 0.0, Vec3::new(2.4, 1.9, 0.9), 120.0),
-            // The flash of the impact, a moment wide.
+            // The flash of the impact, a moment wide, and its shock racing out over the ground.
             Kind::Impact => {
-                buf.quad(m.at + Vec3::Y * 2.0, 10.0, Vec4::new(9.0, 7.5, 5.0, 0.7 * (1.0 - age / 0.25).max(0.0)));
+                let flash = (-age / 0.11).exp();
+                if flash > 0.01 {
+                    let wide = 9.0 + 12.0 * (1.0 - flash);
+                    buf.sprite(Look::Glow, m.at + Vec3::Y * 2.0, wide, wide, Vec4::new(10.0, 8.0, 5.0, flash), 0.5, 0.0, 0.0, Vec3::ZERO);
+                }
+                let (r, a) = spread(0.9, m.size * 2.6);
+                buf.ring(m.at, r, 2.5 + 0.18 * r, Vec4::new(1.5, 1.15, 0.8, 0.7 * a), 0.35, &ground_at);
+                let burn = ((m.kind.length() - 1.8 - age) / (m.kind.length() - 2.3)).clamp(0.0, 1.0).sqrt();
+                let c = evolve_sim::acts::CRATER * 1.8;
+                buf.sprite(Look::Glow, m.at + Vec3::Y, c, c, Vec4::new(2.2, 0.7, 0.12, 0.45 * burn * flicker(age)), 0.5, 0.0, 0.0, Vec3::ZERO);
                 (0.0, 0.0, Vec3::ZERO, 0.0)
             }
         };
         if halo > 0.0 {
-            buf.quad(m.at, m.size * 2.2 + 0.8, (color * 0.6).extend(halo.min(1.5) * 0.55));
+            let wide = m.size * 2.2 + 0.8;
+            buf.sprite(Look::Glow, m.at, wide, wide, (color * 0.6).extend(halo.min(1.5) * 0.55), 0.5, 0.0, 0.0, Vec3::ZERO);
         }
-        if shaft <= 0.0 {
-            continue;
-        }
-        // The shaft: columns of (edge, middle, edge) vertices going up, widening and fading.
-        let base = m.at - Vec3::Y * m.size;
-        // (Manna's size is the spread of its food; its shaft is narrower.)
-        let w0 = if m.kind == Kind::Manna { 2.5 } else { m.size * 1.4 + 0.6 };
-        const ROWS: usize = 10;
-        let start = buf.positions.len() as u32;
-        for i in 0..=ROWS {
-            let f = i as f32 / ROWS as f32;
-            let h = height * f * f;
-            let p = base + Vec3::Y * h;
-            let to_cam = (cam_pos - p).normalize_or(Vec3::Z);
-            let side = Vec3::Y.cross(to_cam).normalize_or(Vec3::X) * w0 * (1.0 + 1.5 * f);
-            // Bright low down, gone high up; a little soft at the very bottom.
-            let a = shaft * (1.0 - f).powf(1.5) * (f * 12.0).clamp(0.35, 1.0) * 0.7;
-            for (q, edge) in [(p - side, 0.0), (p, 1.0), (p + side, 0.0)] {
-                buf.vertex(q, color.extend(a * edge), [0.5, 0.5]);
-            }
-        }
-        for i in 0..ROWS as u32 {
-            let r = start + i * 3;
-            for (a, b) in [(0, 1), (1, 2)] {
-                buf.indices.extend_from_slice(&[r + a, r + b, r + 3 + a, r + b, r + 3 + b, r + 3 + a]);
-            }
+        if shaft > 0.0 {
+            // Widening and fading on its way up. (Manna's size is the spread of its food; its shaft
+            // is narrower.)
+            let w = if m.kind == Kind::Manna { 2.5 } else { m.size * 1.4 + 0.6 };
+            buf.ribbon(foot, foot + Vec3::Y * height, [w, w * 2.5], 0.011, color.extend(shaft), now * 0.25);
         }
     }
-    for p in &st.sparks {
-        let u = (p.age / p.life).clamp(0.0, 1.0);
-        let size = p.size[0] + (p.size[1] - p.size[0]) * u;
-        let color = p.color[0].lerp(p.color[1], u);
-        buf.quad(p.pos, size, color);
+    // Everything in the air, and the whirlwinds' funnels, farthest first.
+    let ahead = buf.ahead;
+    let mut order: Vec<(f32, Flying)> = Vec::with_capacity(st.sparks.len() + st.swirls.len());
+    order.extend(st.sparks.iter().map(|p| ((p.pos - cam_pos).dot(ahead), Flying::Spark(p))));
+    for p in &st.swirls {
+        let Some(&([x, z], s, _)) = snap.0.whirlwinds.iter().find(|w| w.2 == p.whirl) else {
+            continue;
+        };
+        let r = funnel(p.height) * p.out;
+        // The funnel leans and snakes as it goes.
+        let bend = p.height * 0.05;
+        let (bx, bz) = ((now * 1.1 + p.height * 0.13).sin() * bend, (now * 0.9 + p.height * 0.11).cos() * bend);
+        let pos = Vec3::new(x + bx + p.angle.cos() * r, ground_at(x, z) + p.height, z + bz + p.angle.sin() * r);
+        order.push(((pos - cam_pos).dot(ahead), Flying::Swirl(p, pos, s)));
+    }
+    // What is behind the camera isn't seen.
+    order.retain(|(d, _)| *d > -4.0);
+    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let lit = |pos: Vec3| fires.iter().fold(Vec3::ZERO, |sum, (at, light, reach)| sum + *light / (1.0 + 4.0 * pos.distance_squared(*at) / (reach * reach)));
+    for (d, it) in &order {
+        // Smoke right at the eye would only hide everything.
+        let near = ((d - 0.4) / 2.5).clamp(0.0, 1.0);
+        match it {
+            Flying::Swirl(p, pos, s) => {
+                let u = (p.age / p.life).clamp(0.0, 1.0);
+                let fade = (u * 6.0).min(1.0) * (1.0 - u) * s.max(0.2) * near;
+                buf.sprite(p.look, *pos, p.size, p.size, p.color * Vec4::new(1.0, 1.0, 1.0, fade), p.seed, 0.4 * u, if p.look == Look::Rock { p.angle } else { 0.0 }, lit(*pos));
+            }
+            Flying::Spark(p) => {
+                let u = (p.age / p.life).clamp(0.0, 1.0);
+                match p.look {
+                    Look::Smoke => {
+                        // Quick to swell and then slower; thickening over its first moments, not there at once.
+                        let grown = 1.0 - (1.0 - u) * (1.0 - u);
+                        let size = p.size[0] + (p.size[1] - p.size[0]) * grown;
+                        let mut c = p.color[0].lerp(p.color[1], u);
+                        c.w *= (p.age / (0.12 * p.life).min(0.3)).min(1.0) * near;
+                        let heat = p.heat * (-p.age / p.cool).exp();
+                        buf.sprite(p.look, p.pos, size, size, c, p.seed, u, heat, lit(p.pos));
+                    }
+                    Look::Rock => {
+                        // Lying still, it sinks away instead of vanishing.
+                        let size = p.size[0] * ((1.0 - u) * 5.0).min(1.0);
+                        buf.sprite(p.look, p.pos, size, size, p.color[0], p.seed, u, p.age * 6.0 * (p.seed - 0.3), lit(p.pos));
+                    }
+                    Look::Flame => {
+                        let size = p.size[0] + (p.size[1] - p.size[0]) * u;
+                        let mut c = p.color[0].lerp(p.color[1], u);
+                        c.w *= (u * 8.0).min(1.0) * ((1.0 - u) * 3.0).min(1.0) * near;
+                        buf.sprite(p.look, p.pos + Vec3::Y * size * 0.5, size, size * 1.7, c, p.seed, u, 0.0, Vec3::ZERO);
+                    }
+                    _ => {
+                        let size = p.size[0] + (p.size[1] - p.size[0]) * u;
+                        // Bright for most of its life, then gone.
+                        let c = p.color[0].lerp(p.color[1], u * u);
+                        if p.trail > 0.0 {
+                            buf.streak(p.pos, p.vel * p.trail, size, c);
+                        } else {
+                            buf.sprite(p.look, p.pos, size, size, c, p.seed, u, 0.0, Vec3::ZERO);
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Some(m) = meshes.get_mut(&st.mesh) {
-        buf.write(m, [0.0, 1.0, 0.0]);
+        buf.write(m);
     }
 }
 
-/// Vertices for the miracle mesh, relative to `origin` (the camera).
+/// Something in the air, for sorting.
+enum Flying<'a> {
+    Spark(&'a Spark),
+    /// A bit of a funnel, where it is, and how strong its whirlwind is.
+    Swirl(&'a Swirl, Vec3, f32),
+}
+
+/// Vertices for the miracle mesh, relative to `origin` (the camera). Must match miracle.wgsl.
 #[derive(Default)]
 struct Buf {
     origin: Vec3,
     right: Vec3,
     up: Vec3,
-    /// The camera's color grading, undone for glowing colors (smoke takes the grading).
-    grading: Option<ColorGradingGlobal>,
+    ahead: Vec3,
     positions: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
     uvs: Vec<[f32; 2]>,
+    /// Look and seed, age, heat, size.
+    more: Vec<[f32; 4]>,
+    /// The light of fires falling on it.
+    glow: Vec<[f32; 3]>,
     indices: Vec<u32>,
 }
 
 impl Buf {
-    fn vertex(&mut self, at: Vec3, color: Vec4, uv: [f32; 2]) {
-        let c = match &self.grading {
-            Some(g) => ungrade(color.truncate(), g),
-            None => color.truncate(),
-        };
+    fn vertex(&mut self, at: Vec3, color: Vec4, uv: [f32; 2], more: [f32; 4], glow: Vec3) {
         self.positions.push((at - self.origin).to_array());
-        self.colors.push(c.extend(color.w).to_array());
+        self.colors.push(color.to_array());
         self.uvs.push(uv);
+        self.more.push(more);
+        self.glow.push(glow.to_array());
     }
 
-    /// A glowing dot facing the camera.
-    fn quad(&mut self, c: Vec3, half: f32, color: Vec4) {
+    /// Joins `rows` rows of `width` vertices each, from vertex `start` on, into a sheet.
+    fn grid(&mut self, start: u32, rows: u32, width: u32) {
+        for r in 0..rows - 1 {
+            for i in 0..width - 1 {
+                let a = start + r * width + i;
+                self.indices.extend_from_slice(&[a, a + 1, a + width, a + 1, a + width + 1, a + width]);
+            }
+        }
+    }
+
+    /// A flat sprite between two half axes. From afar nothing gets thinner than about a pixel and a
+    /// half, only fainter, so sparks are seen across the island and don't twinkle.
+    #[allow(clippy::too_many_arguments)]
+    fn plane(&mut self, look: Look, c: Vec3, x: Vec3, y: Vec3, color: Vec4, seed: f32, u: f32, heat: f32, glow: Vec3) {
+        if color.w < 0.003 {
+            return;
+        }
+        let half = x.length().max(1e-4);
+        let grow = (0.0014 * c.distance(self.origin) / half).max(1.0);
+        let color = color.truncate().extend(color.w / grow);
+        let (x, y) = (x * grow, y * if y.length() < half * grow { grow } else { 1.0 });
+        let more = [look as i32 as f32 + seed.clamp(0.0, 0.999), u, heat, half * grow];
         let b = self.positions.len() as u32;
-        for (dx, dy, uv) in [(-1.0, -1.0, [0.0, 1.0]), (1.0, -1.0, [1.0, 1.0]), (-1.0, 1.0, [0.0, 0.0]), (1.0, 1.0, [1.0, 0.0])] {
-            self.vertex(c + (self.right * dx + self.up * dy) * half, color, uv);
+        for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            self.vertex(c + x * dx + y * dy, color, [dx, dy], more, glow);
         }
         self.indices.extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
     }
 
-    fn write(self, m: &mut Mesh, normal: [f32; 3]) {
-        let n = self.positions.len();
+    /// A sprite facing the camera, `half` wide and `tall` high each way from its middle.
+    #[allow(clippy::too_many_arguments)]
+    fn sprite(&mut self, look: Look, c: Vec3, half: f32, tall: f32, color: Vec4, seed: f32, u: f32, heat: f32, glow: Vec3) {
+        self.plane(look, c, self.right * half, self.up * tall, color, seed, u, heat, glow);
+    }
+
+    /// A spark drawn out along the way it flies.
+    fn streak(&mut self, c: Vec3, way: Vec3, half: f32, color: Vec4) {
+        let way = way - self.ahead * way.dot(self.ahead);
+        let long = way.length();
+        let y = if long > 1e-3 { way / long } else { self.up };
+        let x = self.ahead.cross(y);
+        self.plane(Look::Glow, c, x * half, y * (half + long), color, 0.5, 0.0, 0.0, Vec3::ZERO);
+    }
+
+    /// A shaft of light between two points, `wide` (half) at its ends, brightest at the first and
+    /// gone at the second. `least` is how thin it may look, as a share of its distance; `clock`
+    /// moves the rays in it.
+    fn ribbon(&mut self, from: Vec3, to: Vec3, wide: [f32; 2], least: f32, color: Vec4, clock: f32) {
+        const ROWS: u32 = 12;
+        let start = self.positions.len() as u32;
+        let along = (to - from).normalize_or(Vec3::Y);
+        for i in 0..=ROWS {
+            let f = i as f32 / ROWS as f32;
+            let p = from.lerp(to, f * f);
+            let to_cam = self.origin - p;
+            let w = (wide[0] + (wide[1] - wide[0]) * f).max(least * to_cam.length() * if wide[1] < wide[0] { 1.0 - f } else { 1.0 });
+            let side = along.cross(to_cam).normalize_or(Vec3::X) * w;
+            // A little soft at the very start.
+            let c = color.truncate().extend(color.w * (1.0 - f).powf(1.5) * (f * 12.0).clamp(0.35, 1.0));
+            for x in [-1.0, 1.0] {
+                self.vertex(p + side * x, c, [x, f], [Look::Shaft as i32 as f32 + 0.5, clock, 0.0, w], Vec3::ZERO);
+            }
+        }
+        self.grid(start, ROWS + 1, 2);
+    }
+
+    /// A ring lying over the ground around `at`, its front `r` out and `wide` across. `dust` is how
+    /// much of it is dust (the rest is light).
+    fn ring(&mut self, at: Vec3, r: f32, wide: f32, color: Vec4, dust: f32, ground: &dyn Fn(f32, f32) -> f32) {
+        if color.w < 0.004 {
+            return;
+        }
+        const AROUND: u32 = 72;
+        const ACROSS: u32 = 5;
+        let start = self.positions.len() as u32;
+        for i in 0..=AROUND {
+            let turn = i as f32 / AROUND as f32;
+            let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+            for k in 0..=ACROSS {
+                let x = k as f32 / ACROSS as f32 * 2.0 - 1.0;
+                let d = (r + x * wide).max(0.0);
+                let (px, pz) = (at.x + cos * d, at.z + sin * d);
+                // Lifted off the ground, more the farther the eye, so slopes don't cut through it.
+                let p = Vec3::new(px, ground(px, pz) + 0.25 + 0.06 * wide, pz);
+                self.vertex(p, color, [x, turn], [Look::Ring as i32 as f32 + 0.5, 0.0, dust, wide], Vec3::ZERO);
+            }
+        }
+        self.grid(start, AROUND + 1, ACROSS + 1);
+    }
+
+    fn write(self, m: &mut Mesh) {
         m.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
-        m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![normal; n]);
+        m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.glow);
         m.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
         m.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        m.insert_attribute(Mesh::ATTRIBUTE_TANGENT, self.more);
         m.insert_indices(Indices::U32(self.indices));
     }
 }
