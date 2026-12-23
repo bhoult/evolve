@@ -6,13 +6,13 @@ day/night cycle. Each one is driven by a neural network. They search for food an
 fight and eat the remains, and over generations they learn to move their bodies to get around,
 on land and in the water. Everything physical runs through a real physics engine.
 
-![overview: the island at evening under clouds, with the parameter and statistics panels](docs/overview.png)
+![overview: the island under broken clouds, with the parameter and statistics panels](docs/overview.png)
 
 ![following a creature: its inspector and a live diagram of its brain](docs/inspector.png)
 
-![a storm: rain, haze, whitecaps and lightning](docs/storm.png)
+![a storm: rain, haze, surf and lightning](docs/storm.png)
 
-![the director at sunset, hands-free](docs/director.png)
+![the director at dusk, hands-free: a creature calling in the woods](docs/director.png)
 
 ![the zoo: side views of every stored creature, and the selected one in 3D](docs/zoo.png)
 
@@ -95,12 +95,14 @@ creature coloring and Follow selected.
   a record somewhere else (births are too common to cut in for).
 - *Paused:* a notice at the top of the screen says so (Space runs it again).
 - *Screen:* a caption says what you're looking at, and the panels hide for a clean screen (tick
-  "panels" to keep them).
+  "Panels" to keep them; its bar then holds only that tick, as the toolbar has the rest).
+  Captions sit at the lower left.
 - *Taking over:* moving the camera yourself, or pressing C, hands control back.
 
 **Sound** is synthesized as it plays; there are no sound files.
-- *Ambience:* wind that rises with the weather and the camera's height, rain, and surf where the
-  view takes in the shoreline. There are no birds or insects here; the only voices are the
+- *Ambience:* wind that rises with the weather and the camera's height, in gusts, with leaves
+  rustling when trees are near; rain, with single drops over the wash; and surf where the view
+  takes in the shoreline, wave by wave, from the side the water is on. There are no birds or insects here; the only voices are the
   creatures' own.
 - *Thunder:* follows each lightning flash after the time sound takes to travel from it, with a
   crack when close, plus distant rumbles in storms.
@@ -108,15 +110,16 @@ creature coloring and Follow selected.
   bubbling, wavering or steady, clean or rasping, gliding up or down with the pitch its brain
   picks.
 - *Events:* thuds when bodies hit the ground (louder for harder falls, deeper for heavier parts),
-  bites, kills, birth chimes, a rising arpeggio for a new generation, splashes and drowning
-  bubbles.
+  bites, kills, birth chimes, a rising arpeggio for a new generation (in the chimes' own
+  scale), splashes and drowning bubbles.
 - *Distance:* events are full strength within 6 m of the camera and fade as 1/distance beyond:
   10 times quieter at 60 m, as sound does in open air. They come from where they happen (left or
-  right).
+  right). With distance they also lose their highs and echo more.
 - *Balance:* every sound has a target loudness, measured by a test with the broadcast loudness
-  standard (ITU BS.1770, LUFS) and kept within 1.5 dB. Close thunder is loudest (−12), then
-  hard landings and kills (−16), bites and splashes (−20), and a gale (−22). Heavy rain sits under
-  everything at −27, and birds and crickets lower still.
+  standard (ITU BS.1770, LUFS) and kept within 1.5 dB. Explosions are loudest (−10), then
+  close thunder (−12), hard landings and kills (−16), bites and splashes (−20), and a gale (−22).
+  Heavy rain sits under everything at −27. When too much sounds at once the quietest gives way,
+  and a limiter keeps the sum from clipping.
 - *Device:* plays through PipeWire or PulseAudio when available, so it follows the desktop's
   choice of speakers, and reconnects by itself if the device reports an error, or stops asking for
   sound for 4 seconds after it had started. (A device can take a while to start.)
@@ -124,7 +127,7 @@ creature coloring and Follow selected.
   silent, and screenshot runs are always silent.
 
 **The clock** at the top of the screen, in every view, shows the day (counting from the world's
-first) and the time of day.
+first) and the time of day, with a small dial of where the sun or the moon stands.
 
 **Powers.** The Powers menu on the toolbar's second row calls down acts of god on the island
 (the one in hand shows on its button).
@@ -764,22 +767,32 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
   5080's memory bandwidth. Without a GPU, or with `EVOLVE_CPU_BRAINS=1`, brains run on the CPU.
 - **GPU, drawing:** Bevy on wgpu/Vulkan, in HDR with bloom and filmic tonemapping, with custom
   shaders in `crates/evolve/src/shaders`:
-  - *Sky:* a sky dome with sunrise and sunset colors, a sun and moon, stars, and clouds that drift
-    with the wind and darken in storms.
+  - *Sky:* a sky dome with sunrise and sunset colors, a sun and moon, stars, and clouds with some
+    height to them, bright on top, that drift with the wind and darken in storms. Dawn and dusk
+    glow toward the sun.
   - *Ocean:* Gerstner waves that grow with the wind, depth-tinted from turquoise shallows to deep
-    blue, with shoreline and whitecap foam and rain ripples, reaching the horizon.
+    blue, with whitecaps and rain ripples, reaching the horizon. Surf runs in thin lines along the shore
+    (placed by the water's depth over the slope of its bed), and a low sun leaves a glittering
+    path. Where land runs off the edge of the map, its cut side shows layers of earth.
   - *Splashes:* creatures moving through the sea leave spreading rings; hitting the water fast
     throws spray and white water, and parts bursting out drip (splash.rs).
-  - *Land:* island terrain shading with wet sand, rock and cloud shadows.
-  - *Plants:* grass as low bushes, and trees at their real size (conifers, broadleaves and
+  - *Land:* patchy meadows, layered rock, rippled and wet sand, and cloud shadows. Near the camera
+    (out to 36 m) blades of grass stand on it, swaying in the wind; "Grass" under Graphics in the
+    Settings window turns them off, and ray-traced lighting goes without. They're only for looks:
+    what creatures eat are the plants.
+  - *Creatures:* rounded bodies, drawn within their physics shapes, with pale bellies and markings
+    of their own: hunters are striped and grazers spotted, and relatives are marked alike. Their
+    eyes blink. A thin rim shows the selected one. (Ray-traced, they go without markings.)
+  - *Plants:* grass as low flowering bushes and tufts, and trees at their real size (conifers, broadleaves and
     poplars) that sway in the wind and topple when they die, with fruit in their crowns and on the
     ground.
   - *Weather:* rain streaks, and lightning with flashes.
-  - *Light:* the sun and moon light the scene, with shadows that scale with the camera's distance.
+  - *Light:* the sun and moon light the scene, with shadows that scale with the camera's distance,
+    and the sky fills them in from above.
 
   The weather and time of day come from the world, smoothed so they don't flicker at Max speed.
   `--time-of-day F` and `--weather clear|cloudy|rain|storm` override what's shown, for
-  screenshots. A frame costs about 1.5 to 3 ms uncapped (under 1 ms of it on the GPU), so the
+  screenshots. A frame takes 1 to 2 ms of GPU time at 1600×831 on an RTX 5080, so the
   frame rate is just the monitor's refresh rate and the GPU stays free for brains.
 - **CPU:** one world's physics stops getting faster at about 8 threads (rapier: 4.3 ms per step
   on 1 thread, 1.2 ms on 8, still 1.2 ms on 24). So the rest of the cores run **background worlds**
@@ -896,8 +909,9 @@ crates/evolve-sim   headless core (no Bevy): terrain, genome, brain (CPU referen
                     (gpu.rs, brain.wgsl), body building, physics, ecology, background worlds
                     (islands.rs), the zoo, save/load, the sim thread, the evolve-headless binary
 crates/evolve       the Bevy app: sky, ocean, terrain, plants and weather (env.rs, sky.rs, water.rs,
-                    trees.rs, weather_fx.rs, shaders/), entity mirroring, camera and director,
-                    sound (audio.rs), zoo preview, tools, egui UI
+                    trees.rs, grass.rs, weather_fx.rs, shaders/), entity mirroring, creatures' looks
+                    (skin.rs), camera and director, sound (audio.rs, audio/synth.rs), zoo preview,
+                    tools, egui UI (ui.rs, theme.rs)
 ```
 
 Tests: `cargo test --release -p evolve-sim`. These check:
