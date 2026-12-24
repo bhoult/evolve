@@ -464,7 +464,7 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
         started: there,
         until: there + length.min(10.0),
     });
-    d.shot = Some(Shot {
+    let mut shot = Shot {
         kind: c.kind,
         subject: c.subject,
         other: c.other,
@@ -493,7 +493,41 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
         turned_back: now,
         hidden: None,
         lost: None,
-    });
+    };
+    fly_over(&mut shot, snap);
+    d.shot = Some(shot);
+}
+
+/// Has a glide go as high over the trees on its way as it needs to: the first of a few arcs that
+/// keeps leaves from filling the picture along it, or the best of them.
+fn fly_over(shot: &mut Shot, snap: &Snapshot) {
+    let (climb, arc) = (shot.climb, shot.arc);
+    let mut best = (f32::MAX, climb, arc);
+    for (more_climb, more_arc) in [(0.0, 0.0), (0.25, 4.0), (0.5, 8.0), (0.7, 16.0), (0.8, 30.0)] {
+        (shot.climb, shot.arc) = (climb + more_climb, arc + more_arc);
+        // A higher flight than it needs is a detour.
+        let cost = leaves_on_the_way(shot, snap) + 0.1 * more_climb;
+        if cost < best.0 {
+            best = (cost, shot.climb, shot.arc);
+        }
+        if cost < 0.1 {
+            break;
+        }
+    }
+    (shot.climb, shot.arc) = (best.1, best.2);
+}
+
+/// How full of leaves the picture gets on the way to a shot, 0..1: on average, and at its worst.
+fn leaves_on_the_way(shot: &Shot, snap: &Snapshot) -> f32 {
+    const LOOKS: usize = 14;
+    let (mut sum, mut most) = (0.0, 0.0f32);
+    for k in 1..=LOOKS {
+        let (focus, distance, yaw, pitch) = glide(shot, shot.glide * k as f64 / (LOOKS + 1) as f64);
+        let c = crowding(&trees_near(snap, focus, distance), eye(snap, focus, yaw, pitch, distance), focus);
+        sum += c;
+        most = most.max(c);
+    }
+    0.5 * (sum / LOOKS as f32 + most)
 }
 
 /// How far into the glide to a shot its caption comes up, as a fraction of it: the subject is in
@@ -1316,5 +1350,32 @@ mod tests {
             snap.params.water_level = 6.0;
             assert!(pitch(&snap, seed * 0x9E37_79B9).1 > 2.0 * HIDDEN_HALVES, "too deep to show");
         }
+    }
+
+    #[test]
+    fn a_glide_flies_over_a_wood_and_stays_low_over_open_ground() {
+        let mut trees = Vec::new();
+        for i in -3..=3 {
+            for j in -3..=3 {
+                trees.push(tree(trees.len() as u64, i as f32 * 6.0, j as f32 * 6.0, 12.0));
+            }
+        }
+        let across = || {
+            let mut shot = circling(0.3, 0.0);
+            shot.focus = Vec3::X * 35.0;
+            shot.from = (Vec3::X * -35.0, 10.0, 0.0, 0.3);
+            (shot.glide, shot.climb, shot.arc) = (2.4, 0.35, 15.0);
+            shot
+        };
+        let mut shot = across();
+        fly_over(&mut shot, &world(Vec::new()));
+        assert_eq!((shot.climb, shot.arc), (0.35, 15.0), "nothing to fly over");
+        let mut shot = across();
+        shot.arc = 0.0;
+        let snap = world(trees);
+        let before = leaves_on_the_way(&shot, &snap);
+        fly_over(&mut shot, &snap);
+        let after = leaves_on_the_way(&shot, &snap);
+        assert!(before > 0.3 && after < before * 0.5, "{before} to {after}");
     }
 }
