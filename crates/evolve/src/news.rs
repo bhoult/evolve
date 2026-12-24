@@ -84,6 +84,8 @@ pub struct News {
     took: Option<f64>,
 }
 
+/// A save not heard of for this long, s, is taken for done: its word was lost among others.
+const FORGET_SAVE: f64 = 300.0;
 /// How many are kept for the list.
 const KEPT: usize = 30;
 /// How many are shown over the picture at once.
@@ -206,7 +208,7 @@ impl News {
     /// A save was asked for. False, and nothing should be sent, while the last one is still on its
     /// way: the world would stand still until that was written.
     pub fn save_asked(&mut self, path: &std::path::Path, now: f64) -> bool {
-        if let Some(s) = &self.saving {
+        if let Some(s) = self.saving.as_ref().filter(|_| self.is_saving(now)) {
             let text = format!("Still saving {}", s.name);
             self.tell(text, now);
             return false;
@@ -215,13 +217,13 @@ impl News {
         true
     }
 
-    pub fn is_saving(&self) -> bool {
-        self.saving.is_some()
+    pub fn is_saving(&self, now: f64) -> bool {
+        self.saving.as_ref().is_some_and(|s| now - s.since < FORGET_SAVE)
     }
 
     /// How the save under way is getting on, once it's worth a word.
     pub fn saving_text(&self, now: f64) -> Option<String> {
-        let s = self.saving.as_ref()?;
+        let s = self.saving.as_ref().filter(|_| self.is_saving(now))?;
         let so_far = now - s.since;
         let last = self.took.filter(|t| *t > 3.0).map(|t| format!(" (the last one took {t:.0} s)")).unwrap_or_default();
         (so_far > 0.7).then(|| format!("Writing {} to disk… {so_far:.0} s{last}", s.name))
@@ -281,6 +283,11 @@ impl News {
             paint.galley(slip.min + pad, galley, color);
             foot = slip.top() - 5.0;
         }
+    }
+
+    #[cfg(test)]
+    pub fn latest(&self) -> &str {
+        self.items.back().map_or("", |i| &i.text)
     }
 
     /// Everything lately, newest first, each with how long ago; the whole of it by hovering.
@@ -348,7 +355,7 @@ mod tests {
         assert_eq!(n.saving_text(10.2), None, "a small world is saved before it's worth a word");
         assert_eq!(n.saving_text(18.0).unwrap(), "Writing quicksave to disk… 8 s");
         n.follow(&all(&["Saved /s/quicksave.evo (3571.5 MB; the world waited 2.1 s, writing took 12.4 s more)"]), 25.0);
-        assert!(!n.is_saving() && n.saving_text(30.0).is_none());
+        assert!(!n.is_saving(30.0) && n.saving_text(30.0).is_none());
         assert_eq!(n.kept_text(85.0), "It was last saved 60 s ago, as quicksave.");
         // The next one says how long it may take.
         assert!(n.save_asked(path, 100.0));
@@ -356,10 +363,13 @@ mod tests {
         let mut events = n.seen.clone();
         events.push("Save failed: write /s/quicksave.evo: No space left on device".into());
         n.follow(&events, 110.0);
-        assert!(!n.is_saving());
+        assert!(!n.is_saving(110.0));
         let last = n.items.back().unwrap();
         assert_eq!((last.kind, last.text.as_str()), (Kind::Trouble, "Save failed: write quicksave.evo: No space left on device"));
         assert!(n.kept_text(110.0).starts_with("It was last saved 85 s ago"), "the older one is still there");
+        // A word that got lost doesn't put an end to saving.
+        assert!(n.save_asked(path, 200.0) && !n.save_asked(path, 400.0));
+        assert!(n.save_asked(path, 501.0));
     }
 
     #[test]

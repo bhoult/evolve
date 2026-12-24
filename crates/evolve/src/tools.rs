@@ -133,6 +133,13 @@ struct Grip {
     since: f64,
 }
 
+impl Grip {
+    /// Whether the press has become a hold.
+    fn held(&self, cursor: Option<Vec2>, lines: f32, now: f64) -> bool {
+        cursor.is_some_and(|c| c.distance(self.cursor) > HOLD_MOVED) || lines != 0.0 || now - self.since >= HOLD_AFTER
+    }
+}
+
 /// A press becomes a hold once the cursor has gone this far, in pixels, or this long after, s.
 const HOLD_MOVED: f32 = 5.0;
 const HOLD_AFTER: f64 = 0.3;
@@ -366,12 +373,11 @@ fn use_tool(
 
     // Pressed on, and let go before it was held: only picked. Nothing is jolted by a click.
     if let Some(g) = &tools.grip {
-        let moved = cursor.is_some_and(|c| c.distance(g.cursor) > HOLD_MOVED);
         if just_released || !held {
             tools.grip = None;
             return;
         }
-        if !moved && lines == 0.0 && time.elapsed_secs_f64() - g.since < HOLD_AFTER {
+        if !g.held(cursor, lines, time.elapsed_secs_f64()) {
             return;
         }
         if let Some(g) = tools.grip.take() {
@@ -697,6 +703,17 @@ pub mod tests {
             call_pitch: 0.0,
             speed: 0.0,
         }
+    }
+
+    #[test]
+    fn a_click_does_not_pick_a_creature_up() {
+        let g = Grip { grab: Command::Release, point: Vec3::ZERO, cursor: Vec2::new(400.0, 300.0), since: 10.0 };
+        let at = |x: f32| Some(Vec2::new(400.0 + x, 300.0));
+        assert!(!g.held(at(0.0), 0.0, 10.1), "a click");
+        assert!(!g.held(at(3.0), 0.0, 10.2), "by an unsteady hand");
+        assert!(g.held(at(8.0), 0.0, 10.05), "a drag, at once");
+        assert!(g.held(at(0.0), 1.0, 10.05), "lifted with the wheel");
+        assert!(g.held(at(0.0), 0.0, 10.4), "held still");
     }
 
     #[test]

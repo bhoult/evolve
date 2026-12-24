@@ -450,7 +450,7 @@ fn ask_before_quitting(
         Some(Quitting::Now) => {
             exit.write(AppExit::Success);
         }
-        Some(Quitting::WhenSaved) if !st.news.is_saving() => {
+        Some(Quitting::WhenSaved) if !st.news.is_saving(real) => {
             // Written, or it failed: then the world is still here, and the news says why.
             st.quitting = (st.news.unsaved_for(real) < LOSE_AT_MOST).then_some(Quitting::Now);
         }
@@ -636,7 +636,7 @@ fn interface(
             st.news.greet(real);
         }
     }
-    mind_the_selected(snap, st, cam, real);
+    mind_the_selected(snap, st, cam, link.0.busy().is_some(), real);
     questions(ctx, link, st, real);
 
     if director.active && !director.panels {
@@ -706,7 +706,7 @@ const FOLLOW_NOTHING: f64 = 1.5;
 
 /// Says so when the selected creature is gone, and stops following nothing: left on, the camera
 /// would leap to the next creature clicked, however long after.
-fn mind_the_selected(snap: &Snapshot, st: &mut UiState, cam: &mut OrbitCam, real: f64) {
+fn mind_the_selected(snap: &Snapshot, st: &mut UiState, cam: &mut OrbitCam, busy: bool, real: f64) {
     let selected = snap.selected.as_ref().map(|s| s.id);
     let (was, epoch) = std::mem::replace(&mut st.was_selected, (selected, snap.world_epoch));
     if let (Some(id), None) = (was, selected)
@@ -715,7 +715,8 @@ fn mind_the_selected(snap: &Snapshot, st: &mut UiState, cam: &mut OrbitCam, real
     {
         st.news.tell(format!("#{id} is no more"), real);
     }
-    if selected.is_some() || !cam.follow {
+    // (While it saves or loads, the world has no time to hear who was clicked.)
+    if selected.is_some() || !cam.follow || busy {
         st.follow_lost = None;
         return;
     }
@@ -1926,7 +1927,7 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real:
                 } else {
                     ("Save", format!("Save this world as {name} (F5 quick saves)"))
                 };
-                let ready = !st.news.is_saving();
+                let ready = !st.news.is_saving(real);
                 if ui
                     .add_enabled(ready, egui::Button::new(if ready { label } else { "Saving…" }))
                     .on_hover_text(tip)
@@ -2896,3 +2897,44 @@ fn brain_window(ctx: &mut egui::Context, c: &CreatureDetail, open: &mut bool, vi
 #[cfg(test)]
 #[path = "ui_pictures.rs"]
 mod pictures;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn following_ends_with_the_one_followed() {
+        let (mut st, mut cam, mut snap) = (UiState::default(), OrbitCam::default(), Snapshot::default());
+        cam.follow = true;
+        // Just clicked: the world takes a moment to tell who it is.
+        mind_the_selected(&snap, &mut st, &mut cam, false, 10.0);
+        mind_the_selected(&snap, &mut st, &mut cam, false, 11.0);
+        assert!(cam.follow);
+        // Nobody came: it doesn't lie in wait for the next one clicked.
+        mind_the_selected(&snap, &mut st, &mut cam, false, 12.0);
+        assert!(!cam.follow);
+        // One that dies is let go of at once, and not one from the world before.
+        for (epoch, told) in [(0, "#7 is no more"), (1, "")] {
+            cam.follow = true;
+            st.news = News::default();
+            (st.was_selected, st.follow_lost) = ((Some(7), 0), None);
+            snap.world_epoch = epoch;
+            mind_the_selected(&snap, &mut st, &mut cam, false, 20.0 + epoch as f64);
+            assert!(!cam.follow);
+            assert_eq!(st.news.latest(), told);
+        }
+    }
+
+    #[test]
+    fn the_pace_is_explained() {
+        let mut snap = Snapshot { speed: 8.0, steps_per_sec: 120.0, paused: false, ..Default::default() };
+        let names = evolve_sim::sim::PHASE_NAMES;
+        snap.perf.phases[1] = 4.0;
+        snap.perf.phases[2] = 70.0;
+        let text = what_takes_the_time(&snap);
+        assert!(text.starts_with("8× is asked for"), "{text}");
+        assert!(text.contains(&format!("{} 70.0 ms, {} 4.0 ms", names[2].trim(), names[1].trim())), "the longest first: {text}");
+        snap.steps_per_sec = 479.0;
+        assert!(what_takes_the_time(&snap).starts_with("It keeps up"));
+    }
+}
