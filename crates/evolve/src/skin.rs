@@ -474,10 +474,11 @@ fn bent(mut m: Mesh, f: impl Fn(Vec3) -> Vec3) -> Mesh {
 const MEAT_FLOOR: f32 = -0.25;
 
 /// Pieces of meat about 1 across, each of a shape that says so from a distance: a haunch with the
-/// bone sticking out, a rib cage, and a cut steak with its rim of fat.
+/// bone sticking out, a rib cage, and a cut steak with its rim of fat. Mostly red, which is all
+/// that can be told from far off.
 pub fn meat_meshes() -> Vec<Mesh> {
     let base = of(MEAT);
-    let (lean, dark, fat) = (lin(0.68, 0.20, 0.15), lin(0.36, 0.08, 0.07), lin(0.92, 0.79, 0.62));
+    let (lean, dark, fat) = (lin(0.74, 0.15, 0.12), lin(0.44, 0.07, 0.06), lin(0.90, 0.66, 0.54));
     let bone = lin(0.93, 0.89, 0.77);
     let ball = |detail: u32| Sphere::new(0.5).mesh().ico(detail).unwrap();
     let knob = |at: Vec3, r: f32| {
@@ -499,11 +500,11 @@ pub fn meat_meshes() -> Vec<Mesh> {
         if p.x < cut + 0.004 {
             // The cut face: fat round lean round bone.
             let r = Vec2::new(p.y - 0.13, p.z / 0.9).length();
-            let flesh = lean.lerp(fat, smooth(0.25, 0.29, r));
+            let flesh = lean.lerp(fat, smooth(0.3, 0.33, r));
             return bone.lerp(flesh, smooth(0.06, 0.08, r));
         }
         let skin = dark.lerp(lean, smooth(-0.2, 0.35, p.y));
-        skin.lerp(fat, 0.75 * smooth(0.2, 0.36, p.y + 0.07 * lumps(p * 1.6, 3.0)))
+        skin.lerp(fat, 0.4 * smooth(0.24, 0.4, p.y + 0.07 * lumps(p * 1.6, 3.0)))
     });
     let shank = painted(
         tube(&[Vec3::new(0.3, 0.13, 0.0), Vec3::new(0.7, 0.13, 0.0)], |_| 0.055),
@@ -520,7 +521,7 @@ pub fn meat_meshes() -> Vec<Mesh> {
 
     // Ribs arching over what's left of the flesh, along a backbone.
     let flesh = bent(ball(3), |p| {
-        let q = Vec3::new(p.x * 0.95, p.y * 0.62, p.z * 0.72) * (1.0 + 0.09 * lumps(p, 2.9));
+        let q = Vec3::new(p.x * 0.98, p.y * 0.75, p.z * 0.82) * (1.0 + 0.09 * lumps(p, 2.9));
         q + Vec3::Y * -0.06
     });
     let mut cage = vec![painted(flesh, Transform::IDENTITY, base, |p| {
@@ -537,8 +538,8 @@ pub fn meat_meshes() -> Vec<Mesh> {
                 Vec3::new(x + 0.05 * a, MEAT_FLOOR + 0.1 + tall * a.sin(), -0.4 * a.cos())
             })
             .collect();
-        cage.push(painted(tube(&line, |t| 0.042 * (1.0 - 0.45 * t)), Transform::IDENTITY, base, |_| bone));
-        cage.push(knob(line[10], 0.026));
+        cage.push(painted(tube(&line, |t| 0.034 * (1.0 - 0.4 * t)), Transform::IDENTITY, base, |_| bone));
+        cage.push(knob(line[10], 0.021));
     }
     let spine: Vec<Vec3> = (0..=24).map(|i| Vec3::new(-0.5 + i as f32 / 24.0, -0.09, -0.4)).collect();
     cage.push(painted(tube(&spine, |t| 0.05 + 0.02 * (t * 37.7).cos()), Transform::IDENTITY, base, |_| bone));
@@ -555,7 +556,7 @@ pub fn meat_meshes() -> Vec<Mesh> {
         let eye = Vec2::new(p.x - 0.16, p.z - 0.06).length();
         let vein = (p.x * 17.0 + 2.4 * lumps(p * 1.5, 9.0) + p.z * 9.0).sin();
         let meat = lean.lerp(fat, 0.4 * smooth(0.86, 0.98, vein));
-        let meat = meat.lerp(fat, smooth(0.37, 0.4, r));
+        let meat = meat.lerp(fat, smooth(0.42, 0.45, r));
         bone.lerp(meat, smooth(0.075, 0.095, eye))
     });
     let steak = slab.transformed_by(Transform::from_xyz(0.0, -0.04, 0.0).with_rotation(Quat::from_rotation_z(0.2)));

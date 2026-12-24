@@ -162,10 +162,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let peak = max(max(own.r, own.g), max(own.b, 0.02));
     let deep = mix(own, own * own / peak, 0.65) * 0.08;
     // The rest is lifted a little, so the creature is no darker on the whole and easy to spot.
-    c *= 1.0 + 0.2 * bold;
+    c *= 1.0 + 0.3 * bold;
     c = mix(c, deep, marks * (1.0 - belly) * (1.0 - 0.5 * tip));
     c = mix(c, deep, 0.25 * back * bold);
-    c = mix(c, deep, 0.88 * tip * mix(0.55, 1.0, bold));
+    c = mix(c, deep, 0.72 * tip * mix(0.6, 1.0, bold));
     let light = dot(own, vec3<f32>(0.3, 0.59, 0.11));
     // Paler in proportion to the body, so a dark one (starving, coloured by energy) stays dark.
     c = mix(c, mix(own, vec3<f32>(1.0, 0.94, 0.82) * min(1.6 * light, 0.9), 0.6), belly * 0.85);
@@ -185,8 +185,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         c = mix(c * (1.0 - 0.55 * bruise), vec3<f32>(0.13, 0.006, 0.006), raw * 0.95 * bold * bold);
     }
 
-    // Wet skin is darker and shines.
-    c *= 1.0 - 0.32 * wet;
+    // Wet skin shines, and is only a little darker: they must be easy to spot in the rain too.
+    c *= 1.0 - 0.12 * wet;
     pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.18, wet);
     // Where the skin turns a long way within a pixel, its highlight is spread as wide: a thin one
     // on a distant limb would break into glittering dots.
