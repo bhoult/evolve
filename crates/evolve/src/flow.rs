@@ -166,12 +166,12 @@ fn water_here(t: &Terrain, p: Vec2) -> (f32, Vec2, Vec2) {
     (t.water_at(p.x, p.y), fall, deeper)
 }
 
-/// How fast running water `depth` m deep goes down a surface falling `fall` m per m.
 /// Whether water stands here (a pond or lake, which pools in a hollow) rather than runs.
 fn still(t: &Terrain, p: Vec2) -> bool {
     t.pooled.len() == t.heights.len() && t.sample(&t.pooled, p.x, p.y).1 > 0.02
 }
 
+/// How fast running water `depth` m deep goes down a surface falling `fall` m per m.
 fn stream_speed(depth: f32, fall: f32) -> f32 {
     (depth.max(0.0).powf(2.0 / 3.0) * fall.max(0.0).sqrt() / ROUGHNESS).min(TOP_SPEED)
 }
