@@ -147,8 +147,10 @@ fn wet_rough(rough: f32, wetness: f32, dip: f32) -> f32 {
 /// from any height, and finer from closer by. `soft` is how gradual it is: ROCK_EDGE underfoot.
 fn rock_cover(slope: f32, height01: f32, big: f32, edge: f32, n1: f32, n2: f32, soft: f32) -> f32 {
     let rough = (edge - 0.5) * 0.36 + (n1 - 0.5) * 0.26 + (n2 - 0.5) * 0.1;
+    // (Not on gentle ground, where the odd spot of it looked like a stain.)
+    let steep = slope + rough * smoothstep(0.12, 0.27, slope);
     return clamp(
-        smoothstep(0.33 - soft, 0.33 + soft, slope + rough) + smoothstep(0.84, 0.95, height01 + (big - 0.5) * 0.4 + rough * 0.7),
+        smoothstep(0.33 - soft, 0.33 + soft, steep) + smoothstep(0.84, 0.95, height01 + (big - 0.5) * 0.4 + rough * 0.7),
         0.0, 1.0);
 }
 

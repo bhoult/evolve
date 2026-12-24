@@ -583,8 +583,7 @@ fn update_env(
     // Its direction goes in steps too small to see (a degree at a time, every shadow on the island
     // jumped at once).
     let off = tf.forward().cross(-ldir).length() + if tf.forward().dot(-ldir) < 0.0 { 1.0 } else { 0.0 };
-    let steps = SUN_STEP;
-    if off > steps {
+    if off > SUN_STEP {
         let up = if ldir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         *tf = Transform::default().looking_to(-ldir, up);
     }
