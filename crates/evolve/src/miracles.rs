@@ -1251,14 +1251,27 @@ fn animate(
             Kind::Manna => {
                 let e = envelope(age, 0.3, 1.5, m.kind.length());
                 // Golden flakes drifting down over the spot.
-                for _ in 0..emit(m, 0, 130.0 * (1.0 - age / 2.5).max(0.0)) {
-                    let high = st.range(15.0, 30.0);
+                for _ in 0..emit(m, 0, 170.0 * (1.0 - age / 2.5).max(0.0)) {
+                    let high = st.range(8.0, 26.0);
                     let spark = Spark {
                         pos: st.around(at + Vec3::Y * high, s),
                         vel: Vec3::new(st.range(-0.6, 0.6), -st.range(3.0, 6.0), st.range(-0.6, 0.6)),
                         life: st.range(3.0, 5.0),
-                        size: [0.11, 0.07],
-                        color: embers([4.0, 3.2, 1.6], [3.0, 2.2, 0.9]),
+                        size: [0.17, 0.1],
+                        color: embers([5.0, 3.6, 1.3], [3.6, 2.3, 0.7]),
+                        trail: 0.03,
+                        ..LIGHT
+                    };
+                    st.spark(spark);
+                }
+                // And glints rising where the food has come up.
+                for _ in 0..emit(m, 1, 60.0 * e) {
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * 0.2, s),
+                        vel: Vec3::Y * st.range(0.4, 1.4),
+                        life: st.range(0.6, 1.4),
+                        size: [0.13, 0.03],
+                        color: embers([5.0, 3.8, 1.5], [3.0, 2.0, 0.6]),
                         ..LIGHT
                     };
                     st.spark(spark);
@@ -1655,7 +1668,7 @@ fn animate(
     // Springs gush and froth where they rise (past a dozen, they share the bubbles, each at random).
     let t = &snap.terrain;
     let n = t.springs.len();
-    st.spring_owed += 60.0 * n.min(12) as f32 * dt;
+    st.spring_owed += 110.0 * n.min(12) as f32 * dt;
     let bubbles = st.spring_owed.floor();
     st.spring_owed -= bubbles;
     for _ in 0..bubbles as usize {
@@ -1666,11 +1679,11 @@ fn animate(
         let at = |v: usize| (v as f32 / (t.res - 1) as f32 - 0.5) * t.size;
         let (x, z) = (at(j), at(i));
         let surface = t.height_at(x, z) + t.water_at(x, z);
-        let froth = st.rand() < 0.3;
-        let pos = st.around(Vec3::new(x, surface + 0.05, z), if froth { 1.1 } else { 0.25 });
+        let froth = st.rand() < 0.2;
+        let pos = st.around(Vec3::new(x, surface + 0.05, z), if froth { 0.9 } else { 0.18 });
         let vel = if froth { Vec3::ZERO } else { st.outward() * st.range(0.1, 1.1) + Vec3::Y * st.range(2.5, 4.8) };
         let life = if froth { st.range(0.7, 1.3) } else { st.range(0.6, 0.95) };
-        let (size, alpha) = if froth { ([0.4, 0.8], 0.6) } else { ([0.2, 0.13], 0.95) };
+        let (size, alpha) = if froth { ([0.2, 0.5], 0.4) } else { ([0.07, 0.05], 0.9) };
         let spark = Spark {
             pos,
             vel,
@@ -1679,6 +1692,7 @@ fn animate(
             life,
             size,
             color: [Vec4::new(0.9, 0.95, 1.0, alpha), Vec4::new(0.85, 0.92, 1.0, 0.0)],
+            trail: if froth { 0.0 } else { 0.05 },
             ..DROP
         };
         st.spark(spark);
@@ -1798,8 +1812,8 @@ fn draw(
         let c = totem_color(kind);
         let age = now - born;
         let grown = 1.0 - (1.0 - (age / 1.6).min(1.0)).powi(3);
-        let wide = (0.0022 * pos.distance(cam_pos)).max(0.35);
-        let beat = 0.45 + 0.12 * (now * 1.6).sin();
+        let wide = (0.0022 * pos.distance(cam_pos)).max(0.28);
+        let beat = 0.34 + 0.1 * (now * 1.6).sin();
         buf.ring(pos, evolve_sim::acts::TOTEM_REACH * grown, wide, (c * 1.3).extend(beat), 0.0, &ground_at);
         let head = pos + Vec3::Y * (HEAD - sunk(age));
         buf.sprite(Look::Glow, head, 1.7, 1.7, (c * 0.9).extend(0.5), 0.5, 0.0, 0.0, Vec3::ZERO);
@@ -1851,7 +1865,14 @@ fn draw(
                 buf.ring(m.at, r.max(m.size), 3.0 + 0.2 * r, Vec4::new(0.55, 0.47, 0.37, 0.75 * a), 1.0, &ground_at);
                 (0.0, 0.0, Vec3::ZERO, 0.0)
             }
-            Kind::Manna => (envelope(age, 0.3, 1.5, m.kind.length()) * 0.4, 0.0, Vec3::new(2.4, 1.9, 0.9), 120.0),
+            Kind::Manna => {
+                let e = envelope(age, 0.3, 1.5, m.kind.length());
+                let (r, a) = spread(1.8, m.size + 3.0);
+                buf.ring(foot + Vec3::Y * m.size, r, 1.4 + 0.2 * r, Vec4::new(2.4, 1.6, 0.5, 0.7 * a), 0.0, &ground_at);
+                // A pool of light over the spot.
+                buf.ring(foot + Vec3::Y * m.size, m.size * 0.55, m.size * 0.8, Vec4::new(1.6, 1.1, 0.4, 0.3 * e), 0.0, &ground_at);
+                (e * 0.85, 0.0, Vec3::new(2.4, 1.7, 0.6), 120.0)
+            }
             // The flash of the impact, a moment wide, and its shock racing out over the ground.
             Kind::Impact => {
                 let flash = (-age / 0.11).exp();
@@ -1860,7 +1881,7 @@ fn draw(
                     buf.sprite(Look::Glow, m.at + Vec3::Y * 2.0, wide, wide, Vec4::new(10.0, 8.0, 5.0, flash), 0.5, 0.0, 0.0, Vec3::ZERO);
                 }
                 let (r, a) = spread(0.8, m.size * 1.7);
-                buf.ring(m.at, r, 2.5 + 0.18 * r, Vec4::new(1.5, 1.15, 0.8, 0.7 * a), 0.35, &ground_at);
+                buf.ring(m.at, r, 2.5 + 0.18 * r, Vec4::new(1.0, 0.8, 0.58, 0.7 * a), 0.7, &ground_at);
                 let burn = ((m.kind.length() - 1.8 - age) / (m.kind.length() - 2.3)).clamp(0.0, 1.0).sqrt();
                 let c = evolve_sim::acts::CRATER * 1.8;
                 buf.sprite(Look::Glow, m.at + Vec3::Y, c, c, Vec4::new(2.2, 0.7, 0.12, 0.45 * burn * flicker(age)), 0.5, 0.0, 0.0, Vec3::ZERO);
@@ -1874,7 +1895,7 @@ fn draw(
         if shaft > 0.0 {
             // Widening and fading on its way up. (Manna's size is the spread of its food; its shaft
             // is narrower.)
-            let w = if m.kind == Kind::Manna { 2.5 } else { m.size * 1.6 + 0.8 };
+            let w = if m.kind == Kind::Manna { 3.2 } else { m.size * 1.6 + 0.8 };
             buf.ribbon(foot, foot + Vec3::Y * height, [w, w * 2.5], 0.011, color.extend(shaft), now * 0.25);
         }
     }
@@ -1934,7 +1955,7 @@ fn draw(
                         // Bright for most of its life, then gone.
                         let c = p.color[0].lerp(p.color[1], u * u);
                         if p.trail > 0.0 {
-                            buf.streak(p.pos, p.vel * p.trail, size, c);
+                            buf.streak(p.look, p.pos, p.vel * p.trail, size, c);
                         } else {
                             buf.sprite(p.look, p.pos, size, size, c, p.seed, u, 0.0, Vec3::ZERO);
                         }
@@ -2016,13 +2037,13 @@ impl Buf {
         self.plane(look, c, self.right * half, self.up * tall, color, seed, u, heat, glow);
     }
 
-    /// A spark drawn out along the way it flies.
-    fn streak(&mut self, c: Vec3, way: Vec3, half: f32, color: Vec4) {
+    /// A spark or a drop drawn out along the way it flies.
+    fn streak(&mut self, look: Look, c: Vec3, way: Vec3, half: f32, color: Vec4) {
         let way = way - self.ahead * way.dot(self.ahead);
         let long = way.length();
         let y = if long > 1e-3 { way / long } else { self.up };
         let x = self.ahead.cross(y);
-        self.plane(Look::Glow, c, x * half, y * (half + long), color, 0.5, 0.0, 0.0, Vec3::ZERO);
+        self.plane(look, c, x * half, y * (half + long), color, 0.5, 0.0, 0.0, Vec3::ZERO);
     }
 
     /// A shaft of light between two points, `wide` (half) at its ends, brightest at the first and

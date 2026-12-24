@@ -169,14 +169,15 @@ fn wave(in: VertexOutput) -> vec4<f32> {
     let crest = smoothstep(-9.0, -0.5, q) * (1.0 - smoothstep(0.2, 3.6, q));
     let face = smoothstep(0.0, 1.0, q) * 0.24;
     let trail = exp(q / 26.0) * step(q, 0.0) * 0.2;
-    let churn = (1.0 - smoothstep(0.3, 1.6, thick)) * 0.36;
+    // (Not where the flood itself peters out, which would draw a line of foam far behind it.)
+    let churn = (1.0 - smoothstep(0.3, 1.6, thick)) * 0.36 * smoothstep(-62.0, -38.0, q);
     let lace = mix(0.6, 1.0 - abs(a - b) * 2.6, rough);
     let foam = smoothstep(0.52, 1.1, lace * 0.42 + c * 0.2 + max(max(crest * 0.55, face), max(trail, churn)));
     let white = (env.ambient.rgb * 1.5 + env.sun_color.rgb * max(env.sun.y, 0.0) * 0.55
         + env.moon_color.rgb * max(env.moon.y, 0.0) * 0.5) * (0.72 + 0.3 * a);
     var col = mix(mix(albedo * incoming, refl, F), white, foam);
     // Behind, the flood thins out over the ground it covers; far to its sides the wave sinks away.
-    let ends = 1.0 - smoothstep(150.0, 208.0, abs(along));
+    let ends = 1.0 - smoothstep(125.0, 208.0, abs(along));
     let alpha = film * mix(0.93 * smoothstep(-78.0, -30.0, q) , 1.0, foam * smoothstep(-78.0, -50.0, q)) * ends;
     col = mix(col, in.fog.rgb, in.fog.w);
     return vec4<f32>(col * alpha, alpha);

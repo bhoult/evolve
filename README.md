@@ -180,8 +180,9 @@ first) and the time of day, with a small dial of where the sun or the moon stand
   it, trailing dust, and more dust races out from under it. A hill 9 m across rises where it lands,
   standing out of the sea if it fell into it, so it adds to the island. It crushes what it lands on
   and throws what's near.
-- *Manna*: click a spot and food falls from heaven: sixteen full-grown plants in a ring 6 m
-  across, under a soft shaft of golden light and drifting golden flakes, to a choir.
+- *Manna*: click a spot and food falls from heaven: sixteen full-grown plants
+  scattered over a circle 12 m across, under a soft shaft of golden light, with golden flakes
+  drifting down and a ring of light opening over the ground, to a choir.
 - *Tsunami*: click a shore and a great wave rolls in from the open sea beyond it, toward the
   island's middle, at 12 m/s: about 7 m high at sea, it builds over the first seconds and is spent
   by the end of its 24. Its water stands up to the crest's height over the ground it reaches
