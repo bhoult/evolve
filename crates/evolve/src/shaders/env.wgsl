@@ -194,13 +194,15 @@ fn cloud_density(p: vec2<f32>, octaves: i32) -> f32 {
 
 /// Fraction of direct light reaching a world point through the clouds.
 fn cloud_shadow(p: vec3<f32>) -> f32 {
-    if (env.misc.x < 0.5 || env.light.y < 0.05) {
+    // A light near the horizon would reach the clouds from too far off: their shadows fade out first.
+    let high = smoothstep(0.05, 0.14, env.light.y);
+    if (env.misc.x < 0.5 || high <= 0.0) {
         return 1.0;
     }
     let l = env.light.xyz;
     let q = p.xz + l.xz / l.y * (CLOUD_Y - p.y);
     let d = cloud_density(q, 3);
-    return 1.0 - d * 0.75 * (1.0 - 0.6 * env.weather.x);
+    return 1.0 - d * 0.75 * (1.0 - 0.6 * env.weather.x) * high;
 }
 
 fn rotate_axis(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
@@ -209,16 +211,17 @@ fn rotate_axis(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
     return v * c + cross(axis, v) * s + axis * dot(axis, v) * (1.0 - c);
 }
 
-fn stars(dir: vec3<f32>) -> vec3<f32> {
+fn stars(dir: vec3<f32>, points: bool) -> vec3<f32> {
     let d = rotate_axis(dir, env.stars.xyz, -env.stars.w);
-    let scale = 180.0;
+    // Coarse enough that a star's soft disc spans a few pixels: smaller ones twinkle as the view turns.
+    let scale = 130.0;
     let p = d * scale;
     let cell = vec3<i32>(floor(p));
     let r = hash3i(cell);
     let center = vec3<f32>(cell) + 0.25 + 0.5 * r;
     let dist = length(p - center);
-    let bright = select(0.0, pow(r.x, 4.0), r.y > 0.85);
-    let star = bright * (1.0 - smoothstep(0.0, 0.2, dist));
+    let bright = select(0.0, pow(r.x, 7.0), r.y > 0.80 && points);
+    let star = bright * (1.0 - smoothstep(0.0, 0.25, dist));
     let tint = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(1.0, 0.9, 0.75), r.z);
     // A faint band of milky way.
     let across = dot(d, normalize(vec3<f32>(0.3, 0.2, 0.93))) * 4.0;
@@ -239,10 +242,12 @@ fn sky_clear(dir: vec3<f32>, disks: bool) -> vec3<f32> {
     // Glow around the sun, broad near the horizon like the fog's.
     col += env.fog_sun.rgb * pow(max(dot(dir, env.light.xyz), 0.0), env.fog_sun.w) * (0.35 + 0.65 * h);
     col += env.sun_color.rgb * (0.025 * pow(max(cs, 0.0), 64.0) + 0.12 * pow(max(cs, 0.0), 900.0));
-    col += dusk_glow(dir) * exp(-6.0 * up);
+    // It hugs the horizon once the sun is down.
+    col += dusk_glow(dir) * exp(-mix(12.0, 6.0, smoothstep(-0.13, 0.03, env.sun.y)) * up);
     let night = env.moon_color.w;
     if (night > 0.01) {
-        col += stars(dir) * night * smoothstep(0.0, 0.15, dir.y);
+        // No single stars in reflections: on moving water they'd be stray sparks.
+        col += stars(dir, disks) * night * smoothstep(0.0, 0.15, dir.y);
     }
     if (disks) {
         // A low sun stays orange instead of washing out to white.
@@ -258,10 +263,12 @@ fn sky_clear(dir: vec3<f32>, disks: bool) -> vec3<f32> {
             let uv = vec2<f32>(dot(dir, t), dot(dir, b)) * 1200.0;
             let maria = 0.75 + 0.25 * fbm(uv * 0.12, 3);
             let disk = smoothstep(moon_r, moon_r + 0.00006, cm);
-            col += vec3<f32>(1.0, 0.97, 0.9) * 1.4 * maria * disk * env.moon.w;
+            col += vec3<f32>(1.0, 0.97, 0.9) * 2.6 * maria * disk * env.moon.w;
             col += env.moon_color.rgb * 0.05 * pow(max(cm, 0.0), 2500.0) * env.moon.w;
         }
-        col += env.moon_color.rgb * 0.02 * pow(max(cm, 0.0), 150.0) * env.moon.w;
+        // The moon's glow in the damp air: a close halo and a wide faint one.
+        let near_moon = max(cm, 0.0);
+        col += env.moon_color.rgb * (0.03 * pow(near_moon, 150.0) + 0.018 * pow(near_moon, 18.0)) * env.moon.w;
     }
     return col;
 }
@@ -345,14 +352,17 @@ fn clouds(origin: vec3<f32>, dir: vec3<f32>, octaves: i32, lit: bool) -> vec4<f3
     let silver = (pow(cs, 10.0) * through * 0.1 + pow(cs, 60.0) * (1.0 - 0.7 * solid) * 0.12) * (1.0 - 0.4 * warm);
     var col = env.sun_color.rgb * (0.02 + mix(0.20, 0.085, warm) * light + silver);
     let cm = max(dot(dir, env.moon.xyz), 0.0);
-    col += env.moon_color.rgb * (0.01 + 0.06 * by_day + 0.12 * pow(cm, 40.0) * through);
-    col += (env.ambient.rgb * 0.75 + env.zenith.rgb * 0.35) * (0.6 + 0.5 * top) * mix(1.0, 0.62, storm);
+    col += env.moon_color.rgb * (0.01 + 0.06 * by_day + pow(cm, 60.0) * (0.10 + 0.2 * through) + 0.5 * pow(cm, 900.0));
+    col += (env.ambient.rgb * 0.75 + env.zenith.rgb * 0.35) * (0.6 + 0.5 * top) * mix(1.0, 0.45, storm);
     col *= base;
     // Lightning lights the clouds from inside.
     let flash = env.ambient.w;
     if (flash > 0.0) {
         let fd = max(dot(dir, env.flash_dir.xyz), 0.0);
-        col += vec3<f32>(0.75, 0.8, 1.0) * flash * (0.6 + 4.0 * pow(fd, 6.0)) * solid;
+        // Strongest around the bolt, and through the thin parts more than the thick ones, so the
+        // deck's shapes stand out for a moment.
+        let glow = 0.25 + 1.6 * pow(fd, 5.0) + 4.0 * pow(fd, 30.0);
+        col += vec3<f32>(0.72, 0.78, 1.0) * flash * glow * mix(1.3, 0.35, smoothstep(0.35, 0.75, first)) * solid;
     }
     col = mix(col, fog_color(dir), haze);
     let d = solid * (1.0 - 0.85 * smoothstep(0.6, 1.0, haze));
@@ -370,7 +380,7 @@ fn sky_over(clear: vec3<f32>, origin: vec3<f32>, dir: vec3<f32>, octaves: i32, l
     let c = clouds(origin, dir, octaves, lit);
     col = col * (1.0 - c.a) + c.rgb;
     let flash = env.ambient.w;
-    col += vec3<f32>(0.5, 0.55, 0.7) * flash * 0.25;
+    col += vec3<f32>(0.5, 0.55, 0.7) * flash * 0.1;
     // Below the horizon the sky is fog.
     let below = smoothstep(0.0, -0.03, dir.y);
     return mix(col, fog_color(dir), below);
