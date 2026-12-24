@@ -1846,7 +1846,7 @@ fn dusty(t: &Terrain, sea: f32, x: f32, z: f32) -> f32 {
     }
     let beach = 1.0 - ((over - 0.6) / 1.2).clamp(0.0, 1.0);
     let wet = t.moisture.get(k).copied().unwrap_or(0.0);
-    (0.3 + 0.7 * t.worn(k).max(beach)) * (1.0 - ((wet - 0.5) / 0.35).clamp(0.0, 1.0))
+    (0.2 + 0.8 * t.worn(k).max(beach)) * (1.0 - ((wet - 0.5) / 0.35).clamp(0.0, 1.0))
 }
 
 /// The lowest point of a part.
@@ -2071,7 +2071,7 @@ fn draw(
                 let (r, a) = spread(1.8, m.size + 3.0);
                 buf.ring(foot + Vec3::Y * m.size, r, 1.4 + 0.2 * r, Vec4::new(2.4, 1.6, 0.5, 0.7 * a), 0.0, &ground_at);
                 // A pool of light over the spot.
-                buf.ring(foot + Vec3::Y * m.size, m.size * 0.55, m.size * 0.8, Vec4::new(1.6, 1.1, 0.4, 0.3 * e), 0.0, &ground_at);
+                buf.ring(foot + Vec3::Y * m.size, m.size * 0.7, m.size * 0.7, Vec4::new(1.6, 1.1, 0.4, 0.3 * e), -1.0, &ground_at);
                 (e * 0.85, 0.0, Vec3::new(2.4, 1.7, 0.6), 120.0)
             }
             // The flash of the impact, a moment wide, and its shock racing out over the ground.
@@ -2261,7 +2261,7 @@ impl Buf {
             // A little soft at the very start.
             let c = color.truncate().extend(color.w * (1.0 - f).powf(1.5) * (f * 12.0).clamp(0.35, 1.0));
             for x in [-1.0, 1.0] {
-                self.vertex(p + side * x, c, [x, f], [Look::Shaft as i32 as f32 + 0.5, clock, 0.0, w], Vec3::ZERO);
+                self.vertex(p + side * x, c, [x, f], [Look::Shaft as i32 as f32 + 0.5, clock, 1.0, w], Vec3::ZERO);
             }
         }
         self.grid(start, ROWS + 1, 2);
@@ -2284,6 +2284,7 @@ impl Buf {
 
     /// A ring lying over the ground around `at`, its front `r` out and `wide` across. `dust` is how
     /// much of it is dust (the rest is light).
+    /// Below zero, it is a pool of light instead, filled in from the middle to `r + wide`.
     fn ring(&mut self, at: Vec3, r: f32, wide: f32, color: Vec4, dust: f32, ground: &dyn Fn(f32, f32) -> f32) {
         if color.w < 0.004 {
             return;

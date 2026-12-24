@@ -205,9 +205,17 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let edge = (1.0 - x2) * (1.0 - x2);
         let rays = 0.45 + 1.1 * tex(vec2<f32>(uv.x * 0.16 + seed + u * 0.05, uv.y * 0.05 + u * 0.1));
         light = in.color.rgb * a * edge * (exp(-x2 * 4.0) * rays + 0.4 * exp(-x2 * 30.0));
+        // One that stands on the ground melts into it, rather than ending in a straight line.
+        light *= mix(1.0, smoothstep(-0.1, clamp(in.more.w * 0.9, 0.4, 2.5), in.over), in.more.z);
         return vec4<f32>(ungrade(light) * (1.0 - 0.6 * in.fog.w), 0.0);
     }
     if (in.look == RING) {
+        // A pool of light: a filled round, fading outward.
+        if (in.more.z < 0.0) {
+            let out = 0.5 + 0.5 * uv.x;
+            let soft = 1.0 - out * out;
+            return vec4<f32>(ungrade(in.color.rgb) * a * soft * soft, 0.0);
+        }
         // Sharp in front, trailing off behind it, and broken along its way round.
         let x = uv.x - 0.55;
         let front = exp(-x * x * select(7.0, 60.0, x > 0.0)) * smoothstep(-1.0, -0.4, uv.x);
