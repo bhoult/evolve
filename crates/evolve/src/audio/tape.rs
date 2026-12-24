@@ -3,8 +3,9 @@
 //! It isn't taken from the speakers: a synth of its own is told everything the speakers' synth is
 //! told, with the time each thing came, and works the sound out on a thread of the recording's
 //! own. So the audio callback has nothing to do with it, it needs no device, and it keeps to the
-//! video's clock whatever a device's does. Nor does it listen to the volume or the mute, which are about
-//! the room the player sits in: a video can be turned down later, but silence can't be turned up.
+//! video's clock whatever a device's does. Nor does it listen to the volume or the mute, which
+//! are about the room the player sits in: a video can be turned down later, but silence can't be
+//! turned up.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;

@@ -389,18 +389,23 @@ impl Callers {
 /// How much thudding there is. Creatures are heavy and clumsy: in an ordinary crowd dozens of
 /// limbs a second slam into the ground, and all at full strength they're a wall of drums that
 /// nothing else is heard through. As an ear does, this gets used to it: the more there are, the
-/// less those no louder than usual count, while a real fall still lands.
+/// less those no louder than usual count, while a real fall still lands. And a fall is one sound,
+/// though every part of the body reports it.
 #[derive(Default)]
 struct Thuds {
     /// How many there were lately.
     often: f32,
     /// How loud they usually are.
     usual: f32,
+    /// How loud the last is still sounding.
+    ringing: f32,
 }
 
 impl Thuds {
-    /// How long one is remembered, seconds.
-    const MEMORY: f32 = 2.0;
+    fn pass(&mut self, seconds: f32) {
+        self.often *= (-seconds / 2.0).exp();
+        self.ringing *= (-seconds / 0.15).exp();
+    }
 
     /// How loud one of loudness `gain` is to be.
     fn weigh(&mut self, gain: f32) -> f32 {
@@ -408,7 +413,9 @@ impl Thuds {
         let stands_out = (0.25 * gain / self.usual.max(0.01)).clamp(0.15, 1.0);
         self.often += 1.0;
         self.usual += (gain - self.usual) * 0.1;
-        gain * (1.0 - common * (1.0 - stands_out))
+        let (own, ringing) = (gain * gain, self.ringing * self.ringing);
+        self.ringing = self.ringing.max(gain);
+        gain * (1.0 - common * (1.0 - stands_out)) * own / (own + ringing).max(1e-9)
     }
 }
 
@@ -609,7 +616,7 @@ fn feed_audio(
         send(Sfx::Totem, distance_gain(at.distance(pos)).max(0.4), (at - pos).normalize_or_zero().dot(right), at.distance(pos), pitch);
     }
     st.totems = snap.totems.len();
-    st.thuds.often *= (-time.delta_secs() / Thuds::MEMORY).exp();
+    st.thuds.pass(time.delta_secs());
     for h in snap.highlights.iter() {
         if h.seq <= st.last_seq {
             continue;
@@ -682,11 +689,14 @@ mod tests {
         let mut thuds = Thuds::default();
         assert_eq!(thuds.weigh(0.3), 0.3, "one alone is itself");
         for _ in 0..200 {
-            thuds.often *= (-0.05 / Thuds::MEMORY).exp();
+            thuds.pass(0.05);
             thuds.weigh(0.2);
         }
         let (usual, fall) = (thuds.weigh(0.2) / 0.2, thuds.weigh(0.9) / 0.9);
-        assert!(usual < 0.4 && fall > 0.95, "one of many keeps {usual} of itself, a fall {fall}");
+        assert!(usual < 0.4 && fall > 0.9, "one of many keeps {usual} of itself, a fall {fall}");
+        // The rest of the body, landing with it.
+        let rest = thuds.weigh(0.9) / 0.9;
+        assert!(rest < 0.6, "the rest of the fall keeps {rest} of itself");
     }
 
     #[test]

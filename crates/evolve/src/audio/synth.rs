@@ -56,7 +56,7 @@ impl Sfx {
             Sfx::Bubbles => 0.425,
             Sfx::Thunder { near: true } => 1.492,
             Sfx::Thunder { near: false } => 1.388,
-            Sfx::Impact => 3.7,
+            Sfx::Impact => 2.41,
             Sfx::Call => 0.636,
             Sfx::Blessing => 0.618,
             Sfx::Ascend => 0.792,
@@ -105,8 +105,9 @@ pub struct SoundEvent {
     pub pitch: f32,
     /// A caller's voice genes (see `Traits::voice`); unused by other sounds.
     pub voice: [f32; 4],
-    /// How big a caller is, for the hollows of its head and throat (1: an ordinary creature); how hard an
-    /// impact is (1: a creature landing from the sky, a tenth: a footfall). Unused by the rest.
+    /// How big a caller is, for the hollows of its head and throat (1: an ordinary creature); how
+    /// hard an impact is (1: a creature landing from the sky, a tenth: a footfall). Unused by the
+    /// rest.
     pub size: f32,
 }
 
@@ -2299,7 +2300,7 @@ mod tests {
         for (sfx, target) in [
             (Sfx::Thunder { near: true }, -12.0),
             (Sfx::Thunder { near: false }, -18.0),
-            (Sfx::Impact, -15.5),
+            (Sfx::Impact, -19.0),
             (Sfx::Kill, -16.0),
             (Sfx::Bite, -16.5),
             (Sfx::Splash, -20.0),

@@ -481,7 +481,9 @@ impl Ffmpeg {
                 .args(["-ar", &Soundtrack::RATE.to_string(), "-ac", "2"])
                 .arg("-i")
                 .arg(format!("unix:{}", s.path.display()))
-                .args(["-c:a", "aac", "-b:a", "192k"]);
+                // The sound is ahead of the pictures, which take a moment to come back from the
+                // graphics card: it's cut where they end.
+                .args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
         }
         let child = ffmpeg
             // yuv420p needs even sizes.
