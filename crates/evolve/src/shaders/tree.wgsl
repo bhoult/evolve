@@ -43,11 +43,13 @@ fn swayed(model: mat4x4<f32>, position: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
     let t = env.misc.w;
     let phase = r.x * 40.0 + dot(root.xz, dir) * 0.35;
     let gust = 0.55 + 0.3 * sin(t * (1.1 + 0.3 * r.y) - phase) + 0.15 * sin(t * 3.3 + phase * 1.7);
-    let bend = h * h * scale * (0.01 + 0.011 * speed) * gust * env.misc.y;
+    // A toppled tree lies still.
+    let upright = clamp(model[1].y / scale, 0.0, 1.0);
+    let bend = upright * h * h * scale * (0.01 + 0.011 * speed) * gust * env.misc.y;
     wp.x += dir.x * bend;
     wp.z += dir.y * bend;
     // Leaves flutter.
-    let flutter = sin(t * 7.0 + position.x * 9.0 + position.z * 7.0 + phase) * 0.004 * speed * h * scale * env.misc.y;
+    let flutter = sin(t * 7.0 + position.x * 9.0 + position.z * 7.0 + phase) * 0.004 * speed * h * scale * env.misc.y * upright;
     wp.y += flutter;
     return wp;
 }
