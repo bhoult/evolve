@@ -103,6 +103,25 @@ fn daylight(n: vec3<f32>, open: f32) -> vec3<f32> {
         + vec3<f32>(0.75, 0.8, 1.0) * env.ambient.w * 0.5;
 }
 
+/// Whether the land hides this point where it is cut off at the edge of the map: no ground is
+/// drawn on that side (water.wgsl paints it on the sea), so nothing else would hide it.
+fn behind_cut(p: vec3<f32>) -> bool {
+    let eye = view.world_position;
+    let half = env.world.y * 0.5 - 0.01;
+    let to = p - eye;
+    let along = select(to.xz, vec2<f32>(1e-6), abs(to.xz) < vec2<f32>(1e-6));
+    let a = (vec2<f32>(-half) - eye.xz) / along;
+    let b = (vec2<f32>(half) - eye.xz) / along;
+    let near = min(a, b);
+    let far = max(a, b);
+    let enter = max(near.x, near.y);
+    if (enter <= 0.0 || enter >= 1.0 || enter >= min(far.x, far.y)) {
+        return false;
+    }
+    let q = eye + to * enter;
+    return terrain_height(clamp(q.xz, vec2<f32>(-half), vec2<f32>(half))) > q.y;
+}
+
 fn wave(in: VertexOutput) -> vec4<f32> {
     let t = env.misc.w;
     let along = in.uv.x;
@@ -111,7 +130,7 @@ fn wave(in: VertexOutput) -> vec4<f32> {
     let ground = max(terrain_height(in.world.xz), env.world.x);
     let thick = in.world.y - ground;
     let film = smoothstep(0.0, 0.25, thick);
-    if (film <= 0.0) {
+    if (film <= 0.0 || behind_cut(in.world)) {
         return vec4<f32>(0.0);
     }
     let to_cam = view.world_position - in.world;

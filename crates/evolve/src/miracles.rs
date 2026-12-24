@@ -763,16 +763,20 @@ fn scripted(
     snap: Res<Snap>,
     link: Res<crate::SimLink>,
     mut tools: ResMut<ToolState>,
+    cam: Res<OrbitCam>,
     mut done: Local<bool>,
 ) {
     let Some((kind, lead)) = &args.miracle else {
         return;
     };
-    // (Late, if a slow machine has nothing selected yet.)
     if *done || frames.0 + lead < args.frames {
         return;
     }
-    let Some(id) = snap.0.selected.as_ref().map(|c| c.id) else {
+    // Whatever is nearest the middle of the view, if the one selected has died meanwhile (late, if
+    // a slow machine has no creatures yet).
+    let off = |c: &evolve_sim::snapshot::CreatureView| c.parts.first().map_or(f32::MAX, |p| Vec3::from_array(p.pos).distance(cam.focus));
+    let nearest = || snap.0.creatures.iter().min_by(|a, b| off(a).total_cmp(&off(b))).map(|c| c.id);
+    let Some(id) = snap.0.selected.as_ref().map(|c| c.id).or_else(nearest) else {
         return;
     };
     *done = true;
