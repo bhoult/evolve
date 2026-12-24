@@ -504,8 +504,6 @@ impl Plant {
     /// The dark, lumpy inside of a crown, that shows between its leaves. `detail` is how finely
     /// the balls are split. Faces buried in another ball are left out.
     fn core(&mut self, crown: &[Ball], detail: u32, color: Vec3, rng: &mut Rng) {
-        // With fewer leaves over it, from far off, more of it shows: it is less dark.
-        let color = if detail == 0 { color * 1.5 } else { color };
         for (i, &(c, r)) in crown.iter().enumerate() {
             let ball = Sphere::new(1.0).mesh().ico(detail).expect("few enough faces");
             let Some(VertexAttributeValues::Float32x3(ds)) = ball.attribute(Mesh::ATTRIBUTE_POSITION) else {
@@ -807,7 +805,9 @@ fn broadleaf(variant: usize, detail: Detail) -> Mesh {
         let knee = fork.lerp(to, 0.5) + Vec3::Y * -0.015;
         plant.limb(&[(fork - Vec3::Y * 0.02, 0.017), (knee, 0.013), (to, 0.006)], if detail == Detail::Far { 3 } else { 5 }, bark, &crown, &mut Rng(260 + k as u64));
     }
-    plant.core(&crown, (detail != Detail::Far) as u32, green, &mut Rng(270 + variant as u64));
+    // With fewer leaves over it, from far off, more of the inside shows: it is less dark.
+    let (fine, inside) = if detail == Detail::Far { (0, green * 1.5) } else { (1, green) };
+    plant.core(&crown, fine, inside, &mut Rng(270 + variant as u64));
     plant.leaves(&crown, 420, Vec2::new(0.080, 0.058), -0.35, green, detail, &mut rng);
     plant.finish(0.324)
 }
@@ -835,7 +835,9 @@ fn poplar(variant: usize, detail: Detail) -> Mesh {
         (Vec3::new(0.0, 0.05, 0.0), 0.012),
     ];
     plant.trunk(&trunk, detail, lin([0.56, 0.50, 0.41]), &crown, &mut Rng(350 + variant as u64));
-    plant.core(&crown, (detail != Detail::Far) as u32, green, &mut Rng(370 + variant as u64));
+    // With fewer leaves over it, from far off, more of the inside shows: it is less dark.
+    let (fine, inside) = if detail == Detail::Far { (0, green * 1.5) } else { (1, green) };
+    plant.core(&crown, fine, inside, &mut Rng(370 + variant as u64));
     plant.leaves(&crown, 320, Vec2::new(0.070, 0.043), 1.1, green, detail, &mut rng);
     plant.finish(0.18)
 }
