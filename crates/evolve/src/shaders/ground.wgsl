@@ -2,10 +2,29 @@
 // on it (grass.wgsl), so the blades are the color of the meadow they grow from.
 #define_import_path evolve::ground
 
-#import evolve::env::{env, vnoise, hash_u}
+#import evolve::env::{env, vnoise, hash_u, grad2}
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
     return pow(c, vec3<f32>(2.2));
+}
+
+/// The slope of `gnoise` (d/dx, d/dy), for the price of one look at the noise.
+fn gnoise_slope(p: vec2<f32>) -> vec2<f32> {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    let ga = grad2(i);
+    let gb = grad2(i + vec2<i32>(1, 0));
+    let gc = grad2(i + vec2<i32>(0, 1));
+    let gd = grad2(i + vec2<i32>(1, 1));
+    let a = dot(ga, f);
+    let b = dot(gb, f - vec2<f32>(1.0, 0.0));
+    let c = dot(gc, f - vec2<f32>(0.0, 1.0));
+    let d = dot(gd, f - vec2<f32>(1.0, 1.0));
+    let k = a - b - c + d;
+    let turned = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd);
+    return 0.75 * (turned + du * (vec2<f32>(b - a, c - a) + k * u.yx));
 }
 
 /// Three random numbers for a cell of a grid. One hash cut in three: 10 bits each is plenty here.
@@ -57,22 +76,42 @@ fn tussock_shade(tuft: vec4<f32>) -> f32 {
 }
 
 /// Meadow color at a spot: straw where the soil is poor through fresh green to deep green where
-/// it's rich, in patches of different grasses with visible edges. `big` and `n1` are the
-/// terrain's broad and meter-sized noise.
+/// it's rich, in soft patches of different grasses. Mostly the soil decides: with much noise in it,
+/// or greens and straw far apart, a meadow looks like camouflage from above. Muted, so that
+/// creatures stand out. `big` and `n1` are the terrain's broad and meter-sized noise.
 fn meadow(xz: vec2<f32>, fertility: f32, big: f32, n1: f32) -> vec3<f32> {
-    let straw = tone(vec3<f32>(0.59, 0.56, 0.30));
-    let fresh = tone(vec3<f32>(0.42, 0.50, 0.19));
-    let lush = tone(vec3<f32>(0.25, 0.43, 0.14));
-    let deep = tone(vec3<f32>(0.16, 0.31, 0.11));
+    let straw = tone(vec3<f32>(0.54, 0.51, 0.31));
+    let fresh = tone(vec3<f32>(0.40, 0.47, 0.22));
+    let lush = tone(vec3<f32>(0.31, 0.42, 0.20));
+    let deep = tone(vec3<f32>(0.22, 0.33, 0.17));
     // Patches a few meters across, their edges frayed by the finer noise.
     let patches = vnoise(xz * 0.17 + 41.0) + (n1 - 0.5) * 0.35;
-    let l = clamp(fertility * 1.1 + (big - 0.5) * 1.0 + (n1 - 0.5) * 0.35 + (patches - 0.5) * 0.3, 0.0, 1.0);
-    var c = mix(straw, fresh, smoothstep(0.05, 0.42, l));
+    let l = clamp(fertility * 1.1 + (big - 0.5) * 0.6 + (n1 - 0.5) * 0.15 + (patches - 0.5) * 0.2, 0.0, 1.0);
+    var c = mix(straw, fresh, smoothstep(0.0, 0.5, l));
     c = mix(c, lush, smoothstep(0.38, 0.8, l));
     // Darker, bluer grass (sedge, clover) in patches of its own, and drier stands in others.
-    c = mix(c, deep, smoothstep(0.56, 0.66, patches) * (0.12 + 0.38 * l));
-    c = mix(c, straw, (1.0 - smoothstep(0.26, 0.36, patches)) * 0.28 * (1.0 - 0.6 * l));
+    c = mix(c, deep, smoothstep(0.52, 0.74, patches) * (0.1 + 0.35 * l));
+    c = mix(c, straw, (1.0 - smoothstep(0.2, 0.42, patches)) * 0.2 * (1.0 - 0.6 * l));
     return c;
+}
+
+/// Where the ground dips and the growth is rank, 0 to 1: less of the sky's light gets in there, and
+/// rain gathers. Gives the land some shape when no sun does, by night and under storm clouds.
+fn dips(big: f32, n1: f32) -> f32 {
+    return 1.0 - smoothstep(0.32, 0.66, big + (n1 - 0.5) * 0.45);
+}
+
+/// The share of the sky's light that reaches the ground.
+fn open_sky(slope: f32, dip: f32) -> f32 {
+    return (1.0 - 0.32 * dip) * (1.0 - 0.35 * smoothstep(0.02, 0.35, slope));
+}
+
+/// How dark wet ground is, and how rough, given its own roughness when dry: soaked in the dips.
+fn wet_shade(wetness: f32, dip: f32) -> f32 {
+    return 1.0 - (0.24 + 0.2 * dip) * wetness;
+}
+fn wet_rough(rough: f32, wetness: f32, dip: f32) -> f32 {
+    return mix(rough, 0.62 - 0.22 * dip, wetness);
 }
 
 /// Bare rock, 0 to 1: steep slopes and high ground. `height01` is the height as a fraction of
