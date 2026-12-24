@@ -73,6 +73,10 @@ fn vertex(v: Vertex) -> VertexOutput {
     }
     out.uv = v.uv;
     out.color = v.color;
+    if (out.look == WAVE) {
+        // Which way it runs, and half its length.
+        out.color = vec4<f32>(normalize(model[2].xyz), v.color.w);
+    }
     out.more = v.more;
     let to = out.world - view.world_position;
     let d = length(to);
@@ -177,7 +181,7 @@ fn wave(in: VertexOutput) -> vec4<f32> {
         + env.moon_color.rgb * max(env.moon.y, 0.0) * 0.5) * (0.72 + 0.3 * a);
     var col = mix(mix(albedo * incoming, refl, F), white, foam);
     // Behind, the flood thins out over the ground it covers; far to its sides the wave sinks away.
-    let ends = 1.0 - smoothstep(125.0, 208.0, abs(along));
+    let ends = 1.0 - smoothstep(0.6, 0.99, abs(along) / in.color.w);
     let alpha = film * mix(0.93 * smoothstep(-78.0, -30.0, q) , 1.0, foam * smoothstep(-78.0, -50.0, q)) * ends;
     col = mix(col, in.fog.rgb, in.fog.w);
     return vec4<f32>(col * alpha, alpha);

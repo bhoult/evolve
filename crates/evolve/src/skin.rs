@@ -33,6 +33,8 @@ pub struct SkinExt {
     pattern: Vec4,
     /// What shows of how it's doing (see `Look`).
     state: Vec4,
+    /// How open its mouth is, 0..1 (the rest is spare).
+    face: Vec4,
 }
 
 /// Mirrored in skin.wgsl.
@@ -40,11 +42,12 @@ pub struct SkinExt {
 struct SkinUniform {
     pattern: Vec4,
     state: Vec4,
+    face: Vec4,
 }
 
 impl From<&SkinExt> for SkinUniform {
     fn from(s: &SkinExt) -> Self {
-        Self { pattern: s.pattern, state: s.state }
+        Self { pattern: s.pattern, state: s.state, face: s.face }
     }
 }
 
@@ -72,6 +75,7 @@ impl SkinExt {
         Self {
             pattern: Vec4::new(bold * hunter, bold * (1.0 - hunter), 8.0 + 5.0 * wave(3.0), pick(id, 1000) as f32 * 0.037),
             state: Vec4::ZERO,
+            face: Vec4::ZERO,
         }
     }
 }
@@ -82,22 +86,158 @@ pub struct Look {
     pub color: [f32; 3],
     glow: [f32; 3],
     state: Vec4,
+    jaw: f32,
 }
 
 impl Look {
     /// `health` is 0..1, `wet` as `wetness` gives it, and `plain` tones the markings down, for
     /// when the colour stands for a number to be read off. `beat` is how often the glow pulses a
-    /// second; below 0 it's steady and the jaws are open.
+    /// second (0: it's steady).
     pub fn new(color: [f32; 3], glow: [f32; 3], beat: f32, health: f32, wet: f32, plain: bool) -> Self {
-        // In steps: each change sends the material to the graphics card again.
-        let step = |x: f32, n: f32| (x.clamp(0.0, 1.0) * n).round() / n;
         // The first scratches don't show.
-        let hurt = step((0.9 - health) / 0.9, 8.0);
+        let hurt = (0.9 - health) / 0.9;
+        Self { color, glow, state: Vec4::new(hurt, wet, if plain { 0.45 } else { 1.0 }, beat), jaw: 0.0 }
+    }
+
+    /// The same with its glow, and its mouth as open, as its mood has them.
+    pub fn moody(self, mood: &Mood) -> Self {
+        let (glow, beat) = mood.light();
+        Self { glow, state: self.state.with_w(beat), jaw: mood.jaw, ..self }
+    }
+
+    /// In steps, each too small to see: every change sends the material to the graphics card
+    /// again. Creatures (`id`) take them at different times, or a shower would send them all in
+    /// one frame.
+    pub fn stepped(self, id: u64) -> Self {
+        let early = pick(id, 64) as f32 / 64.0;
+        let step = |x: f32, n: f32| (x.clamp(0.0, 1.0) * n + early).floor().min(n) / n;
+        let near = |x: f32, n: f32| (x * n).round() / n;
         Self {
-            color: color.map(|x| step(x, 48.0)),
-            glow,
-            state: Vec4::new(hurt, step(wet, 4.0), if plain { 0.45 } else { 1.0 }, beat),
+            color: self.color.map(|x| near(x.clamp(0.0, 1.0), 48.0)),
+            glow: self.glow.map(|x| near(x, 10.0)),
+            state: Vec4::new(step(self.state.x, 24.0), step(self.state.y, 16.0), self.state.z, self.state.w),
+            jaw: near(self.jaw, 12.0),
         }
+    }
+}
+
+/// What a creature is doing just now, as far as its face shows it.
+#[derive(Clone, Copy, Default)]
+pub struct Doing {
+    pub blessed: bool,
+    pub biting: bool,
+    pub mating: bool,
+    pub drowning: bool,
+    /// How loudly it calls, 0..1.
+    pub call: f32,
+    pub energy: f32,
+    pub health: f32,
+    /// All it has eaten so far.
+    pub eaten: f32,
+    /// How fast it goes, m/s, and which way up and round it is.
+    pub going: Vec3,
+    pub facing: Quat,
+    /// The way to whoever it is biting.
+    pub prey: Option<Vec3>,
+}
+
+/// A creature's face, following what it does: nothing in it snaps on or off, and what the
+/// simulation flags for a third of a second shows for about as long at 8x too, instead of flashing.
+#[derive(Clone, Copy, Debug)]
+pub struct Mood {
+    /// How strongly it glows for each: blessed, biting, mating, drowning, 0..1.
+    glows: [f32; 4],
+    /// How open its mouth is, 0..1.
+    pub jaw: f32,
+    /// How far up its eyelids are when it isn't blinking, 0..1.
+    pub lids: f32,
+    /// Where it looks, in radians round (positive to its left) and up from straight ahead.
+    pub gaze: Vec2,
+    /// Which way it has been going lately, m/s.
+    going: Vec3,
+    /// What it had eaten, and how long its jaws still work at the last bite, s.
+    eaten: f32,
+    chewing: f32,
+}
+
+/// The glows' colours, blooming in the light of the HDR camera, and how often each beats a second.
+const GLOWS: [([f32; 3], f32); 4] = [
+    // The blessing of heaven: golden.
+    ([2.4, 1.6, 0.4], 0.0),
+    ([2.2, 0.08, 0.03], 0.0),
+    ([1.7, 0.3, 1.0], 1.0),
+    // Paler than the water it's in.
+    ([0.25, 0.9, 1.7], 1.4),
+];
+
+/// How far `x` gets on its way to `to` in `dt` s, at `rate` a second.
+fn eased(x: f32, to: f32, rate: f32, dt: f32) -> f32 {
+    x + (to - x) * (1.0 - (-rate * dt).exp())
+}
+
+impl Mood {
+    /// How far its eyes turn, round and up.
+    const TURN: Vec2 = Vec2::new(0.55, 0.35);
+
+    /// One that has been at it a while, for creatures there when a world is loaded.
+    pub fn new(d: &Doing) -> Self {
+        let mut m = Self { glows: [0.0; 4], jaw: 0.0, lids: 1.0, gaze: Vec2::ZERO, going: d.going, eaten: d.eaten, chewing: 0.0 };
+        m.step(d, 1e3, 0.0);
+        m.chewing = 0.0;
+        m
+    }
+
+    /// `dt` seconds on; `life` is the clock it chews by.
+    pub fn step(&mut self, d: &Doing, dt: f32, life: f64) {
+        let on = |b: bool| b as u8 as f32;
+        let mut brightest = false;
+        for (g, want) in self.glows.iter_mut().zip([d.blessed, d.biting, d.mating, d.drowning]) {
+            // One at a time, as the first says most.
+            let to = on(want && !brightest);
+            brightest |= want;
+            *g = eased(*g, to, if to > *g { 18.0 } else { 5.0 }, dt);
+            if (*g - to).abs() < 0.02 {
+                *g = to;
+            }
+        }
+        if d.eaten > self.eaten + 1e-4 {
+            self.chewing = 0.7;
+        }
+        self.eaten = d.eaten;
+        let chew = if self.chewing > 0.0 { 0.12 + 0.38 * (0.5 - 0.5 * (life * std::f64::consts::TAU * 2.2).cos() as f32) } else { 0.0 };
+        self.chewing = (self.chewing - dt).max(0.0);
+        let jaw = if d.biting { 1.0 } else { chew.max(0.8 * d.call.min(1.0)).max(0.45 * on(d.drowning)) };
+        self.jaw = eased(self.jaw, jaw, if jaw > self.jaw { 22.0 } else { 11.0 }, dt);
+
+        // Its eyelids droop as its strength runs out.
+        let left = (d.energy / 0.3).min(d.health / 0.35).clamp(0.0, 1.0);
+        let lids = if d.drowning || d.biting { 1.0 } else { 0.4 + 0.6 * left };
+        self.lids = eased(self.lids, lids, 2.0, dt);
+
+        // It looks where it's going, or at what it bites. The way it goes is taken over a while, and
+        // its body may roll and pitch under it: the eyes keep to the way.
+        self.going += (d.going - self.going) * (1.0 - (-2.5 * dt).exp());
+        let way = d.prey.or((self.going.length() > 0.12).then_some(self.going)).map(|w| d.facing.inverse() * w.normalize_or_zero());
+        let gaze = way.map_or(Vec2::ZERO, |w| (Vec2::new(-w.z, w.y) * Vec2::new(1.0, 0.7)).clamp(-Self::TURN, Self::TURN));
+        self.gaze += (gaze - self.gaze) * (1.0 - (-9.0 * dt).exp());
+    }
+
+    /// Which way it has been going lately, m/s.
+    pub fn going(&self) -> Vec3 {
+        self.going
+    }
+
+    /// Its glow and how often that beats a second.
+    fn light(&self) -> ([f32; 3], f32) {
+        let mut sum = Vec3::ZERO;
+        let mut most = (0.0, 0.0);
+        for (&g, (color, beat)) in self.glows.iter().zip(GLOWS) {
+            sum += Vec3::from_array(color) * g;
+            if g > most.0 {
+                most = (g, beat);
+            }
+        }
+        (sum.to_array(), most.1)
     }
 }
 
@@ -149,7 +289,7 @@ impl Hides<'_> {
         if self.args.raytracing {
             Hide::Plain(self.plain.add(base))
         } else {
-            let extension = SkinExt { state: look.state, ..markings };
+            let extension = SkinExt { state: look.state, face: Vec4::X * look.jaw, ..markings };
             Hide::Skin(self.skins.add(ExtendedMaterial { base, extension }))
         }
     }
@@ -160,6 +300,7 @@ impl Hides<'_> {
                 if let Some(m) = self.skins.get_mut(h) {
                     paint(&mut m.base, look);
                     m.extension.state = look.state;
+                    m.extension.face = Vec4::X * look.jaw;
                 }
             }
             Hide::Plain(h) => {
@@ -167,14 +308,6 @@ impl Hides<'_> {
                     paint(m, look);
                 }
             }
-        }
-    }
-
-    /// The part of the material that carries the creature's colour, glow and fading.
-    pub fn get_mut(&mut self, hide: &Hide) -> Option<&mut StandardMaterial> {
-        match hide {
-            Hide::Skin(h) => self.skins.get_mut(h).map(|m| &mut m.base),
-            Hide::Plain(h) => self.plain.get_mut(h),
         }
     }
 
@@ -315,26 +448,65 @@ pub fn grown(shape: PartShape, w: f32) -> Vec3 {
     }
 }
 
-/// Where a creature's eye sits on its torso (`side` is -1 or 1), looking ahead, a little
-/// outward and up. `open` is 1, less while it blinks.
-pub fn eye_transform(half: [f32; 3], side: f32, open: f32) -> Transform {
+/// Where a creature's eye sits on its torso (`side` is -1 or 1), a little outward and up of
+/// ahead, turned to look `gaze` away from there (see `Mood`).
+pub fn eye_transform(half: [f32; 3], side: f32, gaze: Vec2) -> Transform {
     let h = Vec3::from_array(half);
     let r = (h.y.min(h.z) * 0.46).clamp(0.035, 0.11);
+    let look = Quat::from_rotation_y(gaze.x) * Quat::from_rotation_z(gaze.y);
     Transform::from_xyz(h.x - 0.15 * r, h.y * 0.4, side * h.z * 0.45)
-        .with_rotation(Quat::from_rotation_y(-side * 0.45) * Quat::from_rotation_z(0.22))
-        .with_scale(Vec3::new(r, r * open, r))
+        .with_rotation(look * Quat::from_rotation_y(-side * 0.45) * Quat::from_rotation_z(0.22))
+        .with_scale(Vec3::splat(r))
 }
 
-/// How open the eyes of creature `id` are, 0.1..1: shut for a moment every few seconds, each
+/// The upper eyelid of the same eye, `open` 0..1: shut, its edge is below the pupil; wide open,
+/// it's a rim over the iris. It stays put while the eye turns under it.
+pub fn lid_transform(half: [f32; 3], side: f32, open: f32) -> Transform {
+    let eye = eye_transform(half, side, Vec2::ZERO);
+    let edge = -1.1 + 2.0 * open.clamp(0.0, 1.0);
+    eye.with_rotation(eye.rotation * Quat::from_rotation_z(edge))
+}
+
+/// Half a hollow ball round an eye of radius 1, its edge level and the hollow side down: an
+/// eyelid, in the creature's own skin.
+pub fn lid_mesh() -> Mesh {
+    const ROUND: u32 = 18;
+    // Rings from the top down to the edge, and in over it, so it has some thickness.
+    let rings: Vec<(f32, f32)> = (0..=6).map(|k| (k as f32 * 15.0, 1.08)).chain([(93.0, 1.05), (93.0, 0.98)]).collect();
+    let (mut at, mut normals, mut tris) = (Vec::new(), Vec::new(), Vec::new());
+    for &(deg, r) in &rings {
+        let (s, c) = f32::to_radians(deg).sin_cos();
+        for k in 0..ROUND {
+            let a = k as f32 * std::f32::consts::TAU / ROUND as f32;
+            let d = Vec3::new(s * a.cos(), c, s * a.sin());
+            at.push(d * r);
+            normals.push(d);
+        }
+    }
+    for i in 0..rings.len() as u32 - 1 {
+        for k in 0..ROUND {
+            let next = (k + 1) % ROUND;
+            let (a, b) = (i * ROUND + k, (i + 1) * ROUND + k);
+            let (c, d) = ((i + 1) * ROUND + next, i * ROUND + next);
+            tris.extend([a, c, b, a, d, c]);
+        }
+    }
+    // Marked as a bit of the trunk's middle, which has nothing of its own.
+    mark(mesh(at, normals, tris), |_| [0.0, 0.5])
+}
+
+/// How open the eyes of creature `id` are, 0..1: shut for a moment every few seconds, each
 /// creature to its own rhythm.
 pub fn eyes_open(id: u64, now: f64) -> f32 {
     let every = 3.0 + pick(id, 97) as f64 * 0.04;
     let t = (now + pick(id, 1009) as f64).rem_euclid(every);
-    const BLINK: f64 = 0.16;
+    const BLINK: f64 = 0.2;
     if t >= BLINK {
         return 1.0;
     }
-    ((t / BLINK * 2.0 - 1.0).abs() as f32).max(0.1)
+    // Down quickly, shut for a moment, and up.
+    let u = (t / BLINK) as f32;
+    (1.0 - u / 0.3).max((u - 0.5) / 0.5).clamp(0.0, 1.0)
 }
 
 fn lin(r: f32, g: f32, b: f32) -> Vec3 {
@@ -668,6 +840,9 @@ mod tests {
         let limb = reach(&limb_mesh(0.1, 0.3));
         assert!((limb - Vec3::new(0.1, 0.4, 0.1)).abs().max_element() < 1e-3, "{limb}");
         assert!(eye_meshes().iter().all(faces_out));
+        // (All but its edge, which faces down and in.)
+        let lid = reach(&lid_mesh());
+        assert!((lid - 1.08).abs().max_element() < 0.03, "{lid}");
     }
 
     #[test]
@@ -723,9 +898,62 @@ mod tests {
 
     #[test]
     fn small_changes_leave_the_look_alone() {
-        let at = |health, wet| Look::new([0.5; 3], [0.0; 3], 0.0, health, wet, false);
-        assert!(at(1.0, 0.0) == at(0.97, 0.05));
+        let at = |health, wet| Look::new([0.5; 3], [0.0; 3], 0.0, health, wet, false).stepped(3);
+        assert!(at(1.0, 0.0) == at(0.97, 0.01));
         assert!(at(1.0, 0.0) != at(0.4, 0.0));
+        // Dry is dry and soaked is soaked, whoever it is.
+        for id in 0..50 {
+            let s = |wet| Look::new([0.5; 3], [0.0; 3], 0.0, 1.0, wet, false).stepped(id).state.y;
+            assert_eq!((s(0.0), s(1.0)), (0.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn a_bite_lights_up_and_dies_down_without_flashing() {
+        let calm = Doing { energy: 1.0, health: 1.0, ..default() };
+        let bite = Doing { biting: true, ..calm };
+        let mut m = Mood::new(&calm);
+        assert_eq!(m.light().0, [0.0; 3]);
+        // At 8x a bite's flash is over in two frames, and the next comes four after.
+        let mut dimmest = f32::MAX;
+        for k in 0..60 {
+            m.step(if k % 6 < 2 { &bite } else { &calm }, 1.0 / 60.0, k as f64 / 60.0);
+            if k > 30 {
+                dimmest = dimmest.min(m.light().0[0]);
+            }
+        }
+        assert!(dimmest > 0.4, "{dimmest}");
+        assert!(m.jaw > 0.2);
+        for k in 0..120 {
+            m.step(&calm, 1.0 / 60.0, k as f64 / 60.0);
+        }
+        assert_eq!(m.light().0, [0.0; 3]);
+        assert!(m.jaw < 0.02);
+    }
+
+    #[test]
+    fn eyes_look_where_it_goes_and_droop_when_it_is_spent() {
+        let on = |facing: Quat, going: Vec3, energy: f32| Mood::new(&Doing { going, facing, energy, health: 1.0, ..default() });
+        // Facing +x and going toward -z, which is to its left: the eye turns that way.
+        let left = on(Quat::IDENTITY, Vec3::NEG_Z, 1.0);
+        assert!(left.gaze.x > 0.3, "{}", left.gaze);
+        let ahead = eye_transform([0.4, 0.2, 0.2], 1.0, Vec2::ZERO).rotation * Vec3::X;
+        let turned = eye_transform([0.4, 0.2, 0.2], 1.0, left.gaze).rotation * Vec3::X;
+        assert!(turned.z < ahead.z - 0.2);
+        // The same with the creature turned to face its way: straight ahead.
+        let along = on(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), Vec3::NEG_Z, 1.0);
+        assert!(along.gaze.length() < 0.01, "{}", along.gaze);
+        assert!(on(Quat::IDENTITY, Vec3::ZERO, 0.02).lids < 0.6 && left.lids > 0.99);
+    }
+
+    #[test]
+    fn a_lid_shuts_over_the_pupil_and_opens_clear_of_it() {
+        let half = [0.4, 0.2, 0.2];
+        let eye = eye_transform(half, 1.0, Vec2::ZERO);
+        let pupil = eye.rotation * Vec3::X;
+        // What the lid covers is on its own upper side.
+        let over = |open: f32| (lid_transform(half, 1.0, open).rotation * Vec3::Y).dot(pupil);
+        assert!(over(0.0) > 0.8 && over(1.0) < -0.6, "{} {}", over(0.0), over(1.0));
     }
 
     #[test]

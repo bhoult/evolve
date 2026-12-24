@@ -4,6 +4,7 @@
 mod audio;
 mod brain3d;
 mod camera;
+mod corpse;
 mod director;
 mod env;
 mod flow;
@@ -14,6 +15,7 @@ mod load_view;
 mod miracles;
 mod neural_view;
 mod observatory;
+mod playback;
 mod preview;
 #[cfg(feature = "raytracing")]
 mod raytracing;
