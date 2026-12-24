@@ -1072,7 +1072,7 @@ fn params_panel(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
 /// graphics. The world's own parameters are in the panel on the left, and saved with it.
 fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, open: &mut bool, s: &mut AppSettings, gfx: &mut GraphicsSettings) {
     // It scrolls, so that the way back from a size too big for the screen stays within reach.
-    theme::window(ctx, "Settings", Place::Middle, egui::vec2(480.0, 0.0)).open(open).resizable(false).vscroll(true).show(ctx, |ui| {
+    theme::window(ctx, "Settings", Place::Middle, egui::vec2(480.0, 480.0)).open(open).resizable(false).vscroll(true).show(ctx, |ui| {
         theme::subheading(ui, "Low priority");
         theme::note(
             ui,
