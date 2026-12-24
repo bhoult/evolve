@@ -375,29 +375,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     col *= 1.0 - 0.35 * wetness;
     rough = mix(rough, 0.55, wetness);
 
-    // Water on the ground. Its surface (ground plus depth, both linear across a triangle) has
-    // its own slope, found from screen-space derivatives: about level in a pond, falling along a
-    // stream. It's constant per triangle, so it only tells ponds from streams; the shading itself
-    // follows the smooth ground. (Derivatives need uniform control flow: no branch before.)
-    let surf = p.y + water;
+    // How far apart neighbouring pixels are on the ground. (Derivatives need uniform control flow.)
     let ax = dpdx(p.xz);
     let ay = dpdy(p.xz);
-    let det = ax.x * ay.y - ax.y * ay.x;
-    let sx = dpdx(surf);
-    let sy = dpdy(surf);
-    var grad = vec2<f32>(0.0);
-    if (abs(det) > 1e-8) {
-        grad = vec2<f32>(ay.y * sx - ax.y * sy, ax.x * sy - ay.x * sx) / det;
-    }
-
-    // Where the water deepens as fast as the ground falls it stands against a bank, not runs.
-    let wx = dpdx(water);
-    let wy = dpdy(water);
-    var deepens = vec2<f32>(0.0);
-    if (abs(det) > 1e-8) {
-        deepens = vec2<f32>(ay.y * wx - ax.y * wy, ax.x * wy - ay.x * wx) / det;
-    }
-    let stands = smoothstep(0.15, 0.5, dot(deepens, n.xz) / max(dot(n.xz, n.xz), 1e-4));
 
     // The surface of deep water: a second mesh over lakes, ponds and deep streams (scene.rs),
     // flagged by a UV of -1. Sky reflections and sun glints over a dark body, see-through
@@ -414,8 +394,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     var cover = 0.0;
     if (water > 0.006 && on_land > 0.0) {
-        // A stream lies along its bed and runs down it; a pond lies level.
-        let running = smoothstep(0.015, 0.06, length(grad)) * (1.0 - stands);
+        // A stream lies along its bed and runs down it; a pond lies level, deepening as fast as the
+        // ground falls. (From the depths around, not from pixel to pixel: on a bank seen nearly
+        // edge on that was noise.)
+        let e = 0.4;
+        let deepens = (vec2<f32>(surface_at(p.xz + vec2<f32>(e, 0.0)).x, surface_at(p.xz + vec2<f32>(0.0, e)).x) - water) / e;
+        let falls = n.xz / max(n.y, 0.1);
+        let stands = smoothstep(0.15, 0.5, dot(deepens, falls) / max(dot(falls, falls), 1e-4));
+        let running = smoothstep(0.015, 0.06, length(deepens - falls)) * (1.0 - stands);
         let shown = shallows(p.xz, col, n, water, running, n1, px);
         cover = shown.cover * on_land;
         col = mix(col, shown.color, on_land);

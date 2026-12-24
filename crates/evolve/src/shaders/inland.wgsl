@@ -186,7 +186,7 @@ fn shallows(xz: vec2<f32>, ground: vec3<f32>, n: vec3<f32>, depth: f32, running:
     var out: Shallows;
     // The depth fades out over a metre or two of bank. Shown like that it was a smear on the grass:
     // instead the water ends where it's a finger deep, at a line a pixel or so soft.
-    let edge = 0.02 + 0.014 * (lumps - 0.5);
+    let edge = 0.015 + 0.012 * (lumps - 0.5);
     let soft = clamp(0.004 + 0.03 * px, 0.004, 0.014);
     out.cover = smoothstep(edge - soft, edge + soft, depth);
     // Past it, a rim of soaked earth.

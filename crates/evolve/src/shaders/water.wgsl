@@ -373,14 +373,18 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // Whitecaps: only some crests break, in streaks along the wind.
     // (Judged by a pixel's size both ways: along the view alone, all but the nearest went missing.)
     let fw_mean = sqrt(fw * fw_least);
-    if (sea > 0.3 && in.crest > 0.26 && fw_mean < 1.2) {
+    if (sea > 0.3 && in.crest > 0.27 && fw_mean < 1.2) {
         let breaking = smoothstep(0.45, 0.7, vnoise(xz * 0.04 + t * 0.01));
         if (breaking > 0.0) {
             let streak = streaks(xz, way, t);
             let fnoise = fbm(xz * 1.3 + vec2<f32>(t * 0.15, -t * 0.11), 3);
             // Torn into froth close by.
-            let froth = mix(0.7, smoothstep(0.3, 0.65, vnoise(xz * 3.7 + vec2<f32>(-t * 0.3, t * 0.2))), 1.0 - smoothstep(0.05, 0.16, fw_mean));
-            let caps = froth * smoothstep(0.26, 0.6, in.crest) * smoothstep(0.3, 0.9, sea) * breaking * smoothstep(0.45, 0.7, streak * 0.6 + fnoise * 0.5);
+            // (Two noises turned from each other: one alone tears it into squares.)
+            let q = vec2<f32>(xz.x * 0.809 - xz.y * 0.588, xz.x * 0.588 + xz.y * 0.809);
+            let torn = 0.5 * vnoise(q * 2.1 + vec2<f32>(-t * 0.3, t * 0.2))
+                + 0.5 * vnoise(vec2<f32>(q.x * 0.423 + q.y * 0.906, q.y * 0.423 - q.x * 0.906) * 4.7 + vec2<f32>(t * 0.25, 1.7));
+            let froth = mix(0.6, smoothstep(0.36, 0.66, torn), 1.0 - smoothstep(0.06, 0.25, fw_mean));
+            let caps = froth * smoothstep(0.27, 0.65, in.crest) * smoothstep(0.3, 0.9, sea) * breaking * smoothstep(0.45, 0.7, streak * 0.6 + fnoise * 0.5);
             foam = max(foam, caps * env.sea.z * (1.0 - smoothstep(0.3, 1.2, fw_mean)));
         }
     }
