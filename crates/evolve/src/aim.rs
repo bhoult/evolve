@@ -26,12 +26,18 @@ use crate::{Args, Snap};
 pub struct Aim {
     over: Option<Hit>,
     looked: f64,
+    /// Where the cursor was last seen to move, and when.
+    rested: (Vec2, f64),
     /// A creature has been picked: no more need to say how.
     taught: bool,
 }
 
 /// Seconds between looks at what's under the cursor: a look tries it against every mesh in view.
 const LOOK_EVERY: f64 = 0.06;
+
+/// After the cursor has lain still this long, s, it's no longer asking: whoever sits back to watch
+/// doesn't want a ring round whatever wanders under it.
+const RESTS_AFTER: f64 = 2.5;
 
 /// Where a tool worked along `ray` does its work: the ground there, or the bottom under the water
 /// there. None in the sky and past the world's edge.
@@ -71,15 +77,20 @@ pub fn look(
     let takes = matches!(tools.tool, Tool::Select | Tool::Remove);
     // Not while the view is being turned or moved, nor over the panels.
     let busy = buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle) || tools.holding();
-    let ray = window.cursor_position().and_then(|c| camera.0.viewport_to_world(camera.1, c).ok());
-    let Some(ray) = ray.filter(|_| takes && !busy && !args.no_ui && !egui.wants_any_pointer_input()) else {
+    let now = time.elapsed_secs_f64();
+    let cursor = window.cursor_position();
+    if let Some(c) = cursor.filter(|c| c.distance(aim.rested.0) > 0.5) {
+        aim.rested = (c, now);
+    }
+    let rests = now - aim.rested.1 > RESTS_AFTER;
+    let ray = cursor.and_then(|c| camera.0.viewport_to_world(camera.1, c).ok());
+    let Some(ray) = ray.filter(|_| takes && !busy && !rests && !args.no_ui && !egui.wants_any_pointer_input()) else {
         aim.over = None;
         return;
     };
-    let now = time.elapsed_secs_f64();
     if now - aim.looked >= LOOK_EVERY {
         aim.looked = now;
-        aim.over = picker.target(tools.tool, ray, &snap.0.creatures).map(|t| t.hit).filter(|h| match h {
+        aim.over = picker.target(tools.tool, ray, &snap.0).map(|t| t.hit).filter(|h| match h {
             Hit::Terrain => false,
             // Only what rolls can be carried.
             Hit::Obstacle(id) if tools.tool == Tool::Select => snap.0.obstacles.iter().any(|o| o.id == *id && o.dynamic),
@@ -256,9 +267,13 @@ impl Pen<'_> {
         let Some(at) = (self.project)(mid) else {
             return;
         };
-        let r = (r * self.scale(mid)).clamp(11.0, 400.0);
-        self.painter.circle_stroke(at, r, Stroke::new(4.5, Color32::from_black_alpha(110)));
-        self.painter.circle_stroke(at, r, Stroke::new(2.0, color));
+        let r = (r * self.scale(mid)).max(11.0);
+        // Something that fills the view needs no pointing out, only its name.
+        if r < 150.0 {
+            self.painter.circle_stroke(at, r, Stroke::new(4.5, Color32::from_black_alpha(110)));
+            self.painter.circle_stroke(at, r, Stroke::new(2.0, color));
+        }
+        let r = r.min(150.0);
         self.name(at + vec2(r * 0.75 + 6.0, -r * 0.75 - 6.0), name, more);
     }
 
@@ -338,6 +353,10 @@ pub fn draw(
             pen.mark(mid, r, &format!("Remove {name}"), "", theme::CORAL);
         } else {
             ctx.set_cursor_icon(CursorIcon::Grab);
+            // The one whose inspector is open is known already.
+            if snap.0.selected.as_ref().is_some_and(|s| matches!(aim.over, Some(Hit::Creature { id, .. }) if id == s.id)) {
+                return Ok(());
+            }
             let how = if aim.taught { "" } else { "Click to see how it's doing, hold to carry it" };
             pen.mark(mid, r, &name, how, theme::BRIGHT);
         }

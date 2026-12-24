@@ -27,7 +27,7 @@ impl Kind {
         let starts = |of: &[&str]| of.iter().any(|s| text.starts_with(s));
         if starts(&["Save failed", "Load failed", "Recording failed", "Couldn't", "Zoo: "]) && !text.contains(" deleted") || text.contains("with an error") {
             Kind::Trouble
-        } else if starts(&["Saved ", "Loaded ", "Recording", "Picture", "New world"]) {
+        } else if starts(&["Saved ", "Loaded ", "Recording", "Picture", "New world", "No quick save", "Nothing to follow", "Still saving"]) {
             Kind::Answer
         } else {
             Kind::World

@@ -12,7 +12,6 @@ use evolve_sim::sim::ObstacleShape;
 use evolve_sim::snapshot::CreatureView;
 
 use crate::camera::MainCamera;
-use crate::scene::TerrainMesh;
 use crate::sync::{MeatOf, ObstacleOf, PartOf, PlantOf};
 use crate::{SimLink, Snap};
 
@@ -293,6 +292,18 @@ fn near_miss(ray: Ray3d, creatures: &[CreatureView], reach: f32) -> Option<(u64,
     best
 }
 
+/// What a line of sight strikes: the entity (none for the ground), where, and how far off.
+type Struck = (Option<Entity>, Vec3, f32);
+
+/// The nearer of a thing and the ground. The thing counts as in front also a little way below the
+/// ground: feet sink into it, and from afar the ground is drawn more coarsely than it is.
+fn nearer(thing: Option<Struck>, ground: Option<Struck>) -> Option<Struck> {
+    match (thing, ground) {
+        (Some(t), Some(g)) => Some(if t.2 < g.2 * 1.01 + 0.3 { t } else { g }),
+        (t, g) => t.or(g),
+    }
+}
+
 /// What a click along a ray would land on.
 pub struct Target {
     pub hit: Hit,
@@ -304,7 +315,7 @@ pub struct Target {
 #[allow(clippy::type_complexity)]
 pub struct Picker<'w, 's> {
     cast: MeshRayCast<'w, 's>,
-    pickable: Query<'w, 's, (), Or<(With<PartOf>, With<PlantOf>, With<MeatOf>, With<ObstacleOf>, With<TerrainMesh>)>>,
+    pickable: Query<'w, 's, (), Or<(With<PartOf>, With<PlantOf>, With<MeatOf>, With<ObstacleOf>)>>,
     parts: Query<'w, 's, &'static PartOf>,
     plants: Query<'w, 's, &'static PlantOf>,
     meat: Query<'w, 's, &'static MeatOf>,
@@ -313,12 +324,19 @@ pub struct Picker<'w, 's> {
 
 impl Picker<'_, '_> {
     /// What a click with `tool` lands on: the first thing the ray strikes or, for the tools that
-    /// take creatures, one it just missed.
-    pub fn target(&mut self, tool: Tool, ray: Ray3d, creatures: &[CreatureView]) -> Option<Target> {
+    /// take creatures, one it just missed. The ground is looked up in the world's own heights:
+    /// its meshes have millions of triangles, and this is asked many times a second.
+    pub fn target(&mut self, tool: Tool, ray: Ray3d, snap: &evolve_sim::Snapshot) -> Option<Target> {
         let filter = |e: Entity| self.pickable.contains(e);
         let settings = MeshRayCastSettings::default().with_filter(&filter);
-        let struck = self.cast.cast_ray(ray, &settings).first().map(|(e, h)| (*e, h.point, h.distance));
+        let thing = self.cast.cast_ray(ray, &settings).first().map(|(e, h)| (Some(*e), h.point, h.distance));
+        let far = thing.map_or(5000.0, |t| t.2);
+        let ground = crate::camera::bottom_hit(snap, ray.origin, *ray.direction, far).map(|p| (None, p, p.distance(ray.origin)));
+        let struck = nearer(thing, ground);
         let hit = struck.map(|(e, ..)| {
+            let Some(e) = e else {
+                return Hit::Terrain;
+            };
             if let Ok(p) = self.parts.get(e) {
                 Hit::Creature { id: p.creature, part: p.part }
             } else if let Ok(p) = self.plants.get(e) {
@@ -334,7 +352,7 @@ impl Picker<'_, '_> {
         let near = match (tool, hit) {
             // Plants and meat are nothing to Select, so a creature beside them counts.
             (Tool::Select, None | Some(Hit::Terrain | Hit::Plant(_) | Hit::Meat(_))) | (Tool::Remove, None | Some(Hit::Terrain)) => {
-                near_miss(ray, creatures, struck.map_or(f32::MAX, |s| s.2))
+                near_miss(ray, &snap.creatures, struck.map_or(f32::MAX, |s| s.2))
             }
             _ => None,
         };
@@ -415,7 +433,7 @@ fn use_tool(
     let Some(ray) = ray else {
         return;
     };
-    let target = picker.target(tools.tool, ray, &snap.0.creatures);
+    let target = picker.target(tools.tool, ray, &snap.0);
     // What's worked on the ground is worked where its marker shows: on the ground under the
     // cursor, whatever leaves are in between. What's put down can also go on top of a rock.
     let on_rock = matches!(tools.tool, Tool::Meat | Tool::Rock | Tool::Boulder | Tool::Creature | Tool::Stones)
@@ -703,6 +721,17 @@ pub mod tests {
             call_pitch: 0.0,
             speed: 0.0,
         }
+    }
+
+    #[test]
+    fn a_hill_hides_what_is_well_behind_it() {
+        let at = |far: f32| Some((Some(Entity::PLACEHOLDER), Vec3::ZERO, far));
+        let ground = |far: f32| Some((None, Vec3::ZERO, far));
+        let takes = |t, g| nearer(t, g).map(|s: Struck| s.0.is_some());
+        assert_eq!(takes(at(20.0), ground(40.0)), Some(true));
+        assert_eq!(takes(at(20.2), ground(20.0)), Some(true), "a foot in the grass");
+        assert_eq!(takes(at(60.0), ground(40.0)), Some(false));
+        assert_eq!((takes(at(9.0), None), takes(None, ground(9.0)), takes(None, None)), (Some(true), Some(false), None));
     }
 
     #[test]

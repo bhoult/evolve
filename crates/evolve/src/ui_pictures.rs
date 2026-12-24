@@ -324,7 +324,7 @@ fn every_window_at_every_size() {
             let now = s.time;
             s.st.news.save_asked(std::path::Path::new("/s/quicksave.evo"), now - 14.0);
             s.st.news.tell("Picture saved in /home/somebody/.local/share/evolve/screenshots: evolve-1798147513.png", now);
-            s.st.news.tell("Couldn't load a quick save: there is none yet (F5 makes one)", now);
+            s.st.news.tell("Couldn't load /home/somebody/saves/old.evo: it was cut short", now);
             s.st.news.tell("A meteor strikes", now);
         }),
     ];

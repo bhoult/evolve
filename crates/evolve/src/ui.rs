@@ -94,8 +94,9 @@ pub struct UiState {
     news: News,
     /// The world has been seen, and a newcomer greeted.
     greeted: bool,
-    /// Following with nothing selected, since when (real seconds).
-    follow_lost: Option<f64>,
+    /// Following with nothing selected: since when (real seconds), and how many times the world
+    /// has been heard from since (the latest snapshot's address tells one from the next).
+    follow_lost: Option<(f64, u32, usize)>,
     /// The creature that was selected last frame, and in which world.
     was_selected: (Option<u64>, u64),
     /// The window was asked to close, and whether to go once the world is saved.
@@ -512,7 +513,7 @@ fn shortcuts(
         } else if path.exists() {
             st.confirm_load = Some(path);
         } else {
-            st.news.tell("Couldn't load a quick save: there is none yet (F5 makes one)", now);
+            st.news.tell("No quick save yet: F5 makes one", now);
         }
     }
     if keys.just_pressed(KeyCode::F12) {
@@ -708,8 +709,9 @@ fn interface(
     st.news.show(ctx, real, false, director.active && director.caption.is_some());
 }
 
-/// Seconds to follow nothing before giving up: a selection takes the world a moment.
-const FOLLOW_NOTHING: f64 = 1.5;
+/// Seconds to follow nothing before giving up, and how many snapshots: a selection takes the world
+/// a moment, and a big world's moments are long.
+const FOLLOW_NOTHING: (f64, u32) = (1.0, 5);
 
 /// Says so when the selected creature is gone, and stops following nothing: left on, the camera
 /// would leap to the next creature clicked, however long after.
@@ -727,8 +729,11 @@ fn mind_the_selected(snap: &Snapshot, st: &mut UiState, cam: &mut OrbitCam, busy
         st.follow_lost = None;
         return;
     }
-    let since = *st.follow_lost.get_or_insert(real);
-    if was.is_some() || real - since > FOLLOW_NOTHING {
+    let here = std::ptr::from_ref(snap) as usize;
+    let (since, heard, latest) = st.follow_lost.unwrap_or((real, 0, here));
+    let heard = heard + (latest != here) as u32;
+    st.follow_lost = Some((since, heard, here));
+    if was.is_some() || real - since > FOLLOW_NOTHING.0 && heard >= FOLLOW_NOTHING.1 {
         cam.follow = false;
         if was.is_none() {
             st.news.tell("Nothing to follow: click a creature first", real);
@@ -2913,12 +2918,17 @@ mod tests {
     fn following_ends_with_the_one_followed() {
         let (mut st, mut cam, mut snap) = (UiState::default(), OrbitCam::default(), Snapshot::default());
         cam.follow = true;
-        // Just clicked: the world takes a moment to tell who it is.
-        mind_the_selected(&snap, &mut st, &mut cam, false, 10.0);
-        mind_the_selected(&snap, &mut st, &mut cam, false, 11.0);
+        // Just clicked: the world takes a moment to tell who it is, or several with nothing heard.
+        for t in 0..10 {
+            mind_the_selected(&snap, &mut st, &mut cam, false, 10.0 + t as f64);
+        }
         assert!(cam.follow);
-        // Nobody came: it doesn't lie in wait for the next one clicked.
-        mind_the_selected(&snap, &mut st, &mut cam, false, 12.0);
+        // It's been heard from again and again and nobody came: this doesn't lie in wait for the
+        // next one clicked.
+        let later = [snap.clone(), snap.clone()];
+        for t in 0..10 {
+            mind_the_selected(&later[t % 2], &mut st, &mut cam, false, 20.0 + 0.1 * t as f64);
+        }
         assert!(!cam.follow);
         // One that dies is let go of at once, and not one from the world before.
         for (epoch, told) in [(0, "#7 is no more"), (1, "")] {

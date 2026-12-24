@@ -159,6 +159,7 @@ const APPROACH_TO: f32 = 25.0;
 const FAR_OFF: f32 = 60.0;
 /// Home looks at the island from this many times its width away.
 const HOME: f32 = 1.0;
+const HOME_PITCH: f32 = 0.75;
 /// The view is on something this near the middle of it, m.
 const ON_IT: f32 = 3.0;
 /// How quickly the keys' motion starts and stops, in 1/s.
@@ -217,6 +218,7 @@ fn mouse_control(
     drag.pan &= buttons.pressed(MouseButton::Middle);
 
     if drag.orbit && motion.delta != Vec2::ZERO {
+        cam.homing = false;
         cam.yaw -= motion.delta.x * 0.005;
         cam.pitch = (cam.pitch + motion.delta.y * 0.005).clamp(0.05, 1.55);
         cam.spin = 0.0;
@@ -291,6 +293,20 @@ fn on_level(eye: Vec3, dir: Vec3, y: f32, reach: f32) -> Vec2 {
 pub fn ground_hit(snap: &Snapshot, eye: Vec3, dir: Vec3, reach: f32) -> Option<Vec3> {
     let t = &snap.terrain;
     let level = |p: Vec3| if t.res < 3 { snap.params.water_level } else { t.height_at(p.x, p.z).max(snap.params.water_level) };
+    first_below(eye, dir, reach, level)
+}
+
+/// The same for the bare ground, seen through the water over it, within the world's edges.
+pub fn bottom_hit(snap: &Snapshot, eye: Vec3, dir: Vec3, reach: f32) -> Option<Vec3> {
+    let t = &snap.terrain;
+    if t.res < 3 {
+        return None;
+    }
+    first_below(eye, dir, reach, |p| if t.contains(p.x, p.z, 0.0) { t.height_at(p.x, p.z) } else { f32::MIN })
+}
+
+/// Where a line from `eye` along `dir` first goes below `level`, within `reach` m.
+fn first_below(eye: Vec3, dir: Vec3, reach: f32, level: impl Fn(Vec3) -> f32) -> Option<Vec3> {
     let above = |far: f32| {
         let p = eye + dir * far;
         p.y > level(p)
@@ -425,7 +441,9 @@ fn move_camera(snap: Res<Snap>, time: Res<Time>, tools: Res<ToolState>, mut cam:
     } else if cam.homing {
         let middle = Vec3::new(0.0, cam.focus.y, 0.0);
         spring(&mut cam.focus, &mut cam.vel, middle, FOLLOW_RATE, dt);
-        cam.homing = cam.focus.distance(middle) > 0.5;
+        // And from high enough to see over the near shore.
+        cam.pitch += (HOME_PITCH - cam.pitch) * (1.0 - (-FOLLOW_RATE * dt).exp());
+        cam.homing = cam.focus.distance(middle) > 0.5 || (cam.pitch - HOME_PITCH).abs() > 0.01;
     } else {
         let was = cam.focus;
         let to = was + ease_speed(&mut cam.vel, cam.want_vel, KEY_RATE, dt);
@@ -921,12 +939,12 @@ mod tests {
 
     #[test]
     fn home_goes_back_over_the_island() {
-        let mut desk = Desk::new(OrbitCam { distance: 20.0, focus: Vec3::new(90.0, 0.0, -60.0), ..default() });
+        let mut desk = Desk::new(OrbitCam { distance: 20.0, pitch: 0.1, focus: Vec3::new(90.0, 0.0, -60.0), ..default() });
         desk.0.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Home);
         desk.frames(150);
         let cam = desk.cam();
         assert!(cam.focus.length() < 1.0 && (cam.distance - 100.0).abs() < 1.0, "{} from {}", cam.distance, cam.focus);
-        assert!(!cam.homing);
+        assert!(!cam.homing && (cam.pitch - HOME_PITCH).abs() < 0.02);
     }
 
     #[test]
