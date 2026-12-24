@@ -1,6 +1,8 @@
 // Plants: bend with the wind above the base, each turned its own way and with a little color
 // variety, and lit softly, with sunlight coming through the leaves. Vertex color alpha marks
-// foliage (1) versus wood and flowers (0). Also the prepass vertex shader, so shadows sway too.
+// foliage (1) versus wood and flowers (0). (The fragment shader gets it halved, and in the
+// lower half how much of the sky's light the woods around leave.) Also the prepass vertex shader,
+// so shadows sway too.
 #import bevy_pbr::{
     mesh_functions,
     view_transformations::position_world_to_clip,
@@ -15,6 +17,7 @@
 }
 #endif
 #import evolve::env::{env, hash3i}
+#import evolve::ground::standing
 
 /// Per-plant random numbers, from where the plant's foot stands: a falling tree's stays put.
 fn plant_hash(model: mat4x4<f32>) -> vec3<f32> {
@@ -109,6 +112,14 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     var c = vec4<f32>(vertex.color.rgb * mix(vec3<f32>(1.0), tint, vertex.color.a), vertex.color.a);
 #ifdef PREPASS_PIPELINE
     c.a = 1.0;
+#else
+    // The crowns overhead shade a bush as they do the ground (shade.rs), and the lower part of a
+    // tree, whose own crown's shade is in its mesh already.
+    let up = vertex.position.y + 0.45;
+    let tree = smoothstep(1.0, 1.4, length(model[1].xyz));
+    let over = standing((model * vec4<f32>(0.0, -0.45, 0.0, 1.0)).xz).x;
+    let gloom = max(over - 0.3 * tree, 0.0) * (1.0 - tree * smoothstep(0.15, 0.6, up));
+    c.a = 0.5 * vertex.color.a + 0.49 * (1.0 - gloom);
 #endif
     out.color = c;
 #endif
@@ -125,7 +136,8 @@ fn vertex(vertex: Vertex) -> VertexOutput {
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
-    let leaf = in.color.a;
+    let leaf = step(0.5, in.color.a);
+    pbr.diffuse_occlusion *= (in.color.a - 0.5 * leaf) / 0.49;
     let n = pbr.N;
     // The underside of a leaf is in its own shade.
     let back = select(0.5 * leaf, 0.0, is_front);

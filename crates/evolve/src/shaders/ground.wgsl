@@ -2,10 +2,16 @@
 // on it (grass.wgsl), so the blades are the color of the meadow they grow from.
 #define_import_path evolve::ground
 
-#import evolve::env::{env, vnoise, hash_u, grad2}
+#import evolve::env::{env, vnoise, gnoise, hash_u, grad2}
 
 fn tone(c: vec3<f32>) -> vec3<f32> {
     return pow(c, vec3<f32>(2.2));
+}
+
+/// 1 while noise of frequency `f` (per meter) is well resolved, fading to 0 before it aliases.
+/// `px` is meters per pixel.
+fn band(px: f32, f: f32) -> f32 {
+    return 1.0 - smoothstep(0.25 / f, 0.6 / f, px);
 }
 
 /// The slope of `gnoise` (d/dx, d/dy), for the price of one look at the noise.
@@ -127,4 +133,130 @@ fn rock_cover(slope: f32, height01: f32, big: f32, n1: f32, n2: f32) -> f32 {
 fn sand_cover(above: f32, slope: f32, big: f32, n1: f32, n2: f32) -> f32 {
     let beach_top = 0.6 + 1.0 * big + 0.35 * n1 + 0.25 * (n2 - 0.5);
     return (1.0 - smoothstep(beach_top - 0.16, beach_top + 0.16, above)) * (1.0 - smoothstep(0.3, 0.45, slope));
+}
+
+/// Texels along a side of the near map of shade. Must match shade.rs.
+const SHADE_NEAR: i32 = 512;
+
+fn shade_near(i: i32) -> f32 {
+    return f32((env.shade[i / 4] >> (u32(i % 4) * 8u)) & 255u) / 255.0;
+}
+
+fn shade_far(i: i32) -> vec3<f32> {
+    return unpack4x8unorm(env.shade[SHADE_NEAR * SHADE_NEAR / 4 + i]).xyz;
+}
+
+/// What stands on the ground around a spot keeps from it (shade.rs), 0 to 1 each: x the sky, by the
+/// crowns of trees; y the sky, by low things beside it (bushes, stones, trunks, creatures); z the
+/// sun or moon, by the shadows of crowns.
+fn standing(xz: vec2<f32>) -> vec3<f32> {
+    let far = env.shade_far;
+    if (far.y < 2.0) {
+        return vec3<f32>(0.0);
+    }
+    let g = clamp((xz - far.x) * far.z - 0.5, vec2<f32>(0.0), vec2<f32>(far.y - 1.001));
+    let c = vec2<i32>(g);
+    let f = g - vec2<f32>(c);
+    let n = i32(far.y);
+    let k = c.y * n + c.x;
+    var dark = mix(mix(shade_far(k), shade_far(k + 1), f.x), mix(shade_far(k + n), shade_far(k + n + 1), f.x), f.y);
+    // Finer near the camera, blending into the far map at its edges.
+    let near = env.shade_near;
+    let q = (xz - near.xy) * near.z;
+    let edge = min(min(q.x, q.y), f32(SHADE_NEAR) - max(q.x, q.y)) - 2.0;
+    if (edge > 0.0 && near.w > 0.0) {
+        // Quadratic B-spline over 3 by 3 texels: straight between them, close up its squares showed.
+        let m = vec2<i32>(q);
+        let d = q - vec2<f32>(m) - 0.5;
+        let wx = vec3<f32>(0.5 * (0.5 - d.x) * (0.5 - d.x), 0.75 - d.x * d.x, 0.5 * (0.5 + d.x) * (0.5 + d.x));
+        let wz = vec3<f32>(0.5 * (0.5 - d.y) * (0.5 - d.y), 0.75 - d.y * d.y, 0.5 * (0.5 + d.y) * (0.5 + d.y));
+        var low = 0.0;
+        for (var i = 0; i < 3; i++) {
+            let row = (m.y + i - 1) * SHADE_NEAR + m.x;
+            low += wz[i] * dot(wx, vec3<f32>(shade_near(row - 1), shade_near(row), shade_near(row + 1)));
+        }
+        dark.y = mix(dark.y, low, min(edge / 48.0, 1.0) * near.w);
+    }
+    return dark * env.shade_deep.xyz;
+}
+
+/// The share of the sky's light left at a spot, by its `standing`.
+fn sky_left(dark: vec3<f32>) -> f32 {
+    return (1.0 - dark.x) * (1.0 - dark.y);
+}
+
+/// Meadow grown under trees: thinner, over brown litter and moss.
+fn under_trees(meadow: vec3<f32>, dark: vec3<f32>, n1: f32, n2: f32) -> vec3<f32> {
+    let k = litter(dark, n1);
+    if (k <= 0.0) {
+        return meadow;
+    }
+    let bed = mix(tone(vec3<f32>(0.33, 0.27, 0.15)), tone(vec3<f32>(0.27, 0.32, 0.13)), smoothstep(0.35, 0.65, n2));
+    return mix(meadow, bed, k);
+}
+
+/// How much of the ground is litter, by how thick the crowns stand over it.
+fn litter(dark: vec3<f32>, n1: f32) -> f32 {
+    return smoothstep(0.28, 0.62, dark.x + (n1 - 0.5) * 0.25) * env.shade_deep.w;
+}
+
+/// The earth where the land is cut off at the side of the map (water.wgsl paints it): turf and dark
+/// topsoil with roots hanging in it, clay with stones, then beds of rock, wet where the sea reaches.
+/// `u` is how far along the cut `p` is, `under` how far below the turf, `px` meters per pixel.
+fn cut_earth(p: vec3<f32>, u: f32, under: f32, px: f32) -> vec3<f32> {
+    let above = p.y - env.world.x;
+    let q = vec2<f32>(u, p.y);
+    let n1 = gnoise(q * 0.8);
+    let n2 = mix(0.5, gnoise(q * 4.3), band(px, 4.3));
+    let n3 = mix(0.5, gnoise(q * 13.0), band(px, 13.0));
+
+    // Beds of rock, tilted and folded as the ones on the hills are, each its own shade, a lip of
+    // light along its top and a dark seam under it.
+    let level = dot(p, vec3<f32>(0.14, 1.0, 0.09)) * 1.3 + (vnoise(vec2<f32>(u * 0.045, 7.0)) - 0.5) * 6.0 + (n1 - 0.5) * 0.4;
+    let s = level + 0.36 * sin(level * 2.3);
+    let bed = i32(floor(s));
+    let f = fract(s);
+    let own = cell_rand(vec2<i32>(bed, 23));
+    let along = u * 0.55 + f32(bed) * 0.37 + (n2 - 0.5) * 0.25;
+    let block = cell_rand(vec2<i32>(bed, i32(floor(along)) + 100));
+    let tint = 0.12 + 0.7 * own.x + (block.x - 0.5) * 0.2 + (n1 - 0.5) * 0.5 + (n2 - 0.5) * 0.6 + (n3 - 0.5) * 0.5;
+    var earth = mix(tone(vec3<f32>(0.33, 0.29, 0.25)), tone(vec3<f32>(0.62, 0.55, 0.45)), clamp(tint, 0.0, 1.0));
+    earth *= mix(vec3<f32>(1.0), vec3<f32>(1.22, 0.95, 0.70), step(0.6, own.y) * 0.8);
+    earth *= 1.0 + 0.10 * sin(s * 27.0 + (n1 - 0.5) * 9.0) * band(px, 7.0) * step(0.4, own.z);
+    let joint = smoothstep(0.455, 0.49, abs(fract(along) - 0.5)) * step(0.45, block.y) * band(px, 4.0);
+    let seam = (1.0 - smoothstep(0.0, 0.16, f)) * band(px, 1.6);
+    earth *= (1.0 - 0.55 * max(seam, joint)) * (1.0 + 0.22 * smoothstep(0.7, 0.95, f) * band(px, 1.6));
+
+    // Clay, thicker here and thinner there, with stones in it, more of them lower down.
+    let deep = 0.7 + 1.5 * vnoise(vec2<f32>(u * 0.11, 3.0)) + (n1 - 0.5) * 0.5;
+    if (under < deep + 0.4) {
+        let down = clamp(under / deep, 0.0, 1.0);
+        var soil = mix(tone(vec3<f32>(0.36, 0.26, 0.16)), tone(vec3<f32>(0.52, 0.41, 0.27)), down) * (0.75 + 0.35 * n2 + 0.3 * (n3 - 0.5));
+        let stone = nearest_point(q * vec2<f32>(2.0, 2.7));
+        let size = 0.16 + 0.2 * fract(stone.w * 7.0);
+        let is_stone = (1.0 - smoothstep(size - 0.05, size, stone.z)) * step(mix(0.95, 0.5, down), stone.w) * band(px, 3.0);
+        // Lit from above, in shade below.
+        soil = mix(soil, tone(vec3<f32>(0.55, 0.51, 0.45)) * (0.85 - 1.6 * stone.y), is_stone);
+        soil = mix(soil, tone(vec3<f32>(0.19, 0.13, 0.08)), 1.0 - smoothstep(0.2, 0.55, under + (n2 - 0.5) * 0.3));
+        // Roots, tapering as they go down.
+        let c = floor(u / 0.9);
+        let r = cell_rand(vec2<i32>(i32(c), 5));
+        let long = 0.5 + 1.5 * r.y;
+        let thick = 0.05 * (1.0 - under / long);
+        if (thick > 0.0 && r.z > 0.3) {
+            let at = (c + 0.2 + 0.6 * r.x) * 0.9 + (vnoise(vec2<f32>(p.y * 2.3, c * 7.0)) - 0.5) * 0.3;
+            let root = 1.0 - smoothstep(thick * 0.6, thick + px, abs(u - at));
+            soil = mix(soil, tone(vec3<f32>(0.47, 0.37, 0.25)), root * 0.8 * band(px, 3.0));
+        }
+        soil = mix(soil, tone(vec3<f32>(0.25, 0.33, 0.13)), 1.0 - smoothstep(0.05, 0.14, under + (n3 - 0.5) * 0.12));
+        earth = mix(soil, earth, smoothstep(deep - 0.12, deep + 0.12, under + (n2 - 0.5) * 0.4));
+    }
+
+    // Water seeping out over the rock, and the sea's reach, dark and a little green.
+    let seep = smoothstep(0.6, 0.75, vnoise(vec2<f32>(u * 0.9, above * 0.07 + 2.0))) * smoothstep(0.8, 1.4, under / deep);
+    earth *= 1.0 - 0.28 * seep;
+    let reach = 0.55 + 0.9 * env.sea.y + (n1 - 0.5) * 0.4;
+    let wet = 1.0 - smoothstep(reach * 0.55, reach, above);
+    earth = mix(earth, earth * vec3<f32>(0.42, 0.47, 0.38), wet);
+    return earth;
 }

@@ -21,6 +21,7 @@ mod recording;
 mod reports;
 mod scene;
 mod settings;
+mod shade;
 mod skin;
 mod sky;
 mod splash;
@@ -336,6 +337,7 @@ fn main() -> AppExit {
             observatory::ObservatoryPlugin,
             flow::FlowPlugin,
             grass::GrassPlugin,
+            shade::ShadePlugin,
             settings::SettingsPlugin,
             skin::SkinPlugin,
         ))

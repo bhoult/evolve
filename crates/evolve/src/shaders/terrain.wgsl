@@ -6,7 +6,7 @@
 // buffer, interpolated smoothly per pixel. The surface of deep water is a second mesh whose UV is
 // (depth, -1). Drawn deferred (for ray-traced lighting, raytracing.rs) it only writes what the
 // ground is; the lighting is worked out later.
-#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, TUSSOCKS}
+#import evolve::ground::{band, meadow, rock_cover, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, standing, sky_left, under_trees, TUSSOCKS}
 #import bevy_pbr::pbr_fragment::pbr_input_from_standard_material
 #ifdef PREPASS_PIPELINE
 #import bevy_pbr::{
@@ -157,11 +157,6 @@ fn caustics(p: vec2<f32>, t: f32) -> f32 {
     return pow(smoothstep(0.2, 0.75, min(a, b)), 3.0);
 }
 
-/// 1 while noise of frequency `f` (per meter) is well resolved, fading to 0 before it aliases.
-fn band(px: f32, f: f32) -> f32 {
-    return 1.0 - smoothstep(0.25 / f, 0.6 / f, px);
-}
-
 /// Triplanar noise: projected along whichever axes the ground faces, so cliffs don't smear it.
 fn ground_noise(p: vec3<f32>, w: vec3<f32>, f: f32) -> f32 {
     var v = 0.0;
@@ -251,7 +246,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let sandy = sand_cover(above, slope, big, n1, n2);
     // Close up there's much to work out, and only where grass shows.
     let turf = rockiness < 1.0 && sandy < 1.0;
-    var grass = meadow(p.xz, fert, big, n1);
+    let stood = standing(p.xz);
+    var grass = under_trees(meadow(p.xz, fert, big, n1), stood, n1, n2);
     // The sky's light in the gaps between tussocks, underfoot only: from farther off a slope with no
     // sun on it, lit by the sky alone, looked like clipped hedge.
     var gaps = 1.0;
@@ -474,10 +470,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.perceptual_roughness = rough;
     // Cloud shadows dim the direct light only. Darkening the base color dims the ambient diffuse
     // too, so that part is added back (Bevy's ambient diffuse term with the albedo lost).
-    let shade = cloud_shadow(p);
+    var shade = cloud_shadow(p);
+#ifndef PREPASS_PIPELINE
+    // So do the crowns' shadows, past where the real ones stop.
+    if (env.light.w > 0.5) {
+        shade *= 1.0 - stood.z * smoothstep(0.75 * env.light.w, env.light.w, distance(p, view.world_position));
+    }
+#endif
     pbr.material.base_color = vec4<f32>(col * shade, 1.0);
 
-    pbr.diffuse_occlusion *= mix(open_sky(slope, dip) * gaps, 1.0, max(cover, 1.0 - smoothstep(-0.2, 0.3, above)));
+    pbr.diffuse_occlusion *= mix(open_sky(slope, dip) * gaps * sky_left(stood), 1.0, max(cover, 1.0 - smoothstep(-0.2, 0.3, above)));
 
 #ifdef PREPASS_PIPELINE
     // Without the ambient put back under cloud shadows or the sky mirrored in wet ground.

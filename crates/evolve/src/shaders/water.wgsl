@@ -6,6 +6,7 @@
     view_transformations::position_world_to_clip,
 }
 #import evolve::env::{env, sky_clear, sky_over, fog_factor, fog_color, vnoise, vnoise_d, fbm, hash3i, TAU}
+#import evolve::ground::cut_earth
 #import evolve::heights::terrain_height
 #import evolve::inland::{short_waves, glitter}
 
@@ -207,11 +208,7 @@ fn cut_side(eye: vec3<f32>, to: vec3<f32>, half: f32) -> vec4<f32> {
     let on_x = near.x > near.y;
     let n = select(vec3<f32>(0.0, 0.0, -sign(to.z)), vec3<f32>(-sign(to.x), 0.0, 0.0), on_x);
     let u = select(p.x, p.z, on_x);
-    let layers = vnoise(vec2<f32>(u * 0.05, p.y * 1.6 + vnoise(vec2<f32>(u * 0.12, 3.0)) * 2.0));
-    let grain = vnoise(vec2<f32>(u * 0.7, p.y * 1.3));
-    var earth = mix(vec3<f32>(0.10, 0.075, 0.05), vec3<f32>(0.22, 0.17, 0.115), layers) * (0.8 + 0.4 * grain);
-    earth = mix(vec3<f32>(0.055, 0.036, 0.02), earth, smoothstep(0.25, 0.7, under + (grain - 0.5) * 0.4));
-    earth *= mix(0.45, 1.0, smoothstep(0.1, 0.7, p.y - env.world.x));
+    let earth = cut_earth(p, u, under, distance(eye, p) * 0.0011);
     let light = env.ambient.rgb * 1.2 + env.sun_color.rgb * max(dot(n, env.sun.xyz), 0.0) * 0.35
         + env.moon_color.rgb * max(dot(n, env.moon.xyz), 0.0) * 0.35;
     return vec4<f32>(earth * light, 1.0);

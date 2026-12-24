@@ -12,7 +12,7 @@
     mesh_view_bindings::{lights, view},
 }
 #import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
-#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough}
+#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough, standing, sky_left, under_trees, litter}
 
 // Must match grass.rs.
 struct Patch {
@@ -113,7 +113,9 @@ fn vertex(v: Vertex) -> VertexOutput {
     // Thinner on poor soil, in clumps where the ground shows its tussocks.
     let tuft = tussock(root, n1, n2);
     let clump = 1.0 - smoothstep(0.3, 0.75, tuft.z);
-    let cover = grows * mix(0.6, 1.0, clamp(soil.x + clump * 0.5, 0.0, 1.0));
+    // And under trees.
+    let stood = standing(root);
+    let cover = grows * mix(0.6, 1.0, clamp(soil.x + clump * 0.5, 0.0, 1.0)) * (1.0 - 0.6 * litter(stood, n1));
     // The last blades to stay at any distance shrink away rather than vanish.
     let room = kept * cover;
     let stands = smoothstep(0.0, 0.25, (room - rank) / max(kept, 0.01));
@@ -152,7 +154,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     // The ground's color there, in its tussocks' shades; darker at the root, paler at the tip.
     // Far off it closes on the ground's own.
     let near = 1.0 - smoothstep(10.0, REACH * 0.9, d);
-    var c = meadow(root, soil.x, big, n1) * (0.82 + 0.28 * n2) * (1.0 + tussock_shade(tuft));
+    var c = under_trees(meadow(root, soil.x, big, n1), stood, n1, n2) * (0.82 + 0.28 * n2) * (1.0 + tussock_shade(tuft));
     c *= mix(1.0, mix(0.68, 1.4, up) * (0.82 + 0.36 * r.z), 0.35 + 0.65 * near);
     // Some blades have gone to straw.
     let dry = step(0.9, r.y) * (1.0 - 0.6 * soil.x) * near;
@@ -169,7 +171,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     // How rough (wet blades shine as the wet ground does), and how much sun the clouds let through:
     // it hardly changes along a blade, and there are far fewer corners than pixels.
     out.uv = vec2<f32>(wet_rough(0.95, wetness, dip), cloud_shadow(wp));
-    out.color = vec4<f32>(c, open_sky(slope, dip));
+    out.color = vec4<f32>(c, open_sky(slope, dip) * sky_left(stood));
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index = v.instance_index;
 #endif
