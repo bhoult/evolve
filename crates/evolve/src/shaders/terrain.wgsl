@@ -6,7 +6,7 @@
 // buffer, interpolated smoothly per pixel. The surface of deep water is a second mesh whose UV is
 // (depth, -1). Drawn deferred (for ray-traced lighting, raytracing.rs) it only writes what the
 // ground is; the lighting is worked out later.
-#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, TUSSOCKS}
+#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, TUSSOCKS}
 #import bevy_pbr::pbr_fragment::pbr_input_from_standard_material
 #ifdef PREPASS_PIPELINE
 #import bevy_pbr::{
@@ -165,16 +165,41 @@ fn band(px: f32, f: f32) -> f32 {
 /// Triplanar noise: projected along whichever axes the ground faces, so cliffs don't smear it.
 fn ground_noise(p: vec3<f32>, w: vec3<f32>, f: f32) -> f32 {
     var v = 0.0;
-    if (w.y > 0.01) {
+    if (w.y > 0.0) {
         v += gnoise(p.xz * f) * w.y;
     }
-    if (w.x > 0.01) {
+    if (w.x > 0.0) {
         v += gnoise(p.zy * f + 13.7) * w.x;
     }
-    if (w.z > 0.01) {
+    if (w.z > 0.0) {
         v += gnoise(p.xy * f + 31.1) * w.z;
     }
     return v;
+}
+
+/// The slope of `ground_noise` in space.
+fn ground_noise_slope(p: vec3<f32>, w: vec3<f32>, f: f32) -> vec3<f32> {
+    var g = vec3<f32>(0.0);
+    if (w.y > 0.0) {
+        let s = gnoise_slope(p.xz * f) * w.y;
+        g += vec3<f32>(s.x, 0.0, s.y);
+    }
+    if (w.x > 0.0) {
+        let s = gnoise_slope(p.zy * f + 13.7) * w.x;
+        g += vec3<f32>(0.0, s.y, s.x);
+    }
+    if (w.z > 0.0) {
+        g += vec3<f32>(gnoise_slope(p.xy * f + 31.1) * w.z, 0.0);
+    }
+    return g * f;
+}
+
+/// `ground_noise` as far off as it can be made out, and its average past that.
+fn ground_detail(p: vec3<f32>, w: vec3<f32>, f: f32, seen: f32) -> f32 {
+    if (seen <= 0.0) {
+        return 0.5;
+    }
+    return mix(0.5, ground_noise(p, w, f), seen);
 }
 
 /// Clods and pebbles of bare earth: a factor on its color.
@@ -206,25 +231,35 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let mid = band(px, 0.8);
     let fine = band(px, 4.3);
 
-    // Triplanar weights, sharpened so mostly one projection is sampled.
+    // Triplanar weights, sharpened so mostly one projection is sampled: on anything less steep than
+    // about 25 degrees only the one from above, which is what the blades of grass go by too.
     var tw = pow(abs(n), vec3<f32>(4.0));
+    tw = max(tw / (tw.x + tw.y + tw.z) - 0.05, vec3<f32>(0.0));
     tw = tw / (tw.x + tw.y + tw.z);
 
     let big = fbm(p.xz * 0.035, 3);
-    let n1 = mix(0.5, ground_noise(p, tw, 0.8), mid);
-    let n2 = mix(0.5, ground_noise(p, tw, 4.3), fine);
-    let n3 = mix(0.5, ground_noise(p, tw, 13.0), band(px, 13.0));
+    let n1 = ground_detail(p, tw, 0.8, mid);
+    let n2 = ground_detail(p, tw, 4.3, fine);
+    let n3 = ground_detail(p, tw, 13.0, band(px, 13.0));
 
     let sand_dry = lin(vec3<f32>(0.84, 0.77, 0.60));
     let sand_wet = lin(vec3<f32>(0.52, 0.45, 0.34));
     let seabed = lin(vec3<f32>(0.66, 0.62, 0.48));
     let seabed_deep = lin(vec3<f32>(0.30, 0.34, 0.30));
     // Land: grass by fertility in patches and tussocks, rock on steep slopes and high ground.
+    let rockiness = rock_cover(slope, above / th, big, n1, n2);
+    let sandy = sand_cover(above, slope, big, n1, n2);
+    // Close up there's much to work out, and only where grass shows.
+    let turf = rockiness < 1.0 && sandy < 1.0;
     var grass = meadow(p.xz, fert, big, n1);
+    // The sky's light in the gaps between tussocks.
+    var gaps = 1.0;
     grass *= 0.82 + 0.28 * n2 + 0.24 * (n3 - 0.5);
     let tufts = band(px, TUSSOCKS * 1.4);
-    if (tufts > 0.0) {
-        grass *= 1.0 + tussock_shade(tussock(p.xz, n1, n2)) * tufts;
+    if (tufts > 0.0 && turf) {
+        let tuft = tussock(p.xz, n1, n2);
+        grass *= 1.0 + tussock_shade(tuft) * tufts;
+        gaps -= 0.35 * smoothstep(0.3, 0.75, tuft.z) * tufts * (1.0 - rockiness) * (1.0 - sandy);
         // Dead leaves lie about where the growth is rank.
         let leaf = speck(p.xz * 5.0);
         let litter = band(px, 9.0) * smoothstep(0.5, 0.75, fert + (big - 0.5)) * step(0.84, leaf.z);
@@ -236,17 +271,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     // Closer, a grain of blades, coarser and then finer.
     let grain = band(px, 18.0);
-    if (grain > 0.0) {
+    if (grain > 0.0 && turf) {
         let blades = vnoise(p.xz * vec2<f32>(21.0, 13.0)) * 0.5 + vnoise(p.xz * vec2<f32>(11.0, 24.0) + 5.0) * 0.5;
         grass *= 1.0 + (blades - 0.5) * 0.5 * grain;
     }
     let closeup = band(px, 40.0);
-    if (closeup > 0.0) {
+    if (closeup > 0.0 && turf) {
         let blades = vnoise(p.xz * vec2<f32>(48.0, 31.0)) * 0.6 + vnoise(p.xz * vec2<f32>(23.0, 61.0)) * 0.4;
         grass *= 1.0 + (blades - 0.5) * 0.6 * closeup;
     }
-    let height01 = above / th;
-    let rockiness = rock_cover(slope, height01, big, n1, n2);
     // How far the rock's ledges and the sand's ripples tilt the surface; added to the bumps below.
     var relief = vec3<f32>(0.0);
     var col = grass;
@@ -289,7 +322,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Beach: sand paler where it's drier, blown into ripples, with grit, bits of shell and, above
     // the reach of the waves, a line of weed they left.
-    let sandy = sand_cover(above, slope, big, n1, n2);
     let wash = 0.25 + env.sea.y * 0.7;
     if (sandy > 0.0 && above > -0.3) {
         var sand = sand_dry * (0.86 + 0.14 * n2 + 0.16 * (n3 - 0.5)) * (0.94 + 0.12 * smoothstep(0.3, 1.2, above));
@@ -342,7 +374,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Feet wear the grass to bare earth along well-used paths, and wet paths turn to mud.
     let worn = in.color.a;
-    let wet_here = surface_at(p.xz);
+    // None of it shows on the sea floor.
+    var wet_here = vec2<f32>(0.0);
+    if (above > -0.25) {
+        wet_here = surface_at(p.xz);
+    }
     let water = wet_here.x;
     let soil_wet = wet_here.y;
     var lake = false;
@@ -372,8 +408,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Rain darkens dry ground and gives it a soft sheen; soaked soil stays dark after it stops.
     let wetness = max(env.weather.w, soil_wet * 0.8) * smoothstep(-0.2, 0.3, above);
-    col *= 1.0 - 0.35 * wetness;
-    rough = mix(rough, 0.55, wetness);
+    let dip = dips(big, n1);
+    col *= wet_shade(wetness, dip);
+    rough = wet_rough(rough, wetness, dip);
 
     // How far apart neighbouring pixels are on the ground. (Derivatives need uniform control flow.)
     let ax = dpdx(p.xz);
@@ -420,18 +457,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let toward = smoothstep(-0.05, 0.3, dot(n, env.light.xyz));
     let bump = (0.1 + 0.3 * rockiness * (1.0 - sandy)) * band(px, 2.1) * toward * (1.0 - cover);
     if (bump > 0.01) {
-        let e = 0.08;
-        var grad = vec3<f32>(0.0);
+        var grad = ground_noise_slope(p, tw, 2.1);
         let fine_bump = band(px, 5.3);
-        let octaves = select(1, 2, fine_bump > 0.0);
-        for (var o = 0; o < octaves; o++) {
-            let f = select(2.1, 5.3, o == 1);
-            let amp = select(1.0, 0.4 * fine_bump, o == 1);
-            let b0 = ground_noise(p, tw, f);
-            let bx = ground_noise(p + vec3<f32>(e, 0.0, 0.0), tw, f);
-            let by = ground_noise(p + vec3<f32>(0.0, e, 0.0), tw, f);
-            let bz = ground_noise(p + vec3<f32>(0.0, 0.0, e), tw, f);
-            grad += vec3<f32>(bx - b0, by - b0, bz - b0) / e * amp;
+        if (fine_bump > 0.0) {
+            grad += ground_noise_slope(p, tw, 5.3) * 0.32 * fine_bump;
         }
         pbr.N = normalize(pbr.N - (grad - n * dot(grad, n)) * bump * 0.3);
     }
@@ -446,6 +475,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // too, so that part is added back (Bevy's ambient diffuse term with the albedo lost).
     let shade = cloud_shadow(p);
     pbr.material.base_color = vec4<f32>(col * shade, 1.0);
+
+    pbr.diffuse_occlusion *= mix(open_sky(slope, dip) * gaps, 1.0, max(cover, 1.0 - smoothstep(-0.2, 0.3, above)));
 
 #ifdef PREPASS_PIPELINE
     // Without the ambient put back under cloud shadows or the sky mirrored in wet ground.

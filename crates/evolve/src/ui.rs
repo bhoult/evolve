@@ -291,8 +291,14 @@ pub struct KeysInUse {
 /// Whether the single-key shortcuts may act: not while typing, nor with Ctrl, Alt or Super held
 /// (Ctrl+C copies). Space and Esc have more to ask, of `KeysInUse`.
 pub fn keys_free(in_use: Res<KeysInUse>, keys: Res<ButtonInput<KeyCode>>) -> bool {
-    use KeyCode::*;
-    !in_use.typing && !keys.any_pressed([ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight])
+    in_use.free(&keys)
+}
+
+impl KeysInUse {
+    pub fn free(&self, keys: &ButtonInput<KeyCode>) -> bool {
+        use KeyCode::*;
+        !self.typing && !keys.any_pressed([ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight])
+    }
 }
 
 fn keys_in_use(mut contexts: EguiContexts, mut in_use: ResMut<KeysInUse>) -> Result {

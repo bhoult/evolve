@@ -12,7 +12,7 @@
     mesh_view_bindings::{lights, view},
 }
 #import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
-#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade}
+#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough}
 
 // Must match grass.rs.
 struct Patch {
@@ -88,6 +88,12 @@ fn vertex(v: Vertex) -> VertexOutput {
         return hidden();
     }
 
+    // Nor any outside the picture: a tile is 8 m wide, and much of one may be.
+    let at = position_world_to_clip(vec3<f32>(root.x, base, root.y));
+    if (at.w < -1.0 || any(abs(at.xy) > vec2<f32>(at.w + 1.5))) {
+        return hidden();
+    }
+
     // The same noise as terrain.wgsl, so grass stops where the ground's color does.
     let big = fbm(root * 0.035, 3);
     let n1 = gnoise(root * 0.8);
@@ -152,16 +158,18 @@ fn vertex(v: Vertex) -> VertexOutput {
     let dry = step(0.9, r.y) * (1.0 - 0.6 * soil.x) * near;
     c = mix(c, vec3<f32>(0.33, 0.33, 0.08) * mix(0.6, 1.2, up), dry * 0.5);
     let wetness = max(env.weather.w, soil.w * 0.8);
-    c *= 1.0 - 0.35 * wetness;
+    let dip = dips(big, n1);
+    c *= wet_shade(wetness, dip);
 
     var out: VertexOutput;
     out.world_position = vec4<f32>(wp, 1.0);
     out.position = position_world_to_clip(wp);
     // Lit as the ground is, with a little of the blade's own roundness.
     out.world_normal = normalize(n + vec3<f32>(across.x, 0.0, across.y) * v.uv.x * 0.35 * near);
-    // How rough: wet blades shine as the wet ground does.
-    out.uv = vec2<f32>(mix(0.95, 0.55, wetness), 0.0);
-    out.color = vec4<f32>(c, 1.0);
+    // How rough (wet blades shine as the wet ground does), and how much sun the clouds let through:
+    // it hardly changes along a blade, and there are far fewer corners than pixels.
+    out.uv = vec2<f32>(wet_rough(0.95, wetness, dip), cloud_shadow(wp));
+    out.color = vec4<f32>(c, open_sky(slope, dip));
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index = v.instance_index;
 #endif
@@ -176,8 +184,9 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     pbr.material.perceptual_roughness = in.uv.x;
     // Under cloud shadows, as terrain.wgsl does it.
     let col = in.color.rgb;
-    let shade = cloud_shadow(in.world_position.xyz);
+    let shade = in.uv.y;
     pbr.material.base_color = vec4<f32>(col * shade, 1.0);
+    pbr.diffuse_occlusion *= in.color.a;
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr);
     let ndv = max(dot(pbr.N, pbr.V), 0.0001);

@@ -59,13 +59,13 @@ cargo run --release -p evolve-sim --bin evolve-headless -- --minutes 120 --repor
 
 | | |
 |---|---|
-| Right-drag / middle-drag / scroll | orbit / pan / zoom |
+| Right-drag / middle-drag / scroll | orbit / pan / zoom toward the cursor |
 | WASD, Q/E | move, turn |
-| F | follow the selected creature (opens its brain view) |
+| F | follow the selected creature (opens its brain view); from farther out than 60 m, with it well off the middle of the view, the camera closes in to 25 m |
 | C | director: the camera runs itself (any camera input takes over again) |
 | M | mute; the volume slider is in the toolbar |
 | 1-8 | tools: select and drag, plant food, meat, rock, boulder, drop creature, remove, stones (the powers are in the Powers menu) |
-| Left click | use the tool. With Select, click a creature to inspect it, or hold and drag to carry it (scroll lifts it) |
+| Left click | use the tool. With Select, click a creature to inspect it, or hold and drag to carry it (scroll lifts it). A click within about 9 pixels of one (on a screen 900 high) takes it |
 | Space twice, Space, `.` | pause (one press only asks: Space is easy to hit by mistake), run again, single step |
 | + / - | speed (¼× up to Max) |
 | F5 / F9 | quick save / quick load |
@@ -97,10 +97,12 @@ places, laid out for the new size.
   best swimmer, the fastest steady walker, the most evolved creature, the biggest brain, the
   strangest body, or the island itself at sunrise, at sunset, at night and in storms.
 - *How it moves:* it circles the subject slowly, then glides to the next thing, flying up and over
-  for long moves. It follows the subject's center of mass on a damped spring (as does F), so a
+  for long moves, higher where trees stand in the way; where every way there is full of leaves it
+  cuts instead. Creatures under water are filmed from above, more steeply the deeper they are. It
+  follows the subject's center of mass on a damped spring (as does F), so a
   creature thrashing about doesn't shake the view.
 - *Pace:* each shot gets its own length, mostly 10 to 25 seconds, and now and then it lingers two
-  or three times as long. Captions fade after about 10 seconds, so a long shot has a clean screen.
+  or three times as long. A caption comes up once the camera is nearly there. Captions fade after about 10 seconds, so a long shot has a clean screen.
 - *Variety:* it avoids repeating itself, and once a shot is half over it cuts away for a kill or
   a record somewhere else (births are too common to cut in for).
 - *Paused:* a notice at the top of the screen says so (Space runs it again).
