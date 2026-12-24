@@ -738,10 +738,15 @@ fn conifer(variant: usize, detail: Detail) -> Mesh {
                     let mut notch = place(step(0), 0.0, bright(0.0));
                     for k in 0..TWIGS {
                         let (s, next) = (step(k), step(k + 1));
-                        let tip_at = (s + 0.21).min(1.02);
-                        let tip = place(tip_at, side * (width(s + 0.08) * 1.12), bright(tip_at) + 0.18);
-                        let after = if k + 1 == TWIGS { ridge[TWIGS] } else { place(next, side * width(next) * 0.62, bright(next) - 0.06) };
-                        for [a, b, c] in [[ridge[k], notch, after], [ridge[k], after, ridge[k + 1]], [notch, tip, after]] {
+                        let tip_at = s + 0.2;
+                        let after = if k + 1 == TWIGS { ridge[TWIGS] } else { place(next, side * width(next) * 0.55, bright(next) - 0.06) };
+                        let mut parts = vec![[ridge[k], notch, after], [ridge[k], after, ridge[k + 1]]];
+                        // The bough itself ends in a point, without a twig on either side of it.
+                        if k + 1 < TWIGS {
+                            let tip = place(tip_at, side * width(s + 0.08) * 1.22, bright(tip_at) + 0.18);
+                            parts.push([notch, tip, after]);
+                        }
+                        for [a, b, c] in parts {
                             faces.extend(if side > 0.0 { [a, b, c] } else { [a, c, b] });
                         }
                         notch = after;
