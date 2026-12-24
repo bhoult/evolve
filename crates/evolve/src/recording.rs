@@ -10,6 +10,7 @@
 
 use std::io::Write;
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -491,6 +492,8 @@ impl Ffmpeg {
             .args(codec)
             .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
             .arg(&path)
+            // Ctrl-C in the app's terminal is for the app, which then ends the file properly.
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log_file))
