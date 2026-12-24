@@ -91,10 +91,10 @@ fn vertex(v: Vertex) -> VertexOutput {
     out.clip = position_world_to_clip(world);
     if (dry > -0.3 && ground < env.world.x + 2.2) {
         // Its triangles don't match the ground's: drawn a little nearer than it is, or the sand
-        // would poke through.
+        // would poke through. Only a little, or it would cover the feet of what stands there.
         let to_cam = view.world_position - world;
         let d = length(to_cam);
-        let near = position_world_to_clip(world + to_cam / d * min((0.05 + 0.012 * d) * smoothstep(-0.3, 0.0, dry), 0.5 * d));
+        let near = position_world_to_clip(world + to_cam / d * min(min(0.05 + 0.005 * d, 0.25) * smoothstep(-0.3, 0.0, dry), 0.5 * d));
         out.clip.z = near.z / near.w * out.clip.w;
     }
     out.lift = disp.y;
