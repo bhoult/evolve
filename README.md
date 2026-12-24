@@ -44,7 +44,9 @@ SDF ray tracer, ray (`RAY=path/to/ray python3 tools/make-icon.py`).
 For ray-traced lighting (experimental, through Bevy Solari; it needs a GPU with hardware ray
 tracing), build with `--features raytracing` and run with `--raytracing`. Sun shadows and light
 bounced off the ground are then traced; water, rain, the sky and the lights of miracles aren't.
-The renderer shares the GPU with the creatures' brains, so the simulation runs slower with it.
+The renderer shares the GPU with the creatures' brains, so the simulation runs slower with it, and
+it draws at most 12 frames a second. It's rough: shadows come out nearly black, creatures are
+speckled, and trees stand still.
 
 A fresh world starts with random bodies that mostly flail and starve. Real walking usually
 appears after 40–60 simulated minutes, which is a few minutes of wall time at **Max** speed. To
@@ -113,9 +115,10 @@ places, laid out for the new size.
 
 **Sound** is synthesized as it plays; there are no sound files.
 - *Ambience:* wind that rises with the weather and the camera's height, in gusts, with leaves
-  rustling when trees are near; rain, with single drops over the wash; and surf where the view
-  takes in the shoreline, wave by wave, from the side the water is on. There are no birds or insects here; the only voices are the
-  creatures' own.
+  rustling when trees are near, and quieter at night; rain, with single drops over the wash; surf
+  where the view takes in the shoreline, wave by wave, from the side the water is on; and streams
+  near the camera. Under water it's all muffled. There are no birds or insects here; the only
+  voices are the creatures' own.
 - *Thunder:* follows each lightning flash after the time sound takes to travel from it, with a
   crack when close, plus distant rumbles in storms.
 - *Calls:* each creature's calls in its genetic voice: FM tones that can be pure, metallic or
@@ -124,13 +127,15 @@ places, laid out for the new size.
 - *Events:* thuds when bodies hit the ground (louder for harder falls, deeper for heavier parts),
   bites, kills, birth chimes, a rising arpeggio for a new generation (in the chimes' own
   scale), splashes and drowning bubbles.
+- *Powers:* a great wave roars from wherever its crest is, a totem goes in with a deep drum and a
+  hum that tells what it stirs, and new land comes down with a low boom.
 - *Distance:* events are full strength within 6 m of the camera and fade as 1/distance beyond:
   10 times quieter at 60 m, as sound does in open air. They come from where they happen (left or
   right). With distance they also lose their highs and echo more.
 - *Balance:* every sound has a target loudness, measured by a test with the broadcast loudness
   standard (ITU BS.1770, LUFS) and kept within 1.5 dB. Explosions are loudest (−10), then
-  close thunder (−12), hard landings and kills (−16), bites and splashes (−20), and a gale (−22).
-  Heavy rain sits under everything at −27. When too much sounds at once the quietest gives way,
+  close thunder (−12), hard landings, kills and bites (about −16), splashes (−20), and a gale (−22).
+  Heavy rain sits under them at −27, and streams under everything at −30. When too much sounds at once the quietest gives way,
   and a limiter keeps the sum from clipping.
 - *Device:* plays through PipeWire or PulseAudio when available, so it follows the desktop's
   choice of speakers, and reconnects by itself if the device reports an error, or stops asking for
@@ -788,7 +793,7 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
   shaders in `crates/evolve/src/shaders`:
   - *Sky:* a sky dome with sunrise and sunset colors, a sun and moon, stars, and clouds with some
     height to them, bright on top, that drift with the wind and darken in storms. Dawn and dusk
-    glow toward the sun.
+    glow toward the sun and light the land, and the moon has a halo.
   - *Ocean:* Gerstner waves that grow with the wind, depth-tinted from turquoise shallows to deep
     blue, with whitecaps and rain ripples, reaching the horizon. Surf runs in thin lines along the shore
     (placed by the water's depth over the slope of its bed), and a low sun leaves a glittering
@@ -800,12 +805,19 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
     Settings window turns them off, and ray-traced lighting goes without. They're only for looks:
     what creatures eat are the plants.
   - *Creatures:* rounded bodies, drawn within their physics shapes, with pale bellies and markings
-    of their own: hunters are striped and grazers spotted, and relatives are marked alike. Their
-    eyes blink. A thin rim shows the selected one. (Ray-traced, they go without markings.)
+    of their own: hunters are striped and grazers spotted, and relatives are marked alike (fainter
+    when creatures are colored by a number). Their eyes blink, and their mouths show teeth if they
+    hunt. Wounds show, and skin shines when wet. A glow along the edges tells their state, pulsing
+    for mating and drowning. A thin rim shows the selected one. (Ray-traced, they go without
+    markings.)
+  - *Meat:* haunches, rib cages and steaks.
   - *Plants:* grass as low flowering bushes and tufts, and trees at their real size (conifers, broadleaves and
     poplars) that sway in the wind and topple when they die, with fruit in their crowns and on the
-    ground.
-  - *Weather:* rain streaks, and lightning with flashes.
+    ground. Close up they have single leaves, fronds and petals; farther off, simpler shapes. Where
+    the ground has worn away under a tree it's drawn standing on the ground, so it can appear some
+    meters below where the physics has it.
+  - *Weather:* rain that falls at every depth of the view, haze that hides the distance, and
+    lightning that also flashes inside the clouds.
   - *Light:* the sun and moon light the scene, with shadows that scale with the camera's distance,
     and the sky fills them in from above.
 
