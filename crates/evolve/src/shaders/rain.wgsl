@@ -1,5 +1,6 @@
 // Rain streaks falling through a box that wraps around the camera. Each streak is one quad:
 // position holds its random seed, uv.x the side (-1, 1; the far layer -2, 2) and uv.y the end (0 top, 1 bottom).
+// One that has just reached the ground is a little crown of splash there instead.
 #import bevy_pbr::mesh_view_bindings::view
 #import evolve::env::{env, fog_factor, fog_color, hash_u}
 #import evolve::heights::terrain_height
@@ -14,6 +15,8 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
     @location(2) color: vec3<f32>,
+    // How far along a splash is, 0 to 1; below 0 for a streak.
+    @location(3) splash: f32,
 }
 
 // Must match RAIN_BOX in weather_fx.rs.
@@ -27,7 +30,17 @@ fn hidden() -> VertexOutput {
     out.uv = vec2<f32>(0.0);
     out.alpha = 0.0;
     out.color = vec3<f32>(0.0);
+    out.splash = -1.0;
     return out;
+}
+
+/// Seconds a splash lasts.
+const SPLASH: f32 = 0.17;
+
+fn rain_color(to_cam: vec3<f32>, d: f32) -> vec3<f32> {
+    let lit = env.ambient.rgb * 1.5 + env.horizon.rgb * 0.8 + env.sun_color.rgb * 0.03
+        + vec3<f32>(0.8, 0.85, 1.0) * env.ambient.w * 1.5;
+    return mix(lit, fog_color(-to_cam / max(d, 1e-3)), fog_factor(d));
 }
 
 @vertex
@@ -51,7 +64,27 @@ fn vertex(v: Vertex) -> VertexOutput {
     p = center + (fract((p - center) / box + 0.5) - 0.5) * box;
     let ground = max(terrain_height(p.xz), env.world.x);
     if (p.y < ground) {
-        return hidden();
+        let since = (ground - p.y) / -vel.y;
+        if (far || since > SPLASH) {
+            return hidden();
+        }
+        // Back along its way to where it struck.
+        let hit = p.xz - vel.xz * since;
+        let foot = vec3<f32>(hit.x, max(terrain_height(hit), env.world.x) + 0.01, hit.y);
+        let to_cam = cam - foot;
+        let d = length(to_cam);
+        let u = since / SPLASH;
+        let size = (0.035 + 0.06 * u) * (0.7 + 0.6 * fract(pick * 97.0));
+        let across = normalize(vec3<f32>(to_cam.z, 0.0, -to_cam.x) + vec3<f32>(1e-5, 0.0, 0.0));
+        let tall = normalize(cross(to_cam, across)) * -1.0;
+        let world = foot + across * sign(v.uv.x) * size + tall * sign(tall.y) * (1.0 - v.uv.y) * size;
+        var out: VertexOutput;
+        out.clip = view.clip_from_world * vec4<f32>(world + to_cam / max(d, 1e-3) * 0.05, 1.0);
+        out.uv = vec2<f32>(sign(v.uv.x), 1.0 - v.uv.y);
+        out.alpha = 0.6 * (1.0 - u) * (1.0 - smoothstep(9.0, 20.0, d));
+        out.color = rain_color(to_cam, d);
+        out.splash = u;
+        return out;
     }
     let speed = length(vel);
     let dir = vel / speed;
@@ -71,15 +104,20 @@ fn vertex(v: Vertex) -> VertexOutput {
     let near_fade = select(smoothstep(1.0, 4.0, d), smoothstep(12.0, 22.0, d), far);
     let far_fade = 1.0 - smoothstep(box.x * 0.25, box.x * 0.5, d);
     out.alpha = (0.13 + 0.03 * storm) * select(1.0, 1.8, far) * (0.005 / width * 0.7 + 0.3) * near_fade * far_fade;
-    let flash = env.ambient.w;
-    out.color = env.ambient.rgb * 1.5 + env.horizon.rgb * 0.8 + env.sun_color.rgb * 0.03
-        + vec3<f32>(0.8, 0.85, 1.0) * flash * 1.5;
-    out.color = mix(out.color, fog_color(-to_cam / max(d, 1e-3)), fog_factor(d));
+    out.color = rain_color(to_cam, d);
+    out.splash = -1.0;
     return out;
 }
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+    if (in.splash >= 0.0) {
+        // A thin crown, open at the top.
+        let r = length(in.uv);
+        let x = (r - 0.78) / 0.17;
+        let b = clamp(in.alpha * exp(-x * x) * smoothstep(1.0, 0.45, in.uv.y), 0.0, 1.0);
+        return vec4<f32>(in.color * b, b);
+    }
     let edge = 1.0 - abs(in.uv.x);
     let along = sin(in.uv.y * 3.14159);
     let a = clamp(in.alpha * edge * along, 0.0, 1.0);
