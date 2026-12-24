@@ -225,7 +225,8 @@ fn window(t: &Terrain, at: Vec2) -> Window {
     let across = 2.0 * (REACH + MARGIN);
     let stride = (across / cell / (WINDOW - 2) as f32).ceil().max(1.0) as usize;
     let step = cell * stride as f32;
-    let n = ((across / step).ceil() as usize + 1).min(WINDOW).min((t.res - 1) / stride + 1);
+    // One more than spans it, as `first` rounds the start down by up to a step.
+    let n = ((across / step).ceil() as usize + 2).min(WINDOW).min((t.res - 1) / stride + 1);
     let first = |c: f32| {
         let g = ((c - across * 0.5 + t.half()) / step).floor().max(0.0) as usize;
         g.min((t.res - 1) / stride + 1 - n) * stride
@@ -301,6 +302,8 @@ fn update_grass(
             tile.square = None;
             vis.set_if_neq(Visibility::Hidden);
         }
+        // Not kept while there's nothing to draw from it: an old terrain can be 100s of MB.
+        grass.from = None;
         return;
     }
     let now = time.elapsed_secs_f64();
@@ -371,6 +374,21 @@ mod tests {
         }
         assert_eq!(level_for(0.0), 0);
         assert_eq!(level_for(REACH), LEVELS.len() - 1);
+    }
+
+    #[test]
+    fn the_window_covers_the_reach_on_every_side() {
+        for (terrain_resolution, world_size) in [(33, 800.0), (177, 220.0), (1500, 220.0)] {
+            let p = evolve_sim::params::SimParams { terrain_resolution, world_size, ..default() };
+            let t = Terrain::generate(&p, 1);
+            for k in 0..40 {
+                let at = Vec2::new(k as f32 * 1.3 - 26.0, 26.0 - k as f32 * 0.9);
+                let w = window(&t, at);
+                let end = w.origin + (w.n - 1) as f32 * w.step;
+                let (low, high) = (at - (REACH + MARGIN), at + (REACH + MARGIN));
+                assert!(w.origin.cmple(low + 1e-2).all() && end.cmpge(high - 1e-2).all(), "{terrain_resolution} {at}: {} to {end}", w.origin);
+            }
+        }
     }
 
     #[test]

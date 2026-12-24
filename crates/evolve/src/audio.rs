@@ -1,8 +1,8 @@
-//! Sound, all synthesized (no sound files): wind, rain, surf and thunder, set by the weather and
-//! where the camera is; the creatures' own calls, each in its genetic voice; and bites, kills,
-//! births, new generations, splashes, bubbles and bodies hitting the ground. Every sound comes
-//! from where it happens (left or right); with distance from the camera it fades, dulls and
-//! echoes more.
+//! Sound, all synthesized (no sound files): wind, rain, surf, streams and thunder, set by the
+//! weather, the time of day and where the camera is; the creatures' own calls, each in its
+//! genetic voice; bites, kills, births, new generations, splashes, bubbles and bodies hitting the
+//! ground; and acts of god. Every sound comes from where it happens (left or right); with
+//! distance from the camera it fades, dulls and echoes more, and under water it's muffled.
 //!
 //! The synth (`synth.rs`) runs on the audio device's thread (cpal). Bevy hands it ambience levels
 //! through atomics and one-shot sounds through a channel, so the two never wait on each other.
@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
+use evolve_sim::acts::{TSUNAMI_HEIGHT, TotemKind};
 use evolve_sim::snapshot::HighlightKind;
+use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
 use crate::weather_fx::LightningStrike;
@@ -284,6 +286,41 @@ fn distance_gain(d: f32) -> f32 {
     (NEAR / d.max(NEAR)).min(1.0)
 }
 
+/// Listens for running water at a few dozen spots around `around` (more of them close by): how
+/// much there is, weighted by how near `ear` it is, and which way it lies (x, z; as long as the
+/// amount if it's all on one side). Only a sample: streams are narrow, so average a few.
+fn running_water(t: &Terrain, sea: f32, around: Vec2, ear: Vec3, rng: &mut u32) -> (f32, Vec2) {
+    const SPOTS: usize = 60;
+    /// How far around it listens, m.
+    const REACH: f32 = 45.0;
+    if t.water.len() != t.heights.len() {
+        return (0.0, Vec2::ZERO);
+    }
+    let half = t.half() - 1.0;
+    let (mut sum, mut side) = (0.0, Vec2::ZERO);
+    for _ in 0..SPOTS {
+        let off = Vec2::from_angle(rand(rng) * TAU) * REACH * rand(rng);
+        let p = around + off;
+        if p.x.abs() > half || p.y.abs() > half {
+            continue;
+        }
+        let depth = t.water_at(p.x, p.y);
+        let y = t.height_at(p.x, p.y) + depth;
+        if depth < 0.03 || y <= sea {
+            continue;
+        }
+        // Still water (its surface level) makes no sound; the steeper it falls, the more.
+        let surface = |x: f32, z: f32| t.height_at(x, z) + t.water_at(x, z);
+        let fall = Vec2::new(surface(p.x + 1.0, p.y) - surface(p.x - 1.0, p.y), surface(p.x, p.y + 1.0) - surface(p.x, p.y - 1.0)) * 0.5;
+        let rush = ((fall.length() - 0.01) / 0.12).clamp(0.0, 1.0) * (depth / 0.12).min(1.0);
+        let to = Vec3::new(p.x, y, p.y) - ear;
+        let heard = rush / (1.0 + to.length_squared() / 900.0);
+        sum += heard;
+        side += Vec2::new(to.x, to.z).normalize_or_zero() * heard;
+    }
+    (sum / SPOTS as f32, side / SPOTS as f32)
+}
+
 fn rand(s: &mut u32) -> f32 {
     *s ^= *s << 13;
     *s ^= *s >> 17;
@@ -302,6 +339,11 @@ struct FeedState {
     thunder: Vec<(f64, bool, f32, f32, f32)>,
     /// When the trees around were last counted, for the wind in their leaves.
     leaves_at: f64,
+    /// Running water heard lately, how much and which way, and when to listen again.
+    stream: (f32, Vec2),
+    stream_at: f64,
+    /// How many totems stood when last looked.
+    totems: usize,
     rng: u32,
 }
 
@@ -367,17 +409,27 @@ fn feed_audio(
     let water = water / 24.0;
     let near = 1.0 / (1.0 + ((pos.y - ground).max(0.0) / 60.0).powi(2));
     let wind = ((w.wind[0].powi(2) + w.wind[1].powi(2)).sqrt() / 18.0).min(1.2);
+    // A tsunami roars from wherever its crest is.
+    let (wave, wave_side) = snap.tsunami.map_or((0.0, 0.0), |(dir, front, height)| {
+        let dir = Vec2::from(dir);
+        let ahead = front - dir.dot(Vec2::new(pos.x, pos.z));
+        let side = dir.dot(Vec2::new(right.x, right.z)) * (ahead / 30.0).clamp(-1.0, 1.0);
+        ((height / TSUNAMI_HEIGHT * 1.5).min(1.0) / (1.0 + (ahead / 70.0).powi(2)), side)
+    });
     // A whirlwind roars, louder the nearer it is.
     let roar = snap
         .whirlwinds
         .iter()
         .map(|&([x, z], s, _)| s * (1.0 - Vec2::new(x - pos.x, z - pos.z).length() / 150.0).clamp(0.0, 1.0))
         .fold(0.0f32, f32::max);
-    store(&lv.wind, (wind * (0.5 + 0.5 * (1.0 - near))).max(1.2 * roar));
+    // Even still air stirs a little, or a fair day would be dead silent.
+    store(&lv.wind, ((0.1 + 0.9 * wind) * (0.55 + 0.45 * (1.0 - near))).max(1.2 * roar).max(0.9 * wave));
     store(&lv.rain, w.rain * (0.4 + 0.6 * near));
     // Loudest at the shoreline, where land and water meet.
-    store(&lv.surf, (4.0 * water * (1.0 - water) * 0.8 + water * 0.2) * near * (0.6 + 0.6 * wind.min(1.0)));
-    store(&lv.surf_pan, water_side);
+    let surf = (4.0 * water * (1.0 - water) * 0.8 + water * 0.2) * near * (0.6 + 0.6 * wind.min(1.0));
+    store(&lv.surf, surf.max(1.8 * wave));
+    store(&lv.surf_pan, if 1.8 * wave > surf { wave_side } else { water_side });
+    store(&lv.night, 1.0 - w.daylight);
     store(&lv.far, 1.0 - near);
     if now >= st.leaves_at || st.leaves_at > now + 1.0 {
         st.leaves_at = now + 0.5;
@@ -392,13 +444,26 @@ fn feed_audio(
         store(&lv.leaves, 0.12 * (1.0 - water) * near + 0.88 * (1.0 - (-trees / 10.0).exp()));
     }
 
+    if now >= st.stream_at || st.stream_at > now + 1.0 {
+        st.stream_at = now + 0.1;
+        // Around the ground in view, but no farther off than sound would carry.
+        let away = Vec2::new(look.x - pos.x, look.z - pos.z).clamp_length_max(40.0);
+        let (much, side) = running_water(t, wl, Vec2::new(pos.x, pos.z) + away, pos, &mut st.rng);
+        st.stream.0 += (much - st.stream.0) * 0.08;
+        st.stream.1 = st.stream.1 + (side - st.stream.1) * 0.08;
+        // A couple of meters of brook close by is already most of what there is to hear.
+        store(&lv.stream, 1.0 - (-st.stream.0 / 0.02).exp());
+        store(&lv.stream_pan, st.stream.1.dot(Vec2::new(right.x, right.z)) / st.stream.0.max(1e-4));
+    }
+
     // Nothing plays without a device, so don't queue anything for it.
     let playing = settings.error.is_none();
-    let send = |sfx: Sfx, gain: f32, pan: f32, dist: f32, pitch: f32, voice: [f32; 4]| {
+    let send_from = |sfx: Sfx, gain: f32, pan: f32, dist: f32, under: bool, pitch: f32, voice: [f32; 4]| {
         if playing {
-            let _ = sound.events.try_send(SoundEvent { sfx, gain, pan, dist, pitch, voice });
+            let _ = sound.events.try_send(SoundEvent { sfx, gain, pan, dist, under, pitch, voice });
         }
     };
+    let send = |sfx: Sfx, gain: f32, pan: f32, dist: f32, pitch: f32, voice: [f32; 4]| send_from(sfx, gain, pan, dist, false, pitch, voice);
     // Thunder follows each lightning flash after the time sound takes to get here.
     for s in strikes.read() {
         let d = s.at.distance(pos);
@@ -431,8 +496,22 @@ fn feed_audio(
     if snap.world_epoch != st.epoch {
         st.epoch = snap.world_epoch;
         st.last_seq = snap.highlights.last().map(|h| h.seq).unwrap_or(0);
+        st.totems = snap.totems.len();
         return;
     }
+    // A new totem is driven in, the newest last.
+    if snap.totems.len() > st.totems
+        && let Some(&(at, kind)) = snap.totems.last()
+    {
+        let at = Vec3::from_array(at);
+        let pitch = match kind {
+            TotemKind::Love => 1.2,
+            TotemKind::War => 1.0,
+            TotemKind::Fear => 0.8,
+        };
+        send(Sfx::Totem, distance_gain(at.distance(pos)).max(0.4), (at - pos).normalize_or_zero().dot(right), at.distance(pos), pitch, [0.0; 4]);
+    }
+    st.totems = snap.totems.len();
     for h in snap.highlights.iter() {
         if h.seq <= st.last_seq {
             continue;
@@ -453,7 +532,7 @@ fn feed_audio(
             HighlightKind::Blessing => (Sfx::Blessing, 1.0, 0.5, 1.0),
             HighlightKind::Ascension => (Sfx::Ascend, 1.0, 0.5, 1.0),
             HighlightKind::Meteor => (Sfx::Explosion, 1.0, 0.3, 1.0),
-            HighlightKind::Landfall => (Sfx::Explosion, 0.8, 0.3, 1.0),
+            HighlightKind::Landfall => (Sfx::Explosion, 0.8, 0.3, 0.7),
             HighlightKind::Manna => (Sfx::Blessing, 1.0, 0.5, 1.0),
             // A smite's sound is its thunder, which the lightning sends.
             HighlightKind::Smite => continue,
@@ -480,6 +559,40 @@ fn feed_audio(
         st.last.retain(|(s, _)| *s != sfx);
         st.last.push((sfx, now));
         let pan = (at - pos).normalize_or_zero().dot(right);
-        send(sfx, gain, pan, at.distance(pos), pitch, voice);
+        // Beneath the surface, unless it's breaking it.
+        let under = matches!(sfx, Sfx::Bite | Sfx::Kill | Sfx::Call | Sfx::Impact) && at.y < t.water_surface(at.x, at.z, wl) - 0.4;
+        send_from(sfx, gain, pan, at.distance(pos), under, pitch, voice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_water_is_heard_and_still_water_is_not() {
+        let p = evolve_sim::params::SimParams::default();
+        let mut t = Terrain::generate(&p, 1);
+        // A hillside well above the sea, falling 1 in 10 to the east.
+        let (n, cell, half) = (t.res, t.cell(), t.half());
+        let x = |k: usize| (k % n) as f32 * cell - half;
+        t.heights = (0..n * n).map(|k| 50.0 - 0.1 * x(k)).collect::<Vec<_>>().into();
+        t.water = vec![0.0; n * n].into();
+        let listen = |t: &Terrain| {
+            let mut rng = 0x2545_F491;
+            let all: Vec<_> = (0..100).map(|_| running_water(t, 0.0, Vec2::ZERO, Vec3::new(0.0, 55.0, 0.0), &mut rng)).collect();
+            (all.iter().map(|a| a.0).sum::<f32>() / 100.0, all.iter().map(|a| a.1).sum::<Vec2>() / 100.0)
+        };
+        assert_eq!(listen(&t).0, 0.0, "dry land is silent");
+        // A stream down it, 10 m to the south (+z).
+        let z = |k: usize| (k / n) as f32 * cell - half;
+        t.water = (0..n * n).map(|k| if (z(k) - 10.0).abs() < 2.0 { 0.2 } else { 0.0 }).collect::<Vec<_>>().into();
+        let (much, side) = listen(&t);
+        assert!(much > 0.01, "a stream 10 m off: {much}");
+        assert!(side.y > 0.4 * much && side.x.abs() < 0.3 * much, "it lies to the south: {side} of {much}");
+        // The same water standing level.
+        t.heights = vec![5.0; n * n].into();
+        t.water = vec![0.5; n * n].into();
+        assert_eq!(listen(&t).0, 0.0, "a pond is silent");
     }
 }

@@ -433,9 +433,12 @@ fn draw_drops(
         let flat = d.vel - fwd * d.vel.dot(fwd);
         let len = flat.length();
         let along = if len > 0.5 { flat / len } else { cam_up };
-        let across = fwd.cross(along).normalize_or(Vec3::X) * d.size;
+        // Drawn as big as a drop of water close to, and no smaller than a couple of pixels far off:
+        // sized to be seen from afar, they were a hand across from nearby.
+        let size = (d.size * 0.35).max((d.pos - cam_pos).length() * 0.0013).min(d.size * 1.5);
+        let across = fwd.cross(along).normalize_or(Vec3::X) * size;
         // A little motion blur.
-        let along = along * (d.size + len * 0.012);
+        let along = along * (size + len * 0.01);
         let c = d.pos - cam_pos;
         let b = st.positions.len() as u32;
         for (p, uv) in [

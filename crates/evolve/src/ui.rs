@@ -416,6 +416,7 @@ fn ui_system(
     time: Res<Time>,
     mut rec: ResMut<crate::recording::Recorder>,
 ) -> Result {
+    let _cost = crate::FrameCost::start("ui_system");
     let ctx = contexts.ctx_mut()?;
     let snap = &*snap.0;
     let st = &mut *st;

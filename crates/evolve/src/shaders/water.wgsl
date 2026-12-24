@@ -7,6 +7,7 @@
 }
 #import evolve::env::{env, sky_clear, sky_over, fog_factor, fog_color, vnoise, vnoise_d, fbm, hash3i, TAU}
 #import evolve::heights::terrain_height
+#import evolve::inland::{short_waves, glitter}
 
 // Where creatures stir the surface; written each frame by splash.rs.
 struct Ripple {
@@ -136,38 +137,17 @@ fn creature_ripples(p: vec2<f32>, t: f32, fw: f32) -> vec3<f32> {
     return vec3<f32>(g, foam);
 }
 
-// The short waves: direction from the wind's (cos, sin), wavenumber, and how fast the phase runs.
-// From 2.8 m down, each about a fifth shorter than the last, fanned out by the golden ratio.
-var<private> SHORT_WAVES: array<vec4<f32>, 12> = array<vec4<f32>, 12>(
-    vec4<f32>(0.16997, -0.98545, 2.63999, 5.08904),
-    vec4<f32>(0.94588, 0.32451, 2.94484, 5.37483),
-    vec4<f32>(0.73914, -0.67356, 3.33188, 5.71715),
-    vec4<f32>(0.54745, 0.83684, 5.09265, 7.06816),
-    vec4<f32>(0.99696, -0.07794, 5.71390, 7.48688),
-    vec4<f32>(0.41075, -0.91175, 6.49478, 7.98209),
-    vec4<f32>(0.83483, 0.55051, 9.84748, 9.82872),
-    vec4<f32>(0.88396, -0.46756, 11.10761, 10.43866),
-    vec4<f32>(0.32105, 0.94706, 17.06894, 12.94010),
-    vec4<f32>(0.98482, 0.17357, 19.08321, 13.68234),
-    vec4<f32>(0.62548, -0.78024, 21.63014, 14.56680),
-    vec4<f32>(0.67085, 0.74160, 32.95745, 17.98090),
-);
-
-/// Light a sun or moon of brightness `light` toward `L` glitters off the sea: how many of the
-/// tiny facets in this pixel tilt just right to mirror it here. `g` is the slope of the waves
-/// drawn, `var_` the spread of slopes too fine to draw, which widens and dims the glitter.
-fn glitter(L: vec3<f32>, light: vec3<f32>, V: vec3<f32>, g: vec2<f32>, var_: f32) -> vec3<f32> {
-    let H = normalize(V + L);
-    let off = g + H.xz / max(H.y, 0.05);
-    // Most facets lie near the slope of the wave; a few stand steeper, and those spread the path
-    // wide close by, where the sun is mirrored from far off level.
-    let d2 = dot(off, off);
-    let steep = 3.0 * var_ + 0.012;
-    let facets = 0.8 * exp(-d2 / (2.0 * var_)) / (TAU * var_) + 0.2 * exp(-d2 / (2.0 * steep)) / (TAU * steep);
-    let mirror = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
-    let s = mirror * facets / (4.0 * max(V.y, 0.1));
-    // Rolls off instead of blowing out: bloom does the rest.
-    return light * (s / (1.0 + s / 14.0)) * smoothstep(-0.02, 0.03, L.y);
+/// Streaks of whitecap along the wind, 0 to 1. Fixed headings again, two blended.
+fn streaks(p: vec2<f32>, way: vec2<f32>, t: f32) -> f32 {
+    let sector = TAU / 12.0;
+    let at = atan2(way.y, way.x) / sector;
+    var v = array<f32, 2>(0.0, 0.0);
+    for (var i = 0; i < 2; i++) {
+        let a = (floor(at) + f32(i)) * sector;
+        let d = vec2<f32>(cos(a), sin(a));
+        v[i] = vnoise(vec2<f32>(dot(p, d) * 0.5, dot(p, vec2<f32>(-d.y, d.x)) * 2.2) + t * 0.2);
+    }
+    return mix(v[0], v[1], smoothstep(0.25, 0.75, fract(at)));
 }
 
 /// Foam where the sea meets the land. `s` is how far out from the water's edge this is (m), `sea`
@@ -181,7 +161,15 @@ fn surf(p: vec2<f32>, s: f32, sea: f32, t: f32, fw: f32) -> f32 {
     // The gaps between two drifting noises make threads; from afar they blend into a pale tint.
     let a = vnoise(p * 2.1 + vec2<f32>(t * 0.16, -t * 0.11));
     let b = vnoise(p * 2.9 + vec2<f32>(-t * 0.13, t * 0.17) + 7.3);
-    let threads = smoothstep(0.55, 0.95, 1.0 - abs(a - b) * 2.4);
+    // Close up, finer noise frays them and opens bubbles in them: smooth, they looked like worms.
+    var frayed = a - b;
+    var holes = 0.5;
+    let close = 1.0 - smoothstep(0.05, 0.12, fw);
+    if (close > 0.0) {
+        holes = mix(0.5, vnoise(p * 9.7 + vec2<f32>(-t * 0.2, t * 0.13)), 1.0 - smoothstep(0.03, 0.07, fw));
+        frayed += (vnoise(p * 5.3 + vec2<f32>(t * 0.1, 3.7)) - 0.5) * 0.45 * close;
+    }
+    let threads = smoothstep(0.55, 0.95, 1.0 - abs(frayed) * 2.4) * smoothstep(0.12, 0.42, holes);
     let lace = mix(threads, 0.4, smoothstep(0.12, 0.6, fw));
     // Each stretch of shore keeps its own time.
     let place = vnoise(p * 0.09) * 9.0;
@@ -263,7 +251,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var g = vec2<f32>(0.0);
     var rough = 0.0009 + 0.0025 * sea;
     // Sets of waves: which of them stand high varies from place to place, so rows don't repeat.
-    let sets = vnoise(xz * 0.017 - env.wind.xy * t * 0.002);
+    // (They drift with the wind by how far it has blown, not by its speed times the clock, or a
+    // change of wind would sweep them all across the sea.)
+    let sets = vnoise(xz * 0.017 + env.wind.zw * 0.0005);
     // On a calm sea the long rows wander too. In a rough one they must match the shape drawn.
     let swell = xz + vnoise_d(xz * 0.035 + 8.1).yz * 2.6 * (1.0 - smoothstep(0.1, 0.6, sea));
     for (var i = 0u; i < 8u; i++) {
@@ -280,24 +270,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let wind = env.wind.xy;
     let way = select(vec2<f32>(1.0, 0.0), wind / max(length(wind), 1e-4), length(wind) > 0.05);
     // Gusts roughen the water in drifting patches.
-    let gusts = vnoise(xz * 0.025 - wind * t * 0.004) * 0.7 + vnoise(xz * 0.07 + 3.3) * 0.3;
+    let gusts = vnoise(xz * 0.025 + env.wind.zw * 0.001) * 0.7 + vnoise(xz * 0.07 + 3.3) * 0.3;
     let detail = (0.035 + 0.06 * sea) * (0.35 + 1.1 * gusts);
     if (fw_least < 0.9) {
-        // Bent crests, so the rows wander.
-        let bent = xz + vnoise_d(xz * 0.13 + 4.7).yz * 0.6;
-        for (var i = 0; i < 12; i++) {
-            let fi = f32(i);
-            let w = SHORT_WAVES[i];
-            let d = vec2<f32>(way.x * w.x - way.y * w.y, way.y * w.x + way.x * w.y);
-            let len = TAU / w.z;
-            let across = abs(dot(d, px_x)) + abs(dot(d, px_y));
-            let keep = 1.0 - smoothstep(len * 0.08, len * 0.33, across);
-            let s = detail * (1.0 - 0.04 * fi);
-            if (keep > 0.0) {
-                g += d * (s * keep * cos(w.z * dot(d, bent) - w.w * t + fi * 1.7));
-            }
-            rough += 0.5 * s * s * (1.0 - keep * keep);
-        }
+        let small = short_waves(xz, way, t, px_x, px_y, detail, 0);
+        g += small.xy;
+        rough += small.z;
     } else {
         rough += 3.9 * detail * detail;
     }
@@ -337,10 +315,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         // Patches of sea a few pixels across that catch the light and lose it again. Their size
         // goes up in doublings with distance, each blending into the next, so they stay put.
         let level = log2(max(fw * 2.0, 0.1));
-        let q = xz * exp2(-floor(level));
+        // (Turned, each its own way, or seen from above they'd line up in rows with the noise's grid.)
+        let q0 = xz * exp2(-floor(level));
+        let q = vec2<f32>(q0.x * 0.809 - q0.y * 0.588, q0.x * 0.588 + q0.y * 0.809);
+        let q2 = vec2<f32>(q0.x * 0.423 + q0.y * 0.906, q0.y * 0.423 - q0.x * 0.906) * 1.37;
         let turn = t * 0.6;
-        let small = vnoise(q + vec2<f32>(turn, 3.1)) + vnoise(q * 1.37 + vec2<f32>(9.2, -turn));
-        let large = vnoise(q * 0.5 + vec2<f32>(turn, 3.1)) + vnoise(q * 0.685 + vec2<f32>(9.2, -turn));
+        let small = vnoise(q + vec2<f32>(turn, 3.1)) + vnoise(q2 + vec2<f32>(9.2, -turn));
+        let large = vnoise(q * 0.5 + vec2<f32>(turn, 3.1)) + vnoise(q2 * 0.5 + vec2<f32>(9.2, -turn));
         let catches = mix(small, large, fract(level)) - 1.0;
         // Averages about 1.
         spec *= exp(5.0 * catches - 0.75);
@@ -384,18 +365,27 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             terrain_height(vec2<f32>(inside.x, hi.y)) - terrain_height(vec2<f32>(inside.x, lo.y)),
         ) / (hi - lo);
         let steep = length(bed);
-        foam = surf(xz, max(thick, 0.0) / max(steep, 0.03), sea, t, fw) * smoothstep(0.015, 0.06, steep);
+        foam = surf(xz, max(thick, 0.0) / max(steep, 0.03), sea, t, fw) * smoothstep(0.015, 0.06, steep)
+            // Gone by the depth this stops at, or it ends in a cut edge.
+            * (1.0 - smoothstep(1.2, 1.9, bed_depth));
     }
     foam *= 1.0 - smoothstep(1.0, 5.0, fw);
     // Whitecaps: only some crests break, in streaks along the wind.
-    if (sea > 0.3 && in.crest > 0.45 && fw < 0.8) {
-        let breaking = smoothstep(0.55, 0.75, vnoise(xz * 0.04 + t * 0.01));
+    // (Judged by a pixel's size both ways: along the view alone, all but the nearest went missing.)
+    let fw_mean = sqrt(fw * fw_least);
+    if (sea > 0.3 && in.crest > 0.27 && fw_mean < 1.2) {
+        let breaking = smoothstep(0.45, 0.7, vnoise(xz * 0.04 + t * 0.01));
         if (breaking > 0.0) {
-            let along = vec2<f32>(dot(xz, wind), dot(xz, vec2<f32>(-wind.y, wind.x))) / max(length(wind), 0.1);
-            let streak = vnoise(along * vec2<f32>(0.5, 2.2) + t * 0.2);
+            let streak = streaks(xz, way, t);
             let fnoise = fbm(xz * 1.3 + vec2<f32>(t * 0.15, -t * 0.11), 3);
-            let caps = smoothstep(0.45, 0.9, in.crest) * smoothstep(0.3, 0.9, sea) * breaking * smoothstep(0.45, 0.7, streak * 0.6 + fnoise * 0.5);
-            foam = max(foam, caps * env.sea.z * (1.0 - smoothstep(0.1, 0.8, fw)));
+            // Torn into froth close by.
+            // (Two noises turned from each other: one alone tears it into squares.)
+            let q = vec2<f32>(xz.x * 0.809 - xz.y * 0.588, xz.x * 0.588 + xz.y * 0.809);
+            let torn = 0.5 * vnoise(q * 2.1 + vec2<f32>(-t * 0.3, t * 0.2))
+                + 0.5 * vnoise(vec2<f32>(q.x * 0.423 + q.y * 0.906, q.y * 0.423 - q.x * 0.906) * 4.7 + vec2<f32>(t * 0.25, 1.7));
+            let froth = mix(0.6, smoothstep(0.36, 0.66, torn), 1.0 - smoothstep(0.06, 0.25, fw_mean));
+            let caps = froth * smoothstep(0.27, 0.65, in.crest) * smoothstep(0.3, 0.9, sea) * breaking * smoothstep(0.45, 0.7, streak * 0.6 + fnoise * 0.5);
+            foam = max(foam, caps * env.sea.z * (1.0 - smoothstep(0.3, 1.2, fw_mean)));
         }
     }
     if (stirred.z > 0.001) {
