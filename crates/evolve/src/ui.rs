@@ -769,7 +769,12 @@ fn toolbar(
                 }
                 _ => {}
             }
-            ui.separator();
+            // The list doesn't wrap by itself: it would push the clock off the screen.
+            if ui.available_size_before_wrap().x < 190.0 {
+                ui.end_row();
+            } else {
+                ui.separator();
+            }
             ui.weak("Color by");
             egui::ComboBox::from_id_salt("color by")
                 .selected_text(view.color_mode.label())
@@ -796,6 +801,7 @@ fn toolbar(
                 ui.add_space(spare);
             } else {
                 ui.end_row();
+                ui.add_space((ui.available_size_before_wrap().x - width).max(0.0));
             }
             let time = snap.weather.time_of_day.rem_euclid(1.0);
             let from = ui.cursor().left();
@@ -2344,9 +2350,12 @@ fn director_overlay(
             ui.set_opacity(alpha);
             let frame = theme::overlay_frame().inner_margin(egui::Margin { left: 24, right: 20, top: 10, bottom: 12 });
             let shown = frame.show(ui, |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                ui.label(egui::RichText::new(&c.title).size(28.0).color(theme::BRIGHT));
-                ui.label(egui::RichText::new(&c.detail).size(16.0).color(theme::TEXT));
+                // Laid out here to wrap clear of the panels: an area would wrap it to its own idea.
+                let width = (free.width() - 100.0).max(200.0);
+                for (text, size, color) in [(&c.title, 28.0, theme::BRIGHT), (&c.detail, 16.0, theme::TEXT)] {
+                    let galley = ui.painter().layout(text.to_string(), egui::FontId::proportional(size), color, width);
+                    ui.add(egui::Label::new(galley).extend());
+                }
             });
             let r = shown.response.rect;
             let edge = egui::Rect::from_min_max(r.min + egui::vec2(11.0, 14.0), egui::pos2(r.left() + 14.0, r.bottom() - 14.0));
