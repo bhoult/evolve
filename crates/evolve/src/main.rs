@@ -9,6 +9,7 @@ mod env;
 mod flow;
 mod genome_view;
 mod grass;
+mod guard;
 mod help;
 mod load_view;
 mod miracles;
@@ -34,9 +35,9 @@ mod water;
 mod weather_fx;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bevy::diagnostic::{FrameCount, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
@@ -54,6 +55,13 @@ pub struct SimLink(pub Runner);
 impl SimLink {
     pub fn cmd(&self, c: evolve_sim::Command) {
         self.0.command(c);
+    }
+}
+
+impl Drop for SimLink {
+    /// The runner, dropped next, finishes what it has been asked before it quits.
+    fn drop(&mut self) {
+        guard::save_if_crashed(&self.0, &evolve_sim::save::default_dir());
     }
 }
 
@@ -358,6 +366,7 @@ fn main() -> AppExit {
         app.add_plugins(raytracing::RaytracingPlugin);
     }
     let _ = raytracing;
+    app.add_plugins(guard::GuardPlugin);
     app.run()
 }
 
@@ -398,35 +407,14 @@ fn time_drawing(app: &mut App) {
         Render,
         (
             stage("").before(On::ExtractCommands),
-            (stage("sending meshes and textures"), rest_unseen).chain().after(On::PrepareMeshes).before(On::ManageViews),
+            stage("sending meshes and textures").after(On::PrepareMeshes).before(On::ManageViews),
             // Bevy asks the window for its next picture among the views, and waits there for the
             // monitor (or for a desktop that's behind).
-            (note_unseen, stage(FOR_THE_WINDOW)).chain().after(On::ManageViews).before(On::Queue),
+            stage(FOR_THE_WINDOW).after(On::ManageViews).before(On::Queue),
             stage("sorting what to draw").after(On::Prepare).before(On::Render),
             stage(DRAWING).after(On::Render).before(On::Cleanup),
         ),
     );
-}
-
-/// Whether the window took so long to hand over its last picture that nobody can be seeing it.
-static UNSEEN: AtomicBool = AtomicBool::new(false);
-/// How long drawing rests before it asks an unseen window for its next picture.
-const REST: Duration = Duration::from_millis(500);
-
-/// Rests before asking an unseen window for its next picture. The desktop hands it those a second
-/// apart, and the graphics driver is given one second to: a frame that asks too soon runs out of
-/// time, and Bevy answers that by panicking. Asked half a second later, it waits half as long.
-fn rest_unseen() {
-    if UNSEEN.load(Ordering::Relaxed) {
-        std::thread::sleep(REST);
-    }
-}
-
-/// Notes whether the window is unseen, by how long ago drawing came to ask it for a picture (rest
-/// and all): a monitor takes a few hundredths of a second, a busy desktop a few tenths.
-fn note_unseen() {
-    let waited = locked(&DRAW_LAP).map_or(Duration::ZERO, |asked| asked.elapsed());
-    UNSEEN.store(waited > Duration::from_millis(700), Ordering::Relaxed);
 }
 
 /// When the last stage of the main thread's frame, and of drawing, ended (see `lap`).
@@ -625,6 +613,7 @@ fn log_slow_frames(
             eprintln!("evolve: the window shows again, after {:.0} s", now - log.hidden_since);
         }
     }
+    guard::UNSEEN.store(!shown.0, Ordering::Relaxed);
     let leaving = exits.read().next().is_some();
     if leaving || now - log.frames.since > FRAMES_EVERY {
         let tally = std::mem::take(&mut *locked(&TALLY));
@@ -698,7 +687,7 @@ mod tests {
 
     #[test]
     fn a_second_spent_waiting_for_the_window_is_a_hidden_window() {
-        // 1015 ms apart, as in the journal, nearly all of it waiting (or resting, see `rest_unseen`).
+        // 1015 ms apart, as in the journal, nearly all of it waiting.
         assert!(looks_hidden(1015.0, 930.0));
         // A second of work is a pause, and so is any other length of wait.
         assert!(!looks_hidden(1015.0, 200.0));
