@@ -1,5 +1,7 @@
 # evolve
 
+Made by Claude Opus 5.5, instigated by [Brandon Hoult](https://hoult.co).
+
 A 3D evolution simulator. Creatures with randomly built bodies (segmented trunks, multi-jointed
 legs, arms, tentacles and paddles) live on an island in an ocean, with hills, plants, weather and a
 day/night cycle. Each one is driven by a neural network. They search for food and water, breed,
