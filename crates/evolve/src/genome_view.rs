@@ -17,7 +17,7 @@ const BAR: f32 = 64.0;
 
 pub fn genome_window(ctx: &egui::Context, c: &CreatureDetail, open: &mut bool, p: &SimParams) {
     theme::window(ctx, format!("Genome of #{}", c.id), Place::Genome, egui::vec2(440.0, f32::INFINITY))
-        .id(egui::Id::new("genome"))
+        .id(theme::window_id(ctx, "genome"))
         .open(open)
         .resizable(true)
         .show(ctx, |ui| {

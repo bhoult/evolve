@@ -278,7 +278,10 @@ impl Brain3d {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         let center = rect.center();
-        let focal = rect.width().min(rect.height()) * 0.46 * (EYE - REACH) / REACH * self.zoom;
+        // As big as fits however it's turned about the vertical: a rim comes farthest out to the
+        // side at REACH / sqrt(EYE² - REACH²) of the focal length, and the brain is flatter than long.
+        let side = REACH / (EYE * EYE - REACH * REACH).sqrt();
+        let focal = (rect.width() * 0.46 / side).min(rect.height() * 1.4) * self.zoom;
         let proj: Vec<(Pos2, f32)> = self
             .points
             .iter()

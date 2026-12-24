@@ -3,7 +3,7 @@
 //! loads and experiments marked.
 
 use bevy_egui::egui;
-use egui_plot::{Line, Plot, PlotPoint, PlotPoints, VLine};
+use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoint, PlotPoints, Points, VLine};
 use evolve_sim::record::{self, Connection, METRICS, WorldRow};
 
 use crate::theme::{self, Place};
@@ -80,6 +80,37 @@ fn group_color(grp: &str) -> egui::Color32 {
     }
 }
 
+const HOUR: f64 = 3600.0;
+const DAY: f64 = 24.0 * HOUR;
+
+/// Seconds the local clock is ahead of UTC (0 to a day; behind counts as nearly a day ahead).
+fn clock_offset(wall: f64) -> f64 {
+    let text = record::local_time_text((wall / DAY).floor() as i64 * DAY as i64);
+    let (h, m) = text.rsplit(' ').next().and_then(|t| t.split_once(':')).unwrap_or(("0", "0"));
+    h.parse().unwrap_or(0.0) * HOUR + m.parse().unwrap_or(0.0) * 60.0
+}
+
+/// Grid lines for a clock axis: at round hours or midnights of the local clock, eight at most, so
+/// their labels never run into each other.
+fn clock_grid(g: GridInput) -> Vec<GridMark> {
+    let (from, to) = g.bounds;
+    let steps = [60.0, 300.0, 900.0, 1800.0, HOUR, 3.0 * HOUR, 6.0 * HOUR, 12.0 * HOUR, DAY, 2.0 * DAY, 7.0 * DAY, 14.0 * DAY, 30.0 * DAY];
+    let step = steps.into_iter().find(|s| (to - from) / s <= 8.0).unwrap_or((to - from) / 8.0).max(1.0);
+    let offset = clock_offset(from);
+    let first = ((from + offset) / step).ceil() as i64;
+    (first..first + 9).map(|k| GridMark { value: k as f64 * step - offset, step_size: step }).take_while(|m| m.value <= to).collect()
+}
+
+/// The time of day, or at midnight the date.
+fn clock_mark(wall: f64) -> String {
+    let text = record::local_time_text(wall.round() as i64);
+    match text.split_once(' ') {
+        Some((date, "00:00")) => date.to_string(),
+        Some((_, time)) => time.to_string(),
+        None => text,
+    }
+}
+
 impl Reports {
     /// Rereads the record if the filters changed or it's been a while.
     fn read(&mut self, current_uid: u64, now: f64) {
@@ -128,15 +159,24 @@ pub fn reports_window(ctx: &egui::Context, st: &mut Reports, current_uid: u64, n
     }
     st.read(current_uid, now);
     let mut open = st.open;
-    theme::window(ctx, "Reports", Place::Left, egui::vec2(760.0, 700.0))
+    theme::window(ctx, "Reports", Place::Left, egui::vec2(theme::REPORTS_WIDTH, 1000.0))
         .open(&mut open)
         .vscroll(true)
         .show(ctx, |ui| filters_and_graphs(ui, st));
     st.open = open;
 }
 
+/// A world by its name (and its kind, unless the name says it) and when it was recorded, with
+/// nothing said twice.
 fn world_text(w: &WorldRow) -> String {
-    format!("{} ({}), {} to {}", w.name, w.kind, record::local_time_text(w.first_wall), record::local_time_text(w.last_wall))
+    let kind = if w.kind == "main" || w.name.to_lowercase().contains(&w.kind.to_lowercase()) { String::new() } else { format!(" ({})", w.kind) };
+    let (from, to) = (record::local_time_text(w.first_wall), record::local_time_text(w.last_wall));
+    let to = match (from.split_once(' '), to.split_once(' ')) {
+        _ if from == to => String::new(),
+        (Some((a, _)), Some((b, time))) if a == b => format!(" to {time}"),
+        _ => format!(" to {to}"),
+    };
+    format!("{}{kind}, {from}{to}", w.name)
 }
 
 fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
@@ -151,12 +191,17 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
     ui.horizontal_wrapped(|ui| {
         ui.weak("World");
         let current = st.worlds.iter().find(|w| Some(w.id) == st.shown).map(world_text).unwrap_or_default();
-        egui::ComboBox::from_id_salt("reports world").width(380.0).selected_text(current).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("reports world").width(380.0).height(400.0).selected_text(current).show_ui(ui, |ui| {
             dirty |= ui.selectable_value(&mut st.world, None, "The world on screen").changed();
             for w in &st.worlds {
                 dirty |= ui.selectable_value(&mut st.world, Some(w.id), world_text(w)).changed();
             }
         });
+        dirty |= ui.selectable_value(&mut st.by_clock, true, "By clock").on_hover_text("Graphs run along the computer's clock").changed();
+        dirty |= ui
+            .selectable_value(&mut st.by_clock, false, "By world time")
+            .on_hover_text("Graphs run along the world's own time, however fast it ran")
+            .changed();
     });
     ui.horizontal_wrapped(|ui| {
         ui.weak("Last");
@@ -169,9 +214,6 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
             dirty |= ui.selectable_value(&mut st.bucket, k, *name).changed();
         }
         ui.weak("of world time");
-        ui.separator();
-        dirty |= ui.selectable_value(&mut st.by_clock, true, "By clock").changed();
-        dirty |= ui.selectable_value(&mut st.by_clock, false, "By world time").changed();
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
@@ -210,6 +252,18 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
         ui.label("Pick a metric to graph.");
         return;
     }
+    if st.series.iter().all(|(_, lines)| lines.iter().all(|(_, points)| points.is_empty())) {
+        ui.add_space(8.0);
+        ui.label("Nothing recorded for this world in this time.");
+        theme::note(
+            ui,
+            format!(
+                "A world that has just started gets its first point after {} of its own time. Look further back, or pick another world above.",
+                BUCKETS[st.bucket].1
+            ),
+        );
+        return;
+    }
 
     let by_clock = st.series_by_clock;
     // Event times on the graphs' x axis.
@@ -219,13 +273,24 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
             continue;
         };
         theme::subheading(ui, crate::ui::capitalized(m.label));
+        let named = |grp: &'static str| {
+            let name = if grp == "world" { m.label } else { record::GROUPS.iter().find(|g| g.0 == grp).map_or(grp, |g| g.1) };
+            (crate::ui::capitalized(name), if grp == "world" { theme::BRASS } else { group_color(grp) })
+        };
+        if lines.iter().all(|(_, points)| points.is_empty()) {
+            theme::note(ui, "Nothing recorded in this time.");
+            continue;
+        }
+        // One line needs no name: the title is it.
+        if lines.len() > 1 {
+            theme::line_names(ui, lines.iter().filter(|l| !l.1.is_empty()).map(|l| named(l.0)).map(|(name, color)| (name.into(), color)));
+        }
         let near_event = |x: f64, span: f64| -> Option<&str> {
             marks.iter().filter(|(t, _)| (t - x).abs() < span).min_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs())).map(|e| e.1)
         };
         let span = if by_clock { 1800.0 } else { 0.5 };
         let mut plot = Plot::new(("reports", *key))
             .height(170.0)
-            .legend(theme::legend())
             .allow_scroll(false)
             .link_axis("reports x", [true, false])
             .link_cursor("reports x", [true, false])
@@ -238,20 +303,33 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
                 s
             });
         plot = if by_clock {
-            plot.x_axis_formatter(|mark, _| record::local_time_text(mark.value as i64))
+            plot.x_grid_spacer(clock_grid).x_axis_formatter(|mark, _| clock_mark(mark.value))
         } else {
             plot.x_axis_label("world time, hours")
         };
         plot.show(ui, |p| {
-            for (x, _) in &marks {
+            // Marks a hair apart are drawn as one: a day of changes would be a grey wall.
+            let xs = || lines.iter().flat_map(|l| l.1.iter().map(|q| q.x));
+            let hair = (xs().fold(f64::MIN, f64::max) - xs().fold(f64::MAX, f64::min)).max(0.0) / 150.0;
+            let mut times: Vec<f64> = marks.iter().map(|m| m.0).collect();
+            times.sort_by(f64::total_cmp);
+            let mut last = f64::NEG_INFINITY;
+            for x in &times {
+                if x - last < hair {
+                    continue;
+                }
+                last = *x;
                 p.vline(VLine::new("", *x).color(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)));
             }
             for (grp, points) in lines {
                 if points.is_empty() {
                     continue;
                 }
-                let name = crate::ui::capitalized(if *grp == "world" { m.label } else { record::GROUPS.iter().find(|g| g.0 == *grp).map_or(*grp, |g| g.1) });
-                let color = if *grp == "world" { theme::BRASS } else { group_color(grp) };
+                let (name, color) = named(*grp);
+                // A few points make a line too short to see, or none.
+                if points.len() < 30 {
+                    p.points(Points::new(name.clone(), PlotPoints::Borrowed(points)).color(color).radius(2.5));
+                }
                 p.line(Line::new(name, PlotPoints::Borrowed(points)).color(color).width(1.5));
             }
         });
@@ -263,5 +341,24 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
                 ui.label(format!("{}  (world {:.1} h)  {text}", record::local_time_text(*wall), sim_min / 60.0));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_axis_marks_round_times_and_few() {
+        for hours in [0.5, 6.0, 24.0, 48.0, 168.0, 2000.0] {
+            let to = 1_798_070_000.0;
+            let marks = clock_grid(GridInput { bounds: (to - hours * HOUR, to), base_step_size: 1.0 });
+            assert!((2..=9).contains(&marks.len()), "{hours} h: {} marks", marks.len());
+            for m in &marks {
+                assert!(m.value >= to - hours * HOUR && m.value <= to);
+                let text = record::local_time_text(m.value as i64);
+                assert!(["0", "5"].iter().any(|e| text.ends_with(e)), "{hours} h: {text}");
+            }
+        }
     }
 }
