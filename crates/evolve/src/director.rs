@@ -578,7 +578,7 @@ const LEAF_MARGIN: f32 = 0.3;
 /// How thick a trunk is, as a fraction of the tree's height.
 const TRUNK_RADIUS: f32 = 0.045;
 
-/// A tree as the sight lines see it, roughly as drawn (see `sync::tree_transform` and the tree
+/// A tree as the sight lines see it, roughly as drawn (see `trees::tree_transform` and the tree
 /// meshes): its leaves as balls (how far up the tree and how wide, as fractions of its height),
 /// and how far up its trunk shows below them.
 fn tree_parts(t: &TreeView) -> (&'static [(f32, f32)], f32) {
