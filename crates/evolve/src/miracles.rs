@@ -1583,8 +1583,9 @@ fn animate(
                         lift: 0.1,
                         drag: 0.6,
                         life,
-                        size: [0.4, 1.2],
-                        color: haze(0.09, 0.03, 0.15, 0.7),
+                        // Thin, or it would hide the head.
+                        size: [0.25, 0.9],
+                        color: haze(0.09, 0.03, 0.15, 0.4),
                         ..SMOKE
                     };
                     st.spark(spark);
