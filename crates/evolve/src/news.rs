@@ -264,30 +264,23 @@ impl News {
         if lines.is_empty() {
             return;
         }
-        let free = ctx.available_rect();
-        let up = if raised { 130.0 } else { 14.0 };
-        egui::Area::new(egui::Id::new("news"))
-            .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(free.center_bottom() - egui::vec2(0.0, up))
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    for (text, color, alpha) in lines {
-                        ui.scope(|ui| {
-                            ui.set_opacity(alpha);
-                            theme::overlay_frame().show(ui, |ui| {
-                                // Laid out here, to wrap where the screen ends and not where an
-                                // area thinks it should.
-                                let width = (free.width() - 60.0).clamp(200.0, 900.0);
-                                let galley = ui.painter().layout(text, egui::FontId::proportional(14.0), color, width);
-                                ui.add(egui::Label::new(galley).extend());
-                            });
-                        });
-                    }
-                });
-            });
+        // Painted, not made of controls: nothing over the world may catch the mouse.
+        let mut paint = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("news")));
+        let (full, free) = (ctx.content_rect(), ctx.available_rect());
+        let pad = egui::vec2(14.0, 6.0);
+        // As wide as the open part of the picture, or somewhat over the panels in a small window.
+        let widest = (free.width() - 40.0).max(360.0).min(full.width() - 40.0);
+        let mut foot = free.bottom() - if raised { 130.0 } else { 14.0 };
+        for (text, color, alpha) in lines.into_iter().rev() {
+            let galley = paint.layout(text, egui::FontId::proportional(14.0), color, widest - 2.0 * pad.x);
+            let size = galley.size() + 2.0 * pad;
+            let left = (free.center().x - 0.5 * size.x).clamp(full.left() + 8.0, (full.right() - 8.0 - size.x).max(full.left() + 8.0));
+            let slip = egui::Rect::from_min_size(egui::pos2(left, foot - size.y), size);
+            paint.set_opacity(alpha);
+            paint.rect(slip, 9.0, theme::SLIP, egui::Stroke::new(1.0, theme::SLIP_EDGE), egui::StrokeKind::Inside);
+            paint.galley(slip.min + pad, galley, color);
+            foot = slip.top() - 5.0;
+        }
     }
 
     /// Everything lately, newest first, each with how long ago; the whole of it by hovering.

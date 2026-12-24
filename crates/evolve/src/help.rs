@@ -83,8 +83,9 @@ pub fn help_window(ctx: &egui::Context, open: &mut bool, topic: &mut Topic, p: &
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(160.0);
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(168.0);
+                    // Scrolls in a low window, which it would hold open past the screen's end.
+                    egui::ScrollArea::vertical().id_salt("help_topics").auto_shrink([false, false]).show(ui, |ui| {
                         for t in Topic::ALL {
                             // As wide as the list, so the whole row can be clicked.
                             let row = egui::Button::selectable(*topic == t, (t.title(), egui::Atom::grow())).min_size(egui::vec2(160.0, 0.0));

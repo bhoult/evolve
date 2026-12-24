@@ -199,15 +199,21 @@ const ZOO_COLUMNS: [f32; 8] = [92.0, 172.0, 48.0, 56.0, 58.0, 46.0, 54.0, 56.0];
 /// Height of a zoo table row (the body sketch's).
 const ZOO_ROW: f32 = 46.0;
 
+/// The columns of the zoo's table, with their widths: in a narrow window without those that are
+/// told beside it of the one picked.
+fn zoo_columns(narrow: bool) -> impl Iterator<Item = (usize, f32)> {
+    ZOO_COLUMNS.into_iter().enumerate().filter(move |(k, _)| !(narrow && (3..=5).contains(k)))
+}
+
 /// One zoo table row: `cell` fills each column in turn.
-fn zoo_row(ui: &mut egui::Ui, height: f32, stripe: bool, mut cell: impl FnMut(usize, &mut egui::Ui)) {
-    let width: f32 = ZOO_COLUMNS.iter().sum();
+fn zoo_row(ui: &mut egui::Ui, narrow: bool, height: f32, stripe: bool, mut cell: impl FnMut(usize, &mut egui::Ui)) {
+    let width: f32 = zoo_columns(narrow).map(|c| c.1).sum();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     if stripe {
         ui.painter().rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
     }
     let mut x = rect.left();
-    for (k, w) in ZOO_COLUMNS.into_iter().enumerate() {
+    for (k, w) in zoo_columns(narrow) {
         let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, height));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -854,6 +860,10 @@ fn toolbar(
         let right_id = egui::Id::new("toolbar right width");
         let mut right_width = ui.ctx().data(|d| d.get_temp::<f32>(right_id)).unwrap_or(0.0);
         let mut wrapped = false;
+        // The clock's width is last frame's, as only drawing it tells.
+        let clock_id = egui::Id::new("toolbar clock width");
+        let clock_width = ui.ctx().data(|d| d.get_temp::<f32>(clock_id)).unwrap_or(180.0);
+        let mut clock_shown = false;
         ui.horizontal(|ui| {
             let (label, tip) = if snap.paused {
                 ("▶ Run", "Run the world (Space)")
@@ -900,6 +910,13 @@ fn toolbar(
                 right_width = ui.with_layout(row, |ui| both(ui, &mut windows, &mut world)).inner + 8.0;
             } else {
                 wrapped = true;
+                // That leaves room up here for the clock, which would else take a row below.
+                let spare = ui.available_width() - clock_width;
+                if spare > 0.0 {
+                    ui.add_space(spare);
+                    toolbar_clock(ui, snap, clock_id);
+                    clock_shown = true;
+                }
             }
         });
         if wrapped {
@@ -997,27 +1014,31 @@ fn toolbar(
                     format!("Click the ground to drop {count} × {name} (Esc cancels)"),
                 );
             }
-            // The clock at the right end, or on a row of its own when there's no room left. Its
-            // width is last frame's, as only drawing it tells.
-            let id = egui::Id::new("toolbar clock width");
-            let width = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(180.0);
-            let spare = ui.available_size_before_wrap().x - width;
+            // The clock at the right end, or on a row of its own when there's no room left.
+            if clock_shown {
+                return;
+            }
+            let spare = ui.available_size_before_wrap().x - clock_width;
             if spare > 0.0 {
                 ui.add_space(spare);
             } else {
                 ui.end_row();
-                ui.add_space((ui.available_size_before_wrap().x - width).max(0.0));
+                ui.add_space((ui.available_size_before_wrap().x - clock_width).max(0.0));
             }
-            let time = snap.weather.time_of_day.rem_euclid(1.0);
-            let from = ui.cursor().left();
-            ui.spacing_mut().item_spacing.x = 10.0;
-            theme::clock_row(ui, time, snap.day);
-            // It wrapped, being wider than last frame: start again from a width that's sure to do.
-            let width = ui.cursor().left() - from + 4.0;
-            let width = if width > 100.0 { width } else { 300.0 };
-            ui.ctx().data_mut(|d| d.insert_temp(id, width));
+            toolbar_clock(ui, snap, clock_id);
         });
     });
+}
+
+/// The world's clock in the toolbar; keeps how wide it is under `id`.
+fn toolbar_clock(ui: &mut egui::Ui, snap: &Snapshot, id: egui::Id) {
+    let from = ui.cursor().left();
+    ui.spacing_mut().item_spacing.x = 10.0;
+    theme::clock_row(ui, snap.weather.time_of_day.rem_euclid(1.0), snap.day);
+    // It wrapped, being wider than last frame: start again from a width that's sure to do.
+    let width = ui.cursor().left() - from + 4.0;
+    let width = if width > 100.0 { width } else { 300.0 };
+    ui.ctx().data_mut(|d| d.insert_temp(id, width));
 }
 
 /// Two parts of the toolbar with a line between them; how wide they are.
@@ -2096,7 +2117,9 @@ fn zoo_window(
                 ),
             )
             .on_hover_text(format!("Kept in {}", snap.zoo_dir));
-            ui.horizontal(|ui| {
+            // Room for the table and what's told of the one picked beside it.
+            let narrow = ui.available_width() < ZOO_COLUMNS.iter().sum::<f32>() + 330.0;
+            ui.horizontal_wrapped(|ui| {
                 ui.weak("Drop into");
                 let label = |t: ZooTarget| match t {
                     ZooTarget::This => "this world".to_string(),
@@ -2180,8 +2203,8 @@ fn zoo_window(
                 .unwrap_or(0);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(ZOO_COLUMNS.iter().sum());
-                    zoo_row(ui, 18.0, false, |k, ui| {
+                    ui.set_width(zoo_columns(narrow).map(|c| c.1).sum());
+                    zoo_row(ui, narrow, 18.0, false, |k, ui| {
                         let h = ["body (side)", "name", "score", "neurons", "parts", "meat", "", ""][k];
                         theme::column_title(ui, h);
                     });
@@ -2193,7 +2216,7 @@ fn zoo_window(
                             let picked = st.zoo_selected == Some(e.id);
                             let stripe = (range.start + i) % 2 == 1;
                             ui.push_id(e.id, |ui| {
-                                zoo_row(ui, ZOO_ROW, stripe, |k, ui| match k {
+                                zoo_row(ui, narrow, ZOO_ROW, stripe, |k, ui| match k {
                                     0 => {
                                         if draw_sketch(ui, sk.as_deref(), e.color, picked, egui::vec2(84.0, ZOO_ROW))
                                             .on_hover_text("Show this creature")
@@ -2257,7 +2280,7 @@ fn zoo_window(
                         return;
                     };
                     ui.heading(&e.name);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .button(if e.pinned { "Unpin" } else { "Pin" })
                             .on_hover_text("A pinned creature is never cleared out")
@@ -2279,7 +2302,7 @@ fn zoo_window(
                             pv.visible = true;
                             // As wide as the window leaves it.
                             let full = egui::vec2(PREVIEW_SIZE[0] as f32, PREVIEW_SIZE[1] as f32);
-                            let size = full * (ui.available_width() / full.x).clamp(0.6, 1.0);
+                            let size = full * (ui.available_width() / full.x).clamp(0.3, 1.0);
                             match pv.texture {
                                 Some(tex) => {
                                     let resp = ui
@@ -2462,7 +2485,7 @@ fn sound_controls(ui: &mut egui::Ui, sound: &mut SoundSettings) {
         ui.label(egui::RichText::new("No sound").weak()).on_hover_text(e.as_str());
         return;
     }
-    ui.spacing_mut().slider_width = 70.0;
+    ui.spacing_mut().slider_width = if ui.ctx().content_rect().width() < 900.0 { 40.0 } else { 70.0 };
     ui.add(egui::Slider::new(&mut sound.volume, 0.0..=1.0).show_value(false))
         .on_hover_text("Volume");
     ui.toggle_value(&mut sound.muted, "Mute").on_hover_text("Turn the sound off (M)");
@@ -2495,15 +2518,19 @@ fn world_clock(ctx: &mut egui::Context, snap: &Snapshot) {
 /// A reminder at the top of the screen while the world is paused (the director hides the
 /// toolbar, so nothing else would say why nothing moves).
 fn paused_badge(ctx: &mut egui::Context, top: f32) {
+    // In the middle of what the panels leave of the picture.
+    let free = ctx.available_rect();
+    let text = if free.width() < 230.0 { "⏸ Paused" } else { "⏸ Paused: Space to run" };
     egui::Area::new(egui::Id::new("paused_badge"))
         // Under the windows: over one it would hide its title for as long as the world is paused.
         .order(egui::Order::Background)
-        .anchor(egui::Align2::CENTER_TOP, [0.0, top])
+        .pivot(egui::Align2::CENTER_TOP)
+        .fixed_pos(egui::pos2(free.center().x, top))
         .interactable(false)
         .show(ctx, |ui| {
             theme::overlay_frame().show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                ui.label(egui::RichText::new("⏸ Paused: Space to run").size(16.0).color(theme::BRASS));
+                ui.label(egui::RichText::new(text).size(16.0).color(theme::BRASS));
             });
         });
 }

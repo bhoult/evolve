@@ -127,8 +127,9 @@ impl Screen {
         self.size = size;
         self.scale = fitting_scale(picked, size[0] as f32);
         self.settings.interface_scale = picked;
-        let news = std::mem::take(&mut self.st.news);
-        self.st = UiState { news, window_width: size[0] as f32, ..UiState::default() };
+        // The world's own events were news once, for the first picture.
+        self.st = UiState { window_width: size[0] as f32, greeted: true, ..UiState::default() };
+        self.st.news.follow(&self.snap.events, self.time - 60.0);
         (self.tools, self.cam, self.director) = Default::default();
         self.events.clear();
         self.run(3);
@@ -167,7 +168,7 @@ impl Screen {
     /// Clicks on the last thing drawn that says this.
     fn click(&mut self, says: &str) {
         let Some(&(_, at, clip)) = self.texts.iter().rev().find(|t| t.0.trim() == says && t.1.intersects(t.2)) else {
-            println!("NOT FOUND: {says}");
+            println!("NOT FOUND: {says}, of {:?}", self.texts.iter().map(|t| t.0.trim()).take(60).collect::<Vec<_>>());
             return;
         };
         let pos = at.intersect(clip).center();
@@ -284,7 +285,7 @@ fn every_window_at_every_size() {
         rec: Default::default(),
     };
     let only = std::env::var("EVOLVE_UI_ONLY").unwrap_or_default();
-    let sizes: [(&str, [usize; 2], f32); 8] = [
+    let sizes: [(&str, [usize; 2], f32); 9] = [
         ("090", [1600, 831], 0.9),
         ("100", [1600, 831], 1.0),
         ("150", [1600, 831], 1.5),
@@ -293,9 +294,10 @@ fn every_window_at_every_size() {
         ("half150", [800, 831], 1.5),
         ("small", [1000, 560], 1.0),
         ("2k200", [2560, 1380], 2.0),
+        ("tall", [1600, 2600], 1.0),
     ];
     type Act = fn(&mut Screen);
-    let scenes: [(&str, bool, Act); 14] = [
+    let scenes: [(&str, bool, Act); 17] = [
         ("start", false, |s| s.run(4)),
         ("creature", true, |s| s.cam.follow = true),
         ("genome", true, |s| s.st.show_genome = true),
@@ -308,7 +310,16 @@ fn every_window_at_every_size() {
         ("computer", false, |s| s.click("Computer")),
         ("settings", false, |s| s.click("Settings")),
         ("help", false, |s| s.click("Help")),
-        ("powers", false, |s| s.click("Powers")),
+        ("powers", false, |s| s.click("Powers ⏷")),
+        ("greeting", false, |s| {
+            let now = s.time;
+            s.st.news.greet(now)
+        }),
+        ("director", false, |s| s.director.toggle()),
+        ("tool", false, |s| {
+            s.tools.tool = Tool::Creature;
+            s.tools.zoo_place = Some((1, "Nagato g44".into(), 10));
+        }),
         ("news", false, |s| {
             let now = s.time;
             s.st.news.save_asked(std::path::Path::new("/s/quicksave.evo"), now - 14.0);
@@ -332,7 +343,6 @@ fn every_window_at_every_size() {
             }
             sc.run(3);
             sc.keep(&dir, &name);
-            sc.st.news = News::default();
         }
     }
 }

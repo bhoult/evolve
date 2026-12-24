@@ -35,6 +35,10 @@ const ON_LIT: Color32 = Color32::from_rgb(255, 235, 188);
 /// Behind a name pointed out in the world.
 pub const TAG: Color32 = glass(225);
 
+/// Behind a line of news and round it: it may lie over a window's text, so nothing shows through.
+pub const SLIP: Color32 = glass(255);
+pub const SLIP_EDGE: Color32 = LINE;
+
 const fn glass(alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied_const(17, 35, 39, alpha)
 }
