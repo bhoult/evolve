@@ -5,7 +5,7 @@ use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::picking::mesh_picking::ray_cast::RayMeshHit;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use bevy_egui::input::{EguiWantsInput, egui_wants_any_keyboard_input};
+use bevy_egui::input::EguiWantsInput;
 use evolve_sim::Command;
 use evolve_sim::body::PartShape;
 use evolve_sim::sim::ObstacleShape;
@@ -175,7 +175,7 @@ impl Plugin for ToolsPlugin {
             (
                 pick_test.before(use_tool),
                 use_tool,
-                hotkeys.run_if(not(egui_wants_any_keyboard_input)),
+                hotkeys.run_if(crate::ui::keys_free),
                 select_first_for_screenshot,
             ),
         );
@@ -484,7 +484,13 @@ fn take(link: &SimLink, tools: &mut ToolState, id: u64, part: u16, local: Vec3, 
     });
 }
 
-fn hotkeys(keys: Res<ButtonInput<KeyCode>>, snap: Res<Snap>, link: Res<SimLink>, mut tools: ResMut<ToolState>) {
+fn hotkeys(
+    keys: Res<ButtonInput<KeyCode>>,
+    in_use: Res<crate::ui::KeysInUse>,
+    snap: Res<Snap>,
+    link: Res<SimLink>,
+    mut tools: ResMut<ToolState>,
+) {
     let digits = [
         KeyCode::Digit1,
         KeyCode::Digit2,
@@ -506,7 +512,8 @@ fn hotkeys(keys: Res<ButtonInput<KeyCode>>, snap: Res<Snap>, link: Res<SimLink>,
     {
         link.cmd(Command::RemoveCreature(sel.id));
     }
-    if keys.just_pressed(KeyCode::Escape) {
+    // Esc puts away an open menu or question first.
+    if keys.just_pressed(KeyCode::Escape) && !in_use.dismissable {
         link.cmd(Command::Select(None));
         tools.zoo_place = None;
     }

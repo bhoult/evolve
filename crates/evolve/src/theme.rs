@@ -8,7 +8,7 @@ use bevy_egui::egui::{
     TextStyle, Vec2, pos2, text::{LayoutJob, TextFormat}, vec2,
 };
 use bevy_egui::{EguiContexts, egui::epaint::Shape};
-use egui_plot::{Corner, Legend, PlotPoint};
+use egui_plot::PlotPoint;
 
 /// Text, brightest first: titles, reading, and labels and notes.
 pub const BRIGHT: Color32 = Color32::from_rgb(249, 251, 243);
@@ -133,9 +133,16 @@ pub fn overlay_frame() -> Frame {
     Frame::new().fill(glass(240)).corner_radius(10.0).inner_margin(Margin::symmetric(14, 7))
 }
 
-/// How far down from the top of the screen the clock reaches in the director's view, with a gap:
-/// where notices may start.
-pub const BELOW_CLOCK: f32 = 58.0;
+/// Whether the director's bar, at the left, reaches the middle of the top of the screen.
+pub fn narrow(ctx: &egui::Context) -> bool {
+    ctx.content_rect().width() < 1060.0
+}
+
+/// How far down from the top of the screen the clock (and the director's bar, where it's in the
+/// way) reaches in the director's view, with a gap: where notices may start.
+pub fn below_clock(ctx: &egui::Context) -> f32 {
+    if narrow(ctx) { 92.0 } else { 58.0 }
+}
 
 /// Where a window opens. The creature's windows (inspector, genome, brain) sit side by side with
 /// the creature in view, and Reports and Computer do too. Any can be moved anywhere below the
@@ -191,6 +198,8 @@ fn placed(full: Rect, free: Rect, place: Place, want: Vec2) -> (Pos2, Vec2) {
             } else {
                 (after, brain_left - GAP)
             };
+            // No room between the two: over the inspector it's opened from, clear of the brain.
+            let from = if to - from - CHROME.x < 260.0 { left_end } else { from };
             (from, (to - from - CHROME.x).clamp(260.0, want.x.max(260.0)))
         }
         Place::Left => {
@@ -404,11 +413,6 @@ pub fn line_names<'a>(ui: &mut egui::Ui, names: impl IntoIterator<Item = (std::b
     });
 }
 
-/// A graph's legend: small, in the graph's own order, and at the left, clear of the latest values.
-pub fn legend() -> Legend {
-    Legend::default().text_style(TextStyle::Small).position(Corner::LeftTop).follow_insertion_order(true).background_alpha(0.85)
-}
-
 /// At most about `most` of `points`: the lowest and highest of each stretch, so peaks survive. A
 /// graph a few hundred pixels wide needn't draw thousands of points every frame.
 pub fn thin(points: Vec<PlotPoint>, most: usize) -> Vec<PlotPoint> {
@@ -468,6 +472,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn genome_leaves_the_brain_clear_on_a_small_screen() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 663.0));
+        let free = Rect::from_min_max(pos2(302.0, 92.0), pos2(722.0, 613.0));
+        let (genome, brain) = (outer(full, free, Place::Genome), outer(full, free, Place::Brain));
+        assert!(full.contains_rect(genome) && !genome.intersects(brain), "{genome} {brain}");
     }
 
     #[test]

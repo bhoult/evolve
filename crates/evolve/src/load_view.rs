@@ -58,6 +58,8 @@ pub fn load_window(ctx: &egui::Context, v: &mut LoadView) {
                 }
             }
         });
+        // One key for every graph, above them: inside, it would hide what it names.
+        theme::line_names(ui, [("evolve".into(), OURS), ("other programs, on top of it".into(), OTHERS)]);
         let span = v.span;
         let now = v.now;
         let Some(last) = v.samples.last().copied().filter(|s| now - s.at <= span * 60.0) else {
@@ -192,7 +194,7 @@ impl Graph<'_> {
         unit: &'static str,
     ) {
         theme::subheading(ui, title);
-        let plot = self.plot(id, top, unit).legend(theme::legend());
+        let plot = self.plot(id, top, unit);
         let [ours, all] = self.lines(id, parts);
         plot.show(ui, |p| {
             p.line(Line::new("other programs", PlotPoints::Borrowed(all)).color(OTHERS).width(1.5).fill(0.0).fill_alpha(0.55));

@@ -16,6 +16,7 @@ use evolve_sim::snapshot::{Snapshot, TreeView};
 
 use crate::director::crown;
 use crate::tools::ToolState;
+use crate::ui::KeysInUse;
 use crate::{Args, Snap};
 
 pub struct CameraPlugin;
@@ -299,10 +300,10 @@ fn key_speed(distance: f32) -> f32 {
     2.0 + distance * 0.85
 }
 
-fn key_control(keys: Res<ButtonInput<KeyCode>>, egui: Res<EguiWantsInput>, mut cam: ResMut<OrbitCam>) {
+fn key_control(keys: Res<ButtonInput<KeyCode>>, in_use: Res<KeysInUse>, mut cam: ResMut<OrbitCam>) {
     cam.want_vel = Vec3::ZERO;
     cam.want_spin = 0.0;
-    if egui.wants_any_keyboard_input() {
+    if !in_use.free(&keys) {
         return;
     }
     let (fwd, right) = ground_axes(cam.yaw);
@@ -720,6 +721,7 @@ mod tests {
                 .init_resource::<crate::env::Env>()
                 .init_resource::<ToolState>()
                 .init_resource::<EguiWantsInput>()
+                .init_resource::<KeysInUse>()
                 .init_resource::<ButtonInput<MouseButton>>()
                 .init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<AccumulatedMouseMotion>()
