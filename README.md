@@ -12,7 +12,7 @@ on land and in the water. Everything physical runs through a real physics engine
 
 ![a storm: rain, haze, surf and lightning](docs/storm.png)
 
-![the director at dusk, hands-free: a creature calling in the woods](docs/director.png)
+![the director at sunset, hands-free](docs/director.png)
 
 ![the zoo: side views of every stored creature, and the selected one in 3D](docs/zoo.png)
 
