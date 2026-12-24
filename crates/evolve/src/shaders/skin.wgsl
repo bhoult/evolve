@@ -172,6 +172,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     c *= 0.93 + 0.14 * n;
 
     // Wounds: raw patches that spread as its health goes, and the colour drains from the rest.
+    // Faint when the colour stands for a number, or red wounds would read as part of it.
     if hurt > 0.0 {
         let scale = 9.0;
         // Longer one way than the other, like gashes.
@@ -181,7 +182,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let raw = mix(0.2 * hurt, smoothstep(level - 0.02, level + 0.06, sore), seen);
         let bruise = seen * smoothstep(level - 0.14, level, sore);
         c = mix(c, vec3<f32>(dot(c, vec3<f32>(0.3, 0.59, 0.11))) * 0.8, 0.45 * hurt * bold);
-        c = mix(c * (1.0 - 0.55 * bruise), vec3<f32>(0.13, 0.006, 0.006), raw * 0.95);
+        c = mix(c * (1.0 - 0.55 * bruise), vec3<f32>(0.13, 0.006, 0.006), raw * 0.95 * bold * bold);
     }
 
     // Wet skin is darker and shines.
