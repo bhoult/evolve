@@ -1,5 +1,5 @@
 //! Orbit camera: right-drag to orbit, middle-drag to pan, scroll to zoom toward the cursor,
-//! WASD/QE to move, F to follow the selected creature.
+//! WASD/QE to move, F to follow the selected creature, Home to see the whole island.
 //!
 //! Every ease here is worked out from the time a frame took, so it feels the same at 30 and at
 //! 60 frames a second.
@@ -57,6 +57,8 @@ pub struct OrbitCam {
     aside: Vec3,
     /// The farthest it zooms out in this world, m.
     farthest: f32,
+    /// On its way back over the middle of the island.
+    homing: bool,
 }
 
 impl Default for OrbitCam {
@@ -81,6 +83,7 @@ impl Default for OrbitCam {
             rise: 0.0,
             aside: Vec3::ZERO,
             farthest: farthest(0.0),
+            homing: false,
         }
     }
 }
@@ -154,6 +157,8 @@ const ZOOM_RATE: f32 = 12.0;
 const APPROACH_RATE: f32 = 1.8;
 const APPROACH_TO: f32 = 25.0;
 const FAR_OFF: f32 = 60.0;
+/// Home looks at the island from this many times its width away.
+const HOME: f32 = 1.0;
 /// The view is on something this near the middle of it, m.
 const ON_IT: f32 = 3.0;
 /// How quickly the keys' motion starts and stops, in 1/s.
@@ -224,9 +229,9 @@ fn mouse_control(
             let reach = cam.distance * REACH;
             let at = |c: Vec2| on_level(eye, toward(c), drag.level, reach);
             let d = at(now - px) - at(now);
-            cam.focus += Vec3::new(d.x, 0.0, d.y);
+            cam.focus = keep_near(cam.focus, cam.focus + Vec3::new(d.x, 0.0, d.y), world_size(&snap));
             cam.vel = Vec3::ZERO;
-            cam.follow = false;
+            (cam.follow, cam.homing) = (false, false);
         }
     }
     drag.cursor = cursor;
@@ -240,9 +245,10 @@ fn mouse_control(
         // A new way round drops what was left of the old one, so it answers at once.
         let more = lines * NOTCH.ln();
         let left = if cam.zoom * more < 0.0 || cam.zoom_rate != ZOOM_RATE { 0.0 } else { cam.zoom };
-        cam.farthest = farthest(snap.0.terrain.size);
+        cam.farthest = farthest(world_size(&snap));
         cam.zoom = zoom_left(cam.distance, left + more, cam.farthest);
         cam.zoom_rate = ZOOM_RATE;
+        cam.homing = false;
         cam.anchor = cursor.and_then(|c| ground_hit(&snap.0, eye, toward(c), cam.distance * REACH));
     }
 }
@@ -313,12 +319,31 @@ fn ground_axes(yaw: f32) -> (Vec3, Vec3) {
 }
 
 /// How fast the keys move the view, m/s: about a view's width a second at any distance. Close up
-/// it only creeps, so a creature isn't overshot at a touch.
-fn key_speed(distance: f32) -> f32 {
-    2.0 + distance * 0.85
+/// it only creeps, so a creature isn't overshot at a touch; and from far out, where a view's width
+/// is more than the whole island, a world `size` m across still takes a second or two to cross.
+fn key_speed(distance: f32, size: f32) -> f32 {
+    let all = if size > 0.0 { 0.6 * size } else { f32::MAX };
+    (2.0 + distance * 0.85).min(all)
 }
 
-fn key_control(keys: Res<ButtonInput<KeyCode>>, in_use: Res<KeysInUse>, mut cam: ResMut<OrbitCam>) {
+/// How wide the world is, m; 0 before there is one.
+fn world_size(snap: &Snap) -> f32 {
+    if snap.0.terrain.res < 3 { 0.0 } else { snap.0.terrain.size }
+}
+
+/// Where the view gets to on its way from `was` to `to`: never farther out to sea than a little
+/// past the shore of a world `size` m across, or nothing in sight would tell the way back. (The
+/// command line can begin farther out; from there it only goes in.)
+fn keep_near(was: Vec3, to: Vec3, size: f32) -> Vec3 {
+    if size <= 0.0 {
+        return to;
+    }
+    let most = 0.58 * size + 5.0;
+    let axis = |was: f32, to: f32| to.clamp(-most.max(-was), most.max(was));
+    Vec3::new(axis(was.x, to.x), to.y, axis(was.z, to.z))
+}
+
+fn key_control(keys: Res<ButtonInput<KeyCode>>, in_use: Res<KeysInUse>, snap: Res<Snap>, mut cam: ResMut<OrbitCam>) {
     cam.want_vel = Vec3::ZERO;
     cam.want_spin = 0.0;
     if !in_use.free(&keys) {
@@ -332,8 +357,15 @@ fn key_control(keys: Res<ButtonInput<KeyCode>>, in_use: Res<KeysInUse>, mut cam:
         + right * (either(KeyCode::KeyD, KeyCode::ArrowRight) - either(KeyCode::KeyA, KeyCode::ArrowLeft));
     if v != Vec3::ZERO {
         let fast = if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) { 3.0 } else { 1.0 };
-        cam.want_vel = v.normalize() * key_speed(cam.distance) * fast;
-        cam.follow = false;
+        cam.want_vel = v.normalize() * key_speed(cam.distance, world_size(&snap)) * fast;
+        (cam.follow, cam.homing) = (false, false);
+    }
+    if keys.just_pressed(KeyCode::Home) {
+        (cam.follow, cam.homing) = (false, true);
+        cam.farthest = farthest(world_size(&snap));
+        cam.zoom = (HOME * world_size(&snap).max(100.0) / cam.distance).ln();
+        cam.zoom_rate = APPROACH_RATE;
+        cam.anchor = None;
     }
     cam.want_spin = 1.5 * (held(KeyCode::KeyQ) - held(KeyCode::KeyE));
     if keys.just_pressed(KeyCode::KeyF) {
@@ -359,6 +391,7 @@ fn move_camera(snap: Res<Snap>, time: Res<Time>, tools: Res<ToolState>, mut cam:
         cam.zoom = 0.0;
         cam.rise = 0.0;
         cam.followed = None;
+        cam.homing = false;
         return;
     }
     let followed = if cam.follow { snap.0.selected.as_ref().map(|s| s.id) } else { None };
@@ -366,6 +399,7 @@ fn move_camera(snap: Res<Snap>, time: Res<Time>, tools: Res<ToolState>, mut cam:
     let mut rise = 0.0;
     if let Some(c) = creature {
         let com = center_of_mass(c);
+        cam.homing = false;
         if cam.followed != Some(c.id) {
             cam.chase = Chase::default();
             // Going to it from far off, wherever in the view it is: come near enough to see it.
@@ -388,8 +422,14 @@ fn move_camera(snap: Res<Snap>, time: Res<Time>, tools: Res<ToolState>, mut cam:
             rise = (0.35 * (com.distance(cam.focus) - cam.distance)).clamp(0.0, 120.0);
         }
         cam.anchor = None;
+    } else if cam.homing {
+        let middle = Vec3::new(0.0, cam.focus.y, 0.0);
+        spring(&mut cam.focus, &mut cam.vel, middle, FOLLOW_RATE, dt);
+        cam.homing = cam.focus.distance(middle) > 0.5;
     } else {
-        cam.focus += ease_speed(&mut cam.vel, cam.want_vel, KEY_RATE, dt);
+        let was = cam.focus;
+        let to = was + ease_speed(&mut cam.vel, cam.want_vel, KEY_RATE, dt);
+        cam.focus = keep_near(was, to, world_size(&snap));
     }
     cam.followed = creature.map(|c| c.id);
     cam.rise += (rise - cam.rise) * (1.0 - (-3.0 * dt).exp());
@@ -401,7 +441,9 @@ fn move_camera(snap: Res<Snap>, time: Res<Time>, tools: Res<ToolState>, mut cam:
     if cam.zoom != 0.0 {
         let part = if cam.zoom.abs() < 1e-3 { cam.zoom } else { cam.zoom * (1.0 - (-cam.zoom_rate * dt).exp()) };
         cam.zoom -= part;
+        let was = cam.focus;
         zoom_by(cam, part);
+        cam.focus = keep_near(was, cam.focus, world_size(&snap));
     }
 }
 
@@ -656,6 +698,22 @@ mod tests {
     }
 
     #[test]
+    fn the_view_stays_by_the_island() {
+        let to = |was: Vec3, to: Vec3| keep_near(was, to, 200.0);
+        assert_eq!(to(Vec3::ZERO, Vec3::new(90.0, 3.0, -110.0)), Vec3::new(90.0, 3.0, -110.0), "anywhere on it, and just off it");
+        assert_eq!(to(Vec3::ZERO, Vec3::new(900.0, 0.0, -1500.0)), Vec3::new(121.0, 0.0, -121.0));
+        // Put out there by the command line, it stays till it's moved, and then only comes in.
+        let out = Vec3::new(-400.0, 0.0, 0.0);
+        assert_eq!(to(out, out), out);
+        assert_eq!(to(out, Vec3::new(-450.0, 0.0, 10.0)), Vec3::new(-400.0, 0.0, 10.0));
+        assert_eq!(to(out, Vec3::new(-300.0, 0.0, 0.0)).x, -300.0);
+        // Before there's a world there's no shore.
+        assert_eq!(keep_near(Vec3::ZERO, out, 0.0), out);
+        // From far out the keys cross the island in no less than a second or so.
+        assert!((key_speed(1500.0, 800.0) - 480.0).abs() < 0.01 && (key_speed(20.0, 800.0) - 19.0).abs() < 0.01);
+    }
+
+    #[test]
     fn panning_keeps_hold_of_the_ground() {
         let mut cam = OrbitCam { distance: 60.0, pitch: 0.5, ..default() };
         let (mut at, step) = (Vec2::new(500.0, 500.0), Vec2::new(23.0, 11.0));
@@ -859,6 +917,16 @@ mod tests {
         let went = desk.cam().focus - from;
         assert!(went.dot(fwd) > 10.0 && went.reject_from(fwd).length() < 0.1, "went {went}");
         assert!(desk.cam().vel.length() < 0.01);
+    }
+
+    #[test]
+    fn home_goes_back_over_the_island() {
+        let mut desk = Desk::new(OrbitCam { distance: 20.0, focus: Vec3::new(90.0, 0.0, -60.0), ..default() });
+        desk.0.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Home);
+        desk.frames(150);
+        let cam = desk.cam();
+        assert!(cam.focus.length() < 1.0 && (cam.distance - 100.0).abs() < 1.0, "{} from {}", cam.distance, cam.focus);
+        assert!(!cam.homing);
     }
 
     #[test]

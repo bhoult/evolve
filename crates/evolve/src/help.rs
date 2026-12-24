@@ -205,7 +205,7 @@ fn start(ui: &mut egui::Ui, p: &SimParams) {
 fn controls(ui: &mut egui::Ui) {
     sub(ui, "Camera");
     bullet(ui, "Right-drag orbits, middle-drag pans, scroll zooms on what the cursor points at.");
-    bullet(ui, "WASD or the arrow keys move, Q and E turn. Shift moves faster, and the farther out the camera is, the faster it goes.");
+    bullet(ui, "WASD or the arrow keys move, Q and E turn. Shift moves faster, and the farther out the camera is, the faster it goes. Home goes back to see the whole island.");
     bullet(ui, "F follows the selected creature (and opens its brain view). C turns on the director; any camera input takes over again.");
     sub(ui, "Tools (keys 1 to 8)");
     bullet(ui, "1 Select: click a creature to inspect it, or hold and drag to carry it, or a boulder (scroll lifts it).");

@@ -987,7 +987,7 @@ fn direct(
         && motion.delta != Vec2::ZERO;
     use KeyCode::*;
     let moving = in_use.free(&keys)
-        && (keys.any_pressed([KeyW, KeyA, KeyS, KeyD, KeyQ, KeyE, KeyF])
+        && (keys.any_pressed([KeyW, KeyA, KeyS, KeyD, KeyQ, KeyE, KeyF, Home])
             || !in_use.control && keys.any_pressed([ArrowUp, ArrowDown, ArrowLeft, ArrowRight]));
     if (pointer_free && (dragging || scroll.delta.y != 0.0)) || moving || tools.drag.is_some() {
         d.toggle();

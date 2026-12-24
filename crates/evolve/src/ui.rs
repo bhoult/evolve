@@ -536,27 +536,34 @@ fn busy_banner(
     st: Res<UiState>,
     time: Res<Time<Real>>,
     mut seen: Local<(usize, f64)>,
+    mut doing: Local<Option<String>>,
 ) -> Result {
     let now = time.elapsed_secs_f64();
     let latest = std::sync::Arc::as_ptr(&snap.0) as usize;
     if latest != seen.0 {
         *seen = (latest, now);
+        *doing = None;
     }
     let still = now - seen.1;
     let text = match link.0.busy() {
         // It has stopped for good, which the toolbar says.
         _ if !link.0.alive() => return Ok(()),
-        Some((what, for_)) => format!("{what}… {:.0} s", for_.as_secs_f32()),
+        Some((what, for_)) => {
+            let text = format!("{what}… {:.0} s", for_.as_secs_f32());
+            *doing = Some(what);
+            text
+        }
         None if st.pause_asked.is_some_and(|t| now - t < PAUSE_CONFIRM) && !snap.0.paused => "Press Space again to pause".to_string(),
         None if st.quitting == Some(Quitting::WhenSaved) => "Closing once the world is saved…".to_string(),
-        None if still > 1.5 && !snap.0.paused => format!("The simulation is busy… {still:.0} s"),
+        // What it was at still holds it up: a world just loaded isn't on screen at once.
+        None if still > 1.5 && !snap.0.paused => format!("{}… {still:.0} s", doing.as_deref().unwrap_or("The simulation is busy")),
         None => return Ok(()),
     };
     let ctx = contexts.ctx_mut()?;
     // Under the toolbar, or the director's clock, and the paused notice.
     let free = ctx.available_rect().top() - ctx.content_rect().top();
     let top = if free > 0.0 { free + 10.0 } else { theme::below_clock(ctx) } + if snap.0.paused { 44.0 } else { 0.0 };
-    egui::Area::new(egui::Id::new("busy banner")).anchor(egui::Align2::CENTER_TOP, [0.0, top]).show(ctx, |ui| {
+    egui::Area::new(egui::Id::new("busy banner")).anchor(egui::Align2::CENTER_TOP, [0.0, top]).interactable(false).show(ctx, |ui| {
         theme::overlay_frame().show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.label(egui::RichText::new(text).size(18.0).color(theme::BRIGHT));

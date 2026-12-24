@@ -102,7 +102,7 @@ fn describe(snap: &Snapshot, hit: Hit) -> Option<(Vec3, f32, String)> {
         }
         Hit::Plant(id) => {
             if let Some(t) = snap.trees.iter().find(|t| t.id == id) {
-                (at(t.pos) + Vec3::Y * (0.5 * t.height), 0.5 * t.height, "tree".into())
+                (at(t.pos) + Vec3::Y * (0.4 * t.height), 0.42 * t.height, "tree".into())
             } else if let Some(f) = snap.fruit.iter().find(|f| f.id == id) {
                 (at(f.pos), 0.25, "fruit".into())
             } else {
@@ -124,13 +124,16 @@ fn describe(snap: &Snapshot, hit: Hit) -> Option<(Vec3, f32, String)> {
     })
 }
 
+/// Green, but pale enough to stand out on grass.
+const SPROUT: Color32 = Color32::from_rgb(222, 250, 176);
+
 /// What a tool reaches from where it's worked: circles this many meters out, the one that matters
 /// most first, and their color.
 fn reach(tools: &ToolState) -> (Vec<f32>, Color32) {
     use evolve_sim::acts::TotemKind;
     match tools.tool {
         Tool::Select | Tool::Remove => (vec![], theme::BRIGHT),
-        Tool::Plant => (vec![tools.brush], theme::LEAF),
+        Tool::Plant => (vec![tools.brush], SPROUT),
         Tool::Raise | Tool::Lower => (vec![tools.brush], theme::BRASS),
         Tool::Meat => (vec![0.5], theme::CORAL),
         Tool::Rock => (vec![tools.obstacle_size * 0.5], theme::BRIGHT),
@@ -142,7 +145,7 @@ fn reach(tools: &ToolState) -> (Vec<f32>, Color32) {
         Tool::Spring => (vec![1.5], theme::SKY),
         Tool::Quake => (vec![acts::QUAKE_REACH], theme::BRASS),
         Tool::Landfall => (vec![acts::LANDFALL_RADIUS], theme::BRASS),
-        Tool::Manna => (vec![6.0], theme::LEAF),
+        Tool::Manna => (vec![6.0], SPROUT),
         Tool::Totem => {
             let color = match tools.totem {
                 TotemKind::Love => Color32::from_rgb(255, 130, 180),
@@ -210,7 +213,7 @@ impl Pen<'_> {
     fn path(&self, points: &[Vec3], width: f32, color: Color32) {
         let seen: Vec<Option<(Pos2, bool)>> =
             points.iter().map(|&p| (self.project)(p).map(|at| (at, behind_a_hill(self.snap, self.eye, p)))).collect();
-        for (width, color) in [(width + 2.0, Color32::from_black_alpha(80)), (width, color)] {
+        for (width, color) in [(width + 2.5, Color32::from_black_alpha(110)), (width, color)] {
             let mut run: Vec<Pos2> = Vec::new();
             let mut faint = false;
             let end = |run: &mut Vec<Pos2>, faint: bool| {
@@ -254,8 +257,8 @@ impl Pen<'_> {
             return;
         };
         let r = (r * self.scale(mid)).clamp(11.0, 400.0);
-        self.painter.circle_stroke(at, r, Stroke::new(3.5, Color32::from_black_alpha(80)));
-        self.painter.circle_stroke(at, r, Stroke::new(1.5, color));
+        self.painter.circle_stroke(at, r, Stroke::new(4.5, Color32::from_black_alpha(110)));
+        self.painter.circle_stroke(at, r, Stroke::new(2.0, color));
         self.name(at + vec2(r * 0.75 + 6.0, -r * 0.75 - 6.0), name, more);
     }
 
@@ -403,7 +406,7 @@ fn aim_at(pen: &Pen, tools: &ToolState, at: Vec3, ray: Ray3d) {
         // From far off a small one would be lost: never less than a few pixels wide.
         let r = if k == 0 { r.max(6.0 / pen.scale(at).max(1e-3)) } else { r };
         let main = k == 0 && tools.tool != Tool::Quake;
-        let (width, color) = if main { (2.0, color) } else { (1.5, color.gamma_multiply(0.55)) };
+        let (width, color) = if main { (2.5, color) } else { (2.0, color.gamma_multiply(0.8)) };
         pen.path(&circle(snap, at, r), width, color);
     }
     if let (Tool::Creature, Some((_, name, count))) = (tools.tool, &tools.zoo_place) {
