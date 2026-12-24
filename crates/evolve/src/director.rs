@@ -706,6 +706,7 @@ fn direct(
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     egui: Res<EguiWantsInput>,
+    in_use: Res<crate::ui::KeysInUse>,
     env: Res<Env>,
     over: Res<VisualOverride>,
     tools: Res<ToolState>,
@@ -768,7 +769,7 @@ fn direct(
     let pointer_free = !egui.wants_any_pointer_input();
     let dragging = (buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle))
         && motion.delta != Vec2::ZERO;
-    let moving = !egui.wants_any_keyboard_input()
+    let moving = !in_use.typing
         && [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD, KeyCode::KeyQ, KeyCode::KeyE, KeyCode::KeyF]
             .iter()
             .any(|k| keys.pressed(*k));

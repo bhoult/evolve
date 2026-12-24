@@ -7,7 +7,7 @@ use bevy::light::ShadowFilteringMethod;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::{ColorGrading, Hdr, Msaa};
-use bevy_egui::input::{egui_wants_any_keyboard_input, egui_wants_any_pointer_input};
+use bevy_egui::input::egui_wants_any_pointer_input;
 
 use crate::tools::ToolState;
 use crate::{Args, Snap};
@@ -52,7 +52,7 @@ impl Plugin for CameraPlugin {
                 Update,
                 (
                     mouse_control.run_if(not(egui_wants_any_pointer_input)),
-                    key_control.run_if(not(egui_wants_any_keyboard_input)),
+                    key_control.run_if(crate::ui::keys_free),
                     follow_selected,
                     apply_camera,
                 )

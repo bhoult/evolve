@@ -79,7 +79,17 @@ On the right: Director, Record and the sound; Save / Load and New world… (both
 replace the world on screen); then the windows: Zoo, Reports, Computer, Settings and Help. A
 button that opens a window stays lit while it's open, and every control says what it does, and
 its key, when hovered. The second row holds the tools (keys 1 to 8), the Powers menu, the
-creature coloring and Follow selected.
+creature coloring, Follow selected and the clock. In a narrow window, or with bigger text, the
+right half moves to rows of its own.
+
+**Keys and focus.** The single-key shortcuts work whenever nothing is being typed. Tab goes from
+control to control (ringed in brass); Space and Enter then press that control, and Space pauses
+again once Esc or a click elsewhere lets go of it. Esc puts away an open menu or question before
+it lets a creature go.
+
+**Windows** open clear of the panels where there's room and over a whole panel where there isn't,
+and can be moved and resized. When the app's window changes size they go back to their opening
+places, laid out for the new size.
 
 **The director** (toolbar button, C, or start with `--director`) is a camera for just watching.
 - *What it picks:* it looks for something worth seeing and frames it. Candidates are a kill, a
@@ -126,7 +136,7 @@ creature coloring and Follow selected.
 - *Controls:* M or the toolbar mutes; the slider next to it sets the volume. `--mute` starts
   silent, and screenshot runs are always silent.
 
-**The clock** at the top of the screen, in every view, shows the day (counting from the world's
+**The clock**, at the right end of the toolbar and at the top of the director's view, shows the day (counting from the world's
 first) and the time of day, with a small dial of where the sun or the moon stands.
 
 **Powers.** The Powers menu on the toolbar's second row calls down acts of god on the island
@@ -240,7 +250,7 @@ inspector's Brain view button.
 - *3D tab:* the whole brain (brain3d.rs). Every hidden neuron is a point in a brain-shaped volume,
   two hemispheres, placed by its number on an even scatter (Roberts' R3 sequence), so a neuron
   keeps its place. The senses sit on a disc behind and the actions on a disc in front, and up to
-  100,000 of the strongest connections are drawn as lines (20,000 at first). Points glow with
+  100,000 of the strongest connections are drawn as lines (4,000 at first, so shapes show). Points glow with
   live activity. Drag to turn it, scroll to zoom; it turns slowly by itself when left alone.
   Sketching every neuron of a 4,096-neuron brain to 100,000 connections takes about 20 ms on
   three cores; the simulation redoes it once a second, or less often if it takes longer.
@@ -276,7 +286,8 @@ seed a world (until there are some, it starts all random): those that won under 
 can still drop any of them by hand. Zoo scores worked out under older rules are marked with a *
 and listed after newer ones. When the zoo is full (500), those go
 first, then the weaker of the two most alike, so every kind keeps its best; pinned ones never.
-- **Delete from the zoo** (beside the selected creature, or *delete* on its row) takes one out.
+- **Pin** and **Delete from the zoo** are beside the selected creature: a pinned one is never
+  pruned, and Delete takes one out.
   **Keep N** and **Compact** cut the zoo down to N creatures (10 unless you change it) plus
   every pinned one, after asking: the weaker of the two most alike goes, again and again, so
   what stays is the best of each of the most different kinds, not just the N best scores.
@@ -295,8 +306,12 @@ first, then the weaker of the two most alike, so every kind keeps its best; pinn
 The right panel lists the species (clusters of creatures that can interbreed) with their size,
 generation, diet, limbs and brain size. Click one to follow its most advanced member.
 
-Every parameter is in the left panel and takes effect immediately. The ones marked ⟳ shape the
-terrain and apply when you press **Regenerate terrain**, which keeps all the life. **New world**
+Every parameter is in the left panel and takes effect immediately. They come in groups that open
+with a click; the filter finds them by name or description. A parameter off its default has its
+name in brass (double-click the name to set it back), its group says how many are, and **Only
+changed** lists them all. **Defaults…** sets everything back, after asking. The ones marked ⟳,
+under World, shape the terrain and apply when you press **Regenerate terrain** there, which keeps
+all the life. **New world**
 starts over. **Save / Load** lists the worlds in `~/.local/share/evolve/saves`. A save holds the
 complete state, physics included, so a world resumes mid-stride exactly where it was. The world
 stops only while it is turned into bytes (a third of a second for a 2.6 GB save of a 5000-a-side
@@ -591,7 +606,8 @@ as events. A world keeps its id in its saves, so its history carries on across r
 **Reports** button opens the graphs: pick a world, metrics (travel, muscle cost per meter,
 lifespan, births and sky spawns per minute, sky share of arrivals, food, children, body mass,
 deaths by cause...), kinds of creature, how far back and how coarse, against the clock or the
-world's own time; changes and events are marked on every graph and listed below them. The MCP
+world's own time (clock times are marked at round hours and midnights, and each graph's lines are
+named above it); changes and events are marked on every graph and listed below them. The MCP
 tool `stats_history` reads the same record. Headless runs and tests don't record.
 
 **World.**
@@ -748,11 +764,12 @@ On a 24-core machine with an RTX 5080, a path-traced render taking the whole GPU
 to 5% within 5 s, and it was back to full pace about 25 s after the render ended. Minimized is
 known on X11 (and Windows and macOS), not under native Wayland.
 
-The Settings window holds what belongs to the computer rather than to a world (low priority and
-the graphics toggles), kept in `~/.config/evolve/settings.json`; a world's own parameters are in
+The Settings window holds what belongs to the computer rather than to a world (low priority, the
+size of text and panels, from 90% to 200% as far as the window has room, and the graphics
+toggles), kept in `~/.config/evolve/settings.json`; a world's own parameters are in
 the panel on the left and saved with it.
 
-The **Computer** button (or *Graphs over time* under Performance in the right panel) graphs, over the last 2 minutes to 2 hours, how much of the CPU, the GPU, RAM
+The **Computer** button (or *Graphs over time* under Performance, folded at first, in the right panel) graphs, over the last 2 minutes to 2 hours, how much of the CPU, the GPU, RAM
 and GPU memory evolve uses against other programs (stacked: evolve in blue, everything else in
 orange on top), with the world's speed and low priority's pace below. It's read every second or two
 from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gives the same as CSV.

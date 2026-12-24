@@ -10,7 +10,6 @@ use std::time::SystemTime;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
-use bevy_egui::input::egui_wants_any_keyboard_input;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use egui_plot::{Line, Plot, PlotPoint, PlotPoints};
 use evolve_sim::brain::{input_label, output_label};
@@ -61,6 +60,8 @@ pub struct UiState {
     saves_refreshed: f64,
     show_help: bool,
     show_settings: bool,
+    /// How wide the app's window is, in the desktop's points.
+    window_width: f32,
     load: crate::load_view::LoadView,
     help_topic: crate::help::Topic,
     show_genome: bool,
@@ -225,6 +226,7 @@ impl Default for UiState {
             saves_refreshed: -100.0,
             show_help: false,
             show_settings: false,
+            window_width: f32::MAX,
             load: Default::default(),
             help_topic: crate::help::Topic::default(),
             show_genome: false,
@@ -252,9 +254,10 @@ impl Default for UiState {
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<UiState>()
+            .init_resource::<KeysInUse>()
             .add_systems(
                 EguiPrimaryContextPass,
-                (theme::install, ui_system.run_if(|args: Res<crate::Args>| !args.no_ui), busy_banner).chain(),
+                (theme::install, ui_system.run_if(|args: Res<crate::Args>| !args.no_ui), busy_banner, keys_in_use).chain(),
             )
             .add_systems(Startup, |args: Res<crate::Args>, mut st: ResMut<UiState>| {
                 st.show_zoo = args.zoo;
@@ -269,13 +272,57 @@ impl Plugin for UiPlugin {
                 st.show_genome = args.genome_view;
             })
             .add_systems(PreUpdate, interface_scale)
-            .add_systems(Update, shortcuts.run_if(not(egui_wants_any_keyboard_input)));
+            .add_systems(Update, shortcuts.run_if(keys_free));
     }
 }
 
-/// Draws the interface as big as the settings ask.
-fn interface_scale(settings: Res<AppSettings>, mut contexts: Query<&mut bevy_egui::EguiContextSettings, With<bevy_egui::PrimaryEguiContext>>) {
-    let scale = settings.interface_scale.clamp(0.5, 3.0);
+/// What the interface wants the keyboard for, as of the last frame drawn: a press is meant for
+/// what was on screen then.
+#[derive(Resource, Default)]
+pub struct KeysInUse {
+    /// A text field, or a number being typed in: every key is its.
+    pub typing: bool,
+    /// Something reached with Tab: Space and Enter press it.
+    pub control: bool,
+    /// Something Esc puts away first: a menu, a question, or the focus of a control.
+    pub dismissable: bool,
+}
+
+/// Whether the single-key shortcuts may act: not while typing, nor with Ctrl, Alt or Super held
+/// (Ctrl+C copies). Space and Esc have more to ask, of `KeysInUse`.
+pub fn keys_free(in_use: Res<KeysInUse>, keys: Res<ButtonInput<KeyCode>>) -> bool {
+    use KeyCode::*;
+    !in_use.typing && !keys.any_pressed([ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight])
+}
+
+fn keys_in_use(mut contexts: EguiContexts, mut in_use: ResMut<KeysInUse>) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    let focused = ctx.memory(|m| m.focused());
+    // Only a text field keeps a cursor under its id.
+    in_use.typing = focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some());
+    in_use.control = focused.is_some();
+    in_use.dismissable = focused.is_some() || ctx.is_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some());
+    Ok(())
+}
+
+/// The narrowest the interface is laid out for, in its own points.
+const NARROWEST: f32 = 640.0;
+
+/// The size to draw at in a window this wide (in the desktop's points): the one picked, or the
+/// biggest that leaves room for the toolbar.
+fn fitting_scale(picked: f32, window_width: f32) -> f32 {
+    picked.clamp(0.5, 3.0).min((window_width / NARROWEST).max(1.0))
+}
+
+/// Draws the interface as big as the settings ask, where it fits.
+fn interface_scale(
+    settings: Res<AppSettings>,
+    window: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut st: ResMut<UiState>,
+    mut contexts: Query<&mut bevy_egui::EguiContextSettings, With<bevy_egui::PrimaryEguiContext>>,
+) {
+    st.window_width = window.single().map_or(f32::MAX, |w| w.width());
+    let scale = fitting_scale(settings.interface_scale, st.window_width);
     for mut c in &mut contexts {
         if c.scale_factor != scale {
             c.scale_factor = scale;
@@ -327,6 +374,7 @@ fn shortcuts(
     time: Res<Time<Real>>,
     snap: Res<Snap>,
     link: Res<SimLink>,
+    in_use: Res<KeysInUse>,
     mut st: ResMut<UiState>,
     mut director: ResMut<Director>,
     mut sound: ResMut<SoundSettings>,
@@ -338,9 +386,10 @@ fn shortcuts(
     if keys.just_pressed(KeyCode::KeyM) {
         sound.muted = !sound.muted;
     }
-    // Space easily lands by mistake: pausing takes it twice (running again, once).
+    // Space easily lands by mistake: pausing takes it twice (running again, once). It presses the
+    // control reached with Tab, if there is one.
     let now = time.elapsed_secs_f64();
-    if keys.just_pressed(KeyCode::Space) {
+    if keys.just_pressed(KeyCode::Space) && !in_use.control {
         if snap.0.paused {
             link.0.send(Control::Pause(false));
             st.pause_asked = None;
@@ -350,9 +399,6 @@ fn shortcuts(
         } else {
             st.pause_asked = Some(now);
         }
-    }
-    if st.pause_asked.is_some_and(|t| now - t >= PAUSE_CONFIRM) {
-        st.pause_asked = None;
     }
     if keys.just_pressed(KeyCode::Period) {
         link.0.send(Control::StepOnce);
@@ -400,14 +446,14 @@ fn busy_banner(
     let still = now - seen.1;
     let text = match link.0.busy() {
         Some((what, for_)) => format!("{what}… {:.0} s", for_.as_secs_f32()),
-        None if st.pause_asked.is_some() && !snap.0.paused => "Press Space again to pause".to_string(),
+        None if st.pause_asked.is_some_and(|t| now - t < PAUSE_CONFIRM) && !snap.0.paused => "Press Space again to pause".to_string(),
         None if still > 1.5 && !snap.0.paused => format!("The simulation is busy… {still:.0} s"),
         None => return Ok(()),
     };
     let ctx = contexts.ctx_mut()?;
     // Under the toolbar, or the director's clock, and the paused notice.
     let free = ctx.available_rect().top() - ctx.content_rect().top();
-    let top = if free > 0.0 { free + 10.0 } else { theme::BELOW_CLOCK } + if snap.0.paused { 44.0 } else { 0.0 };
+    let top = if free > 0.0 { free + 10.0 } else { theme::below_clock(ctx) } + if snap.0.paused { 44.0 } else { 0.0 };
     egui::Area::new(egui::Id::new("busy banner")).anchor(egui::Align2::CENTER_TOP, [0.0, top]).show(ctx, |ui| {
         theme::overlay_frame().show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -517,7 +563,7 @@ fn ui_system(
     }
     st.brain.ask(&link, brain_wants);
     saves_window(ctx, &link, st, now);
-    settings_window(ctx, snap, &mut st.show_settings, &mut app_settings, &mut gfx);
+    settings_window(ctx, snap, st.window_width, &mut st.show_settings, &mut app_settings, &mut gfx);
     crate::load_view::load_window(ctx, &mut st.load);
     zoo_window(ctx, snap, &link, st, &mut tools, &mut preview);
     crate::help::help_window(ctx, &mut st.show_help, &mut st.help_topic, &st.params);
@@ -549,13 +595,13 @@ fn toolbar(
             );
         }
         // Right to left: the windows at the far right, then the world's files, then watching.
-        let mut right = |ui: &mut egui::Ui| {
+        let mut windows = |ui: &mut egui::Ui| {
             window_toggle(ui, &mut st.show_help, "Help", "A guide to the controls and to how everything in the world works (H)");
             window_toggle(
                 ui,
                 &mut st.show_settings,
                 "Settings",
-                "This computer's settings: low priority mode and graphics (the world's own are under Parameters)",
+                "This computer's settings: low priority mode, text size and graphics (the world's own are under Parameters)",
             );
             window_toggle(
                 ui,
@@ -575,7 +621,9 @@ fn toolbar(
                 &format!("Zoo ({})", snap.zoo.len()),
                 "The best creatures from every world, kept across sessions",
             );
-            ui.separator();
+            ui.min_rect().width()
+        };
+        let mut world = |ui: &mut egui::Ui| {
             if ui
                 .button("New world…")
                 .on_hover_text("Start over with the current parameters (asks first)")
@@ -603,6 +651,7 @@ fn toolbar(
             }
             ui.min_rect().width()
         };
+        let row = egui::Layout::right_to_left(egui::Align::Center);
         let right_id = egui::Id::new("toolbar right width");
         let mut right_width = ui.ctx().data(|d| d.get_temp::<f32>(right_id)).unwrap_or(0.0);
         let mut wrapped = false;
@@ -630,32 +679,34 @@ fn toolbar(
                 }
             }
             ui.separator();
-            ui.weak(format!(
+            let pace = egui::RichText::new(format!(
                 "{}   {:.1}× real time   {:.0} fps",
                 fmt_time(snap.time),
                 snap.steps_per_sec / 60.0,
                 fps
-            ))
-            .on_hover_text(format!(
+            ));
+            ui.add(egui::Label::new(pace.weak()).truncate()).on_hover_text(format!(
                 "How long this world has run, in simulated time; how fast it runs now ({:.0} physics steps a second, 60 a simulated second); and frames drawn a second",
                 snap.steps_per_sec
             ));
             if let Some(low) = snap.low_priority.as_ref().filter(|s| s.share < 1.0 || s.gpu_given_back) {
-                ui.label(format!("Low priority {:.0}%", low.share * 100.0)).on_hover_text(low.to_string());
+                ui.add(egui::Label::new(format!("Low priority {:.0}%", low.share * 100.0)).truncate()).on_hover_text(low.to_string());
             }
             // The rest goes at the right end of this row when it fits beside it, else on a row
-            // of its own below.
+            // of its own below, or two.
             if ui.available_width() >= right_width {
-                right_width = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut right).inner + 8.0;
+                right_width = ui.with_layout(row, |ui| both(ui, &mut windows, &mut world)).inner + 8.0;
             } else {
                 wrapped = true;
             }
         });
         if wrapped {
-            right_width = ui
-                .horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut right).inner)
-                .inner
-                + 8.0;
+            right_width = if ui.available_width() >= right_width - 8.0 {
+                ui.horizontal(|ui| ui.with_layout(row, |ui| both(ui, &mut windows, &mut world)).inner).inner + 8.0
+            } else {
+                let above = ui.horizontal(|ui| ui.with_layout(row, &mut world).inner).inner;
+                above + ui.horizontal(|ui| ui.with_layout(row, &mut windows).inner).inner + 24.0
+            };
         }
         ui.ctx().data_mut(|d| d.insert_temp(right_id, right_width));
         ui.horizontal_wrapped(|ui| {
@@ -756,6 +807,13 @@ fn toolbar(
             ui.ctx().data_mut(|d| d.insert_temp(id, width));
         });
     });
+}
+
+/// Two parts of the toolbar with a line between them; how wide they are.
+fn both(ui: &mut egui::Ui, first: &mut impl FnMut(&mut egui::Ui) -> f32, second: &mut impl FnMut(&mut egui::Ui) -> f32) -> f32 {
+    first(ui);
+    ui.separator();
+    second(ui)
 }
 
 /// A button that opens and closes a window, lit while the window is open. True when clicked.
@@ -1071,7 +1129,7 @@ fn params_panel(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
 
 /// This computer's settings, kept in the settings file (settings.rs): low priority mode and the
 /// graphics. The world's own parameters are in the panel on the left, and saved with it.
-fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, open: &mut bool, s: &mut AppSettings, gfx: &mut GraphicsSettings) {
+fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, window_width: f32, open: &mut bool, s: &mut AppSettings, gfx: &mut GraphicsSettings) {
     // It scrolls, so that the way back from a size too big for the screen stays within reach.
     theme::window(ctx, "Settings", Place::Middle, egui::vec2(480.0, 480.0)).open(open).resizable(false).vscroll(true).show(ctx, |ui| {
         theme::subheading(ui, "Low priority");
@@ -1125,7 +1183,10 @@ fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, open: &mut bool, s:
             // Choices, not a slider: a slider would slide out from under the pointer as it's drawn
             // bigger.
             for x in [0.9, 1.0, 1.25, 1.5, 2.0] {
-                ui.selectable_value(&mut s.interface_scale, x, format!("{:.0}%", x * 100.0));
+                let fits = fitting_scale(x, window_width) == x;
+                ui.add_enabled_ui(fits, |ui| ui.selectable_value(&mut s.interface_scale, x, format!("{:.0}%", x * 100.0)))
+                    .inner
+                    .on_disabled_hover_text("Needs a wider window");
             }
         });
         ui.separator();
@@ -2201,11 +2262,13 @@ fn sound_controls(ui: &mut egui::Ui, sound: &mut SoundSettings) {
 fn clock(ctx: &mut egui::Context, snap: &Snapshot) {
     let top = 10.0;
     if snap.paused {
-        paused_badge(ctx, top + 46.0);
+        paused_badge(ctx, theme::below_clock(ctx) - 2.0);
     }
     let time = snap.weather.time_of_day.rem_euclid(1.0);
+    // In the middle, or at the right where the director's bar reaches the middle.
+    let (at, x) = if theme::narrow(ctx) { (egui::Align2::RIGHT_TOP, -12.0) } else { (egui::Align2::CENTER_TOP, 0.0) };
     egui::Area::new(egui::Id::new("clock"))
-        .anchor(egui::Align2::CENTER_TOP, [0.0, top])
+        .anchor(at, [x, top])
         .interactable(false)
         .show(ctx, |ui| {
             theme::overlay_frame().show(ui, |ui| {

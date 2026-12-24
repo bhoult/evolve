@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use bevy::render::view::screenshot::{Capturing, Screenshot, ScreenshotCaptured};
-use bevy_egui::input::egui_wants_any_keyboard_input;
 
 /// Frames per second of the video.
 const FPS: u32 = 30;
@@ -34,7 +33,7 @@ impl Plugin for RecordingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Recorder>()
             .add_systems(Startup, record_at_launch)
-            .add_systems(Update, hotkey.run_if(not(egui_wants_any_keyboard_input)))
+            .add_systems(Update, hotkey.run_if(crate::ui::keys_free))
             .add_systems(Update, control.after(hotkey))
             // After everything else that might ask for a picture of the window this frame.
             .add_systems(PostUpdate, capture)
