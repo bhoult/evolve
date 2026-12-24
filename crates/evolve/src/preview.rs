@@ -11,7 +11,7 @@ use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
 use evolve_sim::body::{self, JointKind, PartShape};
 use evolve_sim::genome::Genome;
 
-use crate::skin::{self, Hides, SkinExt};
+use crate::skin::{self, Hides, Look, SkinExt};
 
 pub struct PreviewPlugin;
 
@@ -97,6 +97,8 @@ pub struct ZooPreview {
 
 pub const PREVIEW_SIZE: [u32; 2] = [520, 340];
 const LAYER: usize = 3;
+/// How thick the plinth is, m.
+const PLINTH: f32 = 0.06;
 /// Far below the world, so nothing of it can show up anywhere else.
 const ORIGIN: Vec3 = Vec3::new(0.0, -3000.0, 0.0);
 
@@ -136,7 +138,7 @@ fn wake_preview(
                         Camera3d::default(),
                         Camera {
                             order: -1,
-                            clear_color: Color::srgb(0.11, 0.12, 0.14).into(),
+                            clear_color: Color::srgb(0.045, 0.085, 0.095).into(),
                             ..default()
                         },
                         RenderTarget::Image(image.into()),
@@ -169,17 +171,15 @@ fn wake_preview(
                 Transform::from_translation(ORIGIN + Vec3::new(-3.0, 1.0, -2.0)).looking_at(ORIGIN, Vec3::Y),
                 layer.clone(),
             ));
-            // A floor to stand on and cast a shadow onto.
+            // A plinth to stand on and cast a shadow onto.
             commands.spawn((
-                Mesh3d(meshes.add(Circle::new(1.0))),
+                Mesh3d(meshes.add(Cylinder::new(1.0, PLINTH).mesh().resolution(96).build())),
                 MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::srgb(0.24, 0.26, 0.28),
+                    base_color: Color::srgb(0.13, 0.22, 0.24),
                     perceptual_roughness: 0.9,
                     ..default()
                 })),
-                Transform::from_translation(ORIGIN)
-                    .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
-                    .with_scale(Vec3::splat(4.0)),
+                Transform::from_translation(ORIGIN - Vec3::Y * PLINTH * 0.5),
                 layer,
                 PreviewFloor,
             ));
@@ -211,7 +211,7 @@ fn rebuild_preview(
         commands.entity(old).despawn();
     }
     let layer = RenderLayers::layer(LAYER);
-    let body_mat = hides.add(color, [0.0; 3], SkinExt::new(color, sk.diet, id));
+    let body_mat = hides.add(Look::new(color, [0.0; 3], 0.0, 1.0, 0.0, false), SkinExt::new(color, sk.diet, id));
     let materials = &mut hides.plain;
     let eye_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
@@ -228,6 +228,7 @@ fn rebuild_preview(
     let hinge_mat = marker(materials, Color::srgb(1.0, 0.85, 0.2));
     let swivel_mat = marker(materials, Color::srgb(0.95, 0.35, 0.9));
     let trunk = meshes.add(skin::trunk_mesh());
+    let head = meshes.add(skin::head_mesh());
     let paddle = meshes.add(skin::paddle_mesh());
     let eye = meshes.add(skin::eye_meshes().swap_remove(skin::pick(id, 4)));
     let ball = meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap());
@@ -240,7 +241,7 @@ fn rebuild_preview(
                 let at = Transform::from_translation(Vec3::from_array(p.pos)).with_rotation(Quat::from_array(p.rot));
                 match p.shape {
                     PartShape::Box { half } => {
-                        let mesh = if p.trunk { &trunk } else { &paddle };
+                        let mesh = if k == 0 { &head } else if p.trunk { &trunk } else { &paddle };
                         let size = Vec3::from_array(half) * 2.0;
                         body_mat.dress(&mut b.spawn((Mesh3d(mesh.clone()), at.with_scale(size), layer.clone())));
                         if k == 0 {
@@ -261,7 +262,13 @@ fn rebuild_preview(
                 }
             }
             let r = (sk.extent * 0.06).clamp(0.05, 0.12);
-            for &(pos, swivel) in &sk.joints {
+            // Every part after the torso hangs from a joint, in the same order. The ball stands out
+            // a little from a round limb, or it would be hidden inside.
+            for (&(pos, swivel), p) in sk.joints.iter().zip(&sk.parts[1..]) {
+                let r = match p.shape {
+                    PartShape::Capsule { radius, .. } => r.max(radius * 1.12),
+                    PartShape::Box { .. } => r,
+                };
                 b.spawn((
                     Mesh3d(ball.clone()),
                     MeshMaterial3d(if swivel { swivel_mat.clone() } else { hinge_mat.clone() }),
@@ -273,7 +280,7 @@ fn rebuild_preview(
         .id();
     pv.root = Some(root);
     // Frame the whole body.
-    let d = sk.extent * 2.6 + 0.6;
+    let d = sk.extent * 2.1 + 0.5;
     if let Some(cam) = pv.camera
         && let Ok(mut tf) = camera.get_mut(cam)
     {
@@ -281,7 +288,8 @@ fn rebuild_preview(
         *tf = Transform::from_translation(target + Vec3::new(0.0, d * 0.45, d)).looking_at(target, Vec3::Y);
     }
     for mut tf in &mut floor {
-        tf.scale = Vec3::splat(sk.extent * 2.2 + 0.5);
+        let across = sk.extent * 1.15 + 0.1;
+        tf.scale = Vec3::new(across, 1.0, across);
     }
 }
 

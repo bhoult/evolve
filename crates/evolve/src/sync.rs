@@ -14,7 +14,7 @@ use evolve_sim::sim::PlantKind;
 use evolve_sim::snapshot::{CreatureView, FruitView, TreeView};
 
 use crate::camera::MainCamera;
-use crate::skin::{self, Hide, Hides, SkinExt};
+use crate::skin::{self, Hide, Hides, Look, SkinExt};
 use crate::{Interp, Snap};
 
 pub struct SyncPlugin;
@@ -81,6 +81,7 @@ pub struct ViewSettings {
 
 #[derive(Resource)]
 struct Shared3d {
+    head: Handle<Mesh>,
     trunk: Handle<Mesh>,
     paddle: Handle<Mesh>,
     /// One for each eye colour.
@@ -109,7 +110,9 @@ struct CreatureEnt {
     /// How open the eyes were drawn last, so only blinking ones are touched.
     open: f32,
     material: Hide,
-    look: ([f32; 3], [f32; 3]),
+    look: Look,
+    /// How wet it is, 0..1 (see `skin::wetness`).
+    wet: f32,
 }
 
 /// Seconds a dead creature's body stays, greying and fading, before it's gone.
@@ -172,6 +175,7 @@ fn setup_assets(
         })
     };
     commands.insert_resource(Shared3d {
+        head: meshes.add(skin::head_mesh()),
         trunk: meshes.add(skin::trunk_mesh()),
         paddle: meshes.add(skin::paddle_mesh()),
         eyes: skin::eye_meshes().into_iter().map(|m| meshes.add(m)).collect(),
@@ -198,7 +202,7 @@ fn setup_assets(
     });
 }
 
-fn creature_look(c: &CreatureView, mode: ColorMode) -> ([f32; 3], [f32; 3]) {
+fn creature_look(c: &CreatureView, mode: ColorMode, wet: f32) -> Look {
     let color = match mode {
         ColorMode::Lineage => c.color,
         ColorMode::Diet => {
@@ -215,19 +219,21 @@ fn creature_look(c: &CreatureView, mode: ColorMode) -> ([f32; 3], [f32; 3]) {
             [0.2 + 0.7 * n, 0.3, 0.9 - 0.5 * n]
         }
     };
-    let emissive = if c.heaven {
-        // The blessing of heaven: a golden glow (blooming in the light of the HDR camera).
-        [2.4, 1.8, 0.55]
+    // A glow, and how often it beats a second (a biter's is steady, with the jaws open).
+    let (glow, beat) = if c.heaven {
+        // The blessing of heaven: golden (blooming in the light of the HDR camera).
+        ([2.4, 1.6, 0.4], 0.0)
     } else if c.attacking {
-        [2.0, 0.1, 0.05]
+        ([2.2, 0.08, 0.03], -1.0)
     } else if c.mating {
-        [1.5, 0.3, 0.9]
+        ([1.7, 0.3, 1.0], 1.2)
     } else if c.drowning {
-        [0.1, 0.3, 1.2]
+        // Paler than the water it's in.
+        ([0.25, 0.9, 1.7], 2.0)
     } else {
-        [0.0; 3]
+        ([0.0; 3], 0.0)
     };
-    (color, emissive)
+    Look::new(color, glow, beat, c.health, wet, mode != ColorMode::Lineage)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -252,7 +258,9 @@ fn sync_creatures(
     let mut alive = HashSet::with_capacity(snap.creatures.len());
     for c in &snap.creatures {
         alive.insert(c.id);
-        let look = creature_look(c, view.color_mode);
+        let before = mirror.creatures.get(&c.id).map_or(0.0, |e| e.wet);
+        let wet = skin::wetness(before, c.in_water, snap.weather.rain, time.delta_secs());
+        let look = creature_look(c, view.color_mode, wet);
         if let Some(ent) = mirror.creatures.get_mut(&c.id)
             && ent.parts.len() == c.parts.len()
         {
@@ -283,12 +291,10 @@ fn sync_creatures(
                     }
                 }
             }
+            ent.wet = wet;
             if ent.look != look {
                 ent.look = look;
-                if let Some(m) = hides.get_mut(&ent.material) {
-                    m.base_color = Color::srgb(look.0[0], look.0[1], look.0[2]);
-                    m.emissive = LinearRgba::rgb(look.1[0], look.1[1], look.1[2]);
-                }
+                hides.set(&ent.material, &look);
             }
             continue;
         }
@@ -298,7 +304,7 @@ fn sync_creatures(
             }
         }
         // The markings come from its genes, whatever the colouring shows.
-        let material = hides.add(look.0, look.1, SkinExt::new(c.color, c.diet, c.id));
+        let material = hides.add(look, SkinExt::new(c.color, c.diet, c.id));
         let mut parts = Vec::with_capacity(c.parts.len());
         let (mut tagged, mut eyes) = (Vec::with_capacity(c.parts.len()), Vec::new());
         for (k, p) in c.parts.iter().enumerate() {
@@ -311,7 +317,11 @@ fn sync_creatures(
             let e = match p.shape {
                 PartShape::Box { half } => {
                     let e = commands.spawn((root, Visibility::default())).id();
-                    let mesh = if skin::is_paddle(k, half) { &shared.paddle } else { &shared.trunk };
+                    let mesh = match k {
+                        0 => &shared.head,
+                        _ if skin::is_paddle(k, half, &c.parts) => &shared.paddle,
+                        _ => &shared.trunk,
+                    };
                     let mut body =
                         commands.spawn((Mesh3d(mesh.clone()), Transform::from_scale(Vec3::from_array(half) * 2.0), tag, ChildOf(e)));
                     material.dress(&mut body);
@@ -357,6 +367,7 @@ fn sync_creatures(
                 open: 1.0,
                 material,
                 look,
+                wet,
             },
         );
     }
@@ -389,7 +400,7 @@ fn sync_creatures(
             mirror.dying.push(Dying {
                 parts: ent.parts,
                 material: ent.material,
-                color: ent.look.0,
+                color: ent.look.color,
                 since: now,
             });
         }
@@ -440,7 +451,7 @@ fn outline(
         && let Some(ent) = mirror.creatures.get(&o.creature)
         && let Some(m) = materials.get_mut(&shared.outline_mat)
     {
-        let [r, g, b] = ent.look.0;
+        let [r, g, b] = ent.look.color;
         let own = Hsva::from(Color::srgb(r, g, b));
         let rim = LinearRgba::from(Hsva::new((own.hue + 180.0) % 360.0, own.saturation.max(0.8), 1.0, 1.0));
         let k = 1.05 + 0.25 * (now * std::f64::consts::TAU * 0.8).sin() as f32;
@@ -469,7 +480,7 @@ fn outline(
     for (k, (p, &part)) in c.parts.iter().zip(&mirror.creatures[&id].parts).enumerate() {
         // The part's own mesh, a little bigger.
         let mesh = match p.shape {
-            PartShape::Box { half } if skin::is_paddle(k, half) => shared.paddle.clone(),
+            PartShape::Box { half } if skin::is_paddle(k, half, &c.parts) => shared.paddle.clone(),
             PartShape::Box { .. } => shared.trunk.clone(),
             PartShape::Capsule { half_height, radius } => {
                 let key = ((half_height * 200.0).round() as u32, (radius * 200.0).round() as u32);
