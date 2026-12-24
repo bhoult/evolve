@@ -252,14 +252,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Close up there's much to work out, and only where grass shows.
     let turf = rockiness < 1.0 && sandy < 1.0;
     var grass = meadow(p.xz, fert, big, n1);
-    // The sky's light in the gaps between tussocks.
+    // The sky's light in the gaps between tussocks, underfoot only: from farther off a slope with no
+    // sun on it, lit by the sky alone, looked like clipped hedge.
     var gaps = 1.0;
     grass *= 0.82 + 0.28 * n2 + 0.24 * (n3 - 0.5);
     let tufts = band(px, TUSSOCKS * 1.4);
     if (tufts > 0.0 && turf) {
         let tuft = tussock(p.xz, n1, n2);
         grass *= 1.0 + tussock_shade(tuft) * tufts;
-        gaps -= 0.35 * smoothstep(0.3, 0.75, tuft.z) * tufts * (1.0 - rockiness) * (1.0 - sandy);
+        gaps -= 0.25 * smoothstep(0.3, 0.75, tuft.z) * band(px, 14.0) * (1.0 - rockiness) * (1.0 - sandy);
         // Dead leaves lie about where the growth is rank.
         let leaf = speck(p.xz * 5.0);
         let litter = band(px, 9.0) * smoothstep(0.5, 0.75, fert + (big - 0.5)) * step(0.84, leaf.z);

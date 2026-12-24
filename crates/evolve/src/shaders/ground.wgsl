@@ -81,9 +81,9 @@ fn tussock_shade(tuft: vec4<f32>) -> f32 {
 /// creatures stand out. `big` and `n1` are the terrain's broad and meter-sized noise.
 fn meadow(xz: vec2<f32>, fertility: f32, big: f32, n1: f32) -> vec3<f32> {
     let straw = tone(vec3<f32>(0.54, 0.51, 0.31));
-    let fresh = tone(vec3<f32>(0.40, 0.47, 0.22));
-    let lush = tone(vec3<f32>(0.31, 0.42, 0.20));
-    let deep = tone(vec3<f32>(0.22, 0.33, 0.17));
+    let fresh = tone(vec3<f32>(0.40, 0.49, 0.19));
+    let lush = tone(vec3<f32>(0.28, 0.43, 0.165));
+    let deep = tone(vec3<f32>(0.19, 0.33, 0.14));
     // Patches a few meters across, their edges frayed by the finer noise.
     let patches = vnoise(xz * 0.17 + 41.0) + (n1 - 0.5) * 0.35;
     let l = clamp(fertility * 1.1 + (big - 0.5) * 0.6 + (n1 - 0.5) * 0.15 + (patches - 0.5) * 0.2, 0.0, 1.0);
@@ -96,14 +96,14 @@ fn meadow(xz: vec2<f32>, fertility: f32, big: f32, n1: f32) -> vec3<f32> {
 }
 
 /// Where the ground dips and the growth is rank, 0 to 1: less of the sky's light gets in there, and
-/// rain gathers. Gives the land some shape when no sun does, by night and under storm clouds.
+/// rain gathers. Broad, or shaded slopes look lumpy, like clipped hedge. Gives the land some shape when no sun does, by night and under storm clouds.
 fn dips(big: f32, n1: f32) -> f32 {
-    return 1.0 - smoothstep(0.32, 0.66, big + (n1 - 0.5) * 0.45);
+    return 1.0 - smoothstep(0.32, 0.66, big + (n1 - 0.5) * 0.12);
 }
 
 /// The share of the sky's light that reaches the ground.
 fn open_sky(slope: f32, dip: f32) -> f32 {
-    return (1.0 - 0.32 * dip) * (1.0 - 0.35 * smoothstep(0.02, 0.35, slope));
+    return (1.0 - 0.25 * dip) * (1.0 - 0.2 * smoothstep(0.02, 0.35, slope));
 }
 
 /// How dark wet ground is, and how rough, given its own roughness when dry: soaked in the dips.
