@@ -1918,11 +1918,12 @@ fn kick_up(
         if playback.time() < at {
             return true;
         }
-        let thick = 0.6 * dry * dusty(t, sea, pos.x, pos.z);
+        let strength = strength.min(1.5);
+        let thick = 0.6 * strength.sqrt().min(1.0) * dry * dusty(t, sea, pos.x, pos.z);
         let foot = Vec3::new(pos.x, t.height_at(pos.x, pos.z), pos.z);
-        for _ in 0..(5.0 + 9.0 * strength.min(1.5)) as usize {
+        for _ in 0..(3.0 + 10.0 * strength) as usize {
             let out = st.outward();
-            let vel = out * st.range(0.8, 2.6) * (0.5 + strength) + Vec3::Y * st.range(0.1, 0.8);
+            let vel = out * st.range(0.6, 2.4) * (0.3 + strength) + Vec3::Y * st.range(0.1, 0.8);
             puff(st, foot + out * 0.15, vel, 0.12 + 0.12 * strength, thick);
         }
         false

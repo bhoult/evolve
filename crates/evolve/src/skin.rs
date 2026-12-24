@@ -33,7 +33,7 @@ pub struct SkinExt {
     pattern: Vec4,
     /// What shows of how it's doing (see `Look`).
     state: Vec4,
-    /// How open its mouth is, 0..1 (the rest is spare).
+    /// How open its mouth is, 0..1, and how much its glow colours its body (the rest is spare).
     face: Vec4,
 }
 
@@ -87,6 +87,7 @@ pub struct Look {
     glow: [f32; 3],
     state: Vec4,
     jaw: f32,
+    tint: f32,
 }
 
 impl Look {
@@ -96,13 +97,18 @@ impl Look {
     pub fn new(color: [f32; 3], glow: [f32; 3], beat: f32, health: f32, wet: f32, plain: bool) -> Self {
         // The first scratches don't show.
         let hurt = (0.9 - health) / 0.9;
-        Self { color, glow, state: Vec4::new(hurt, wet, if plain { 0.45 } else { 1.0 }, beat), jaw: 0.0 }
+        Self { color, glow, state: Vec4::new(hurt, wet, if plain { 0.45 } else { 1.0 }, beat), jaw: 0.0, tint: 0.0 }
     }
 
     /// The same with its glow, and its mouth as open, as its mood has them.
     pub fn moody(self, mood: &Mood) -> Self {
-        let (glow, beat) = mood.light();
-        Self { glow, state: self.state.with_w(beat), jaw: mood.jaw, ..self }
+        let (glow, beat, tint) = mood.light();
+        Self { glow, state: self.state.with_w(beat), jaw: mood.jaw, tint, ..self }
+    }
+
+    /// What of it goes into the material's `face`.
+    fn face(&self) -> Vec4 {
+        Vec4::new(self.jaw, self.tint, 0.0, 0.0)
     }
 
     /// In steps, each too small to see: every change sends the material to the graphics card
@@ -117,6 +123,7 @@ impl Look {
             glow: self.glow.map(|x| near(x, 10.0)),
             state: Vec4::new(step(self.state.x, 24.0), step(self.state.y, 16.0), self.state.z, self.state.w),
             jaw: near(self.jaw, 12.0),
+            tint: near(self.tint, 25.0),
         }
     }
 }
@@ -160,14 +167,16 @@ pub struct Mood {
     chewing: f32,
 }
 
-/// The glows' colours, blooming in the light of the HDR camera, and how often each beats a second.
-const GLOWS: [([f32; 3], f32); 4] = [
+/// The glows' colours, blooming in the light of the HDR camera, how often each beats a second, and
+/// how much it colours the body.
+const GLOWS: [([f32; 3], f32, f32); 4] = [
     // The blessing of heaven: golden.
-    ([2.4, 1.6, 0.4], 0.0),
-    ([2.2, 0.08, 0.03], 0.0),
-    ([1.7, 0.3, 1.0], 1.0),
-    // Paler than the water it's in.
-    ([0.25, 0.9, 1.7], 1.4),
+    ([2.4, 1.6, 0.4], 0.0, 0.4),
+    ([2.2, 0.08, 0.03], 0.0, 0.4),
+    ([1.7, 0.3, 1.0], 1.0, 0.4),
+    // Paler than the water it's in, and round its edges only: a body of the water's own colour
+    // looked like glass there.
+    ([0.25, 0.9, 1.7], 1.4, 0.08),
 ];
 
 /// How far `x` gets on its way to `to` in `dt` s, at `rate` a second.
@@ -227,17 +236,18 @@ impl Mood {
         self.going
     }
 
-    /// Its glow and how often that beats a second.
-    fn light(&self) -> ([f32; 3], f32) {
-        let mut sum = Vec3::ZERO;
+    /// Its glow, how often that beats a second, and how much it colours the body.
+    fn light(&self) -> ([f32; 3], f32, f32) {
+        let (mut sum, mut tint) = (Vec3::ZERO, 0.0f32);
         let mut most = (0.0, 0.0);
-        for (&g, (color, beat)) in self.glows.iter().zip(GLOWS) {
+        for (&g, (color, beat, tints)) in self.glows.iter().zip(GLOWS) {
             sum += Vec3::from_array(color) * g;
+            tint = tint.max(tints * g);
             if g > most.0 {
                 most = (g, beat);
             }
         }
-        (sum.to_array(), most.1)
+        (sum.to_array(), most.1, tint)
     }
 }
 
@@ -289,7 +299,7 @@ impl Hides<'_> {
         if self.args.raytracing {
             Hide::Plain(self.plain.add(base))
         } else {
-            let extension = SkinExt { state: look.state, face: Vec4::X * look.jaw, ..markings };
+            let extension = SkinExt { state: look.state, face: look.face(), ..markings };
             Hide::Skin(self.skins.add(ExtendedMaterial { base, extension }))
         }
     }
@@ -300,7 +310,7 @@ impl Hides<'_> {
                 if let Some(m) = self.skins.get_mut(h) {
                     paint(&mut m.base, look);
                     m.extension.state = look.state;
-                    m.extension.face = Vec4::X * look.jaw;
+                    m.extension.face = look.face();
                 }
             }
             Hide::Plain(h) => {
@@ -929,6 +939,10 @@ mod tests {
         }
         assert_eq!(m.light().0, [0.0; 3]);
         assert!(m.jaw < 0.02);
+        // Drowning glows round the edges and leaves the body its own colour.
+        let drowning = Mood::new(&Doing { drowning: true, ..default() }).light();
+        assert!(drowning.0[2] > 1.0 && drowning.2 < 0.1);
+        assert!(Mood::new(&bite).light().2 > 0.3);
     }
 
     #[test]

@@ -28,7 +28,7 @@ struct Skin {
     // How wounded it is, how wet, how strongly to draw the markings, and how often its glow
     // beats a second (0: it's steady).
     state: vec4<f32>,
-    // How open its mouth is, 0 to 1.
+    // How open its mouth is, 0 to 1, and how much its glow colours its body.
     face: vec4<f32>,
 }
 
@@ -215,7 +215,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var glow = pbr.material.emissive.rgb;
     let strength = max(max(glow.r, glow.g), glow.b);
     if strength > 0.0 {
-        c = mix(c, glow / strength * max(light, 0.12), 0.4 * smoothstep(0.0, 1.4, strength));
+        c = mix(c, glow / strength * max(light, 0.12), me.face.y);
         glow *= 0.14 + 2.0 * edge * edge;
 #ifndef PREPASS_PIPELINE
         glow *= 1.0 - 0.45 * (0.5 + 0.5 * cos(globals.time * beat * 6.2831853)) * step(0.01, beat);

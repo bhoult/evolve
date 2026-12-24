@@ -791,10 +791,19 @@ fn fruit_transform(f: &FruitView, pos: [f32; 3], full: f32) -> Transform {
     Transform::from_xyz(pos[0], pos[1] + lift, pos[2]).with_scale(Vec3::splat(s))
 }
 
-fn meat_transform(id: u64, pos: [f32; 3], energy: f32) -> Transform {
+/// A piece of meat, lying along the slope of the ground under it (not when it's carried or afloat).
+fn meat_transform(id: u64, pos: [f32; 3], energy: f32, ground: &Terrain) -> Transform {
     let s = (0.35 + (energy / 40.0).sqrt() * 0.5).clamp(0.3, 1.4);
-    Transform::from_xyz(pos[0], pos[1] + 0.15 * s, pos[2])
-        .with_rotation(Quat::from_rotation_y(skin::pick(id, 628) as f32 * 0.01))
+    let [x, y, z] = pos;
+    let mut up = Vec3::Y;
+    if ground.res > 2 && (y - ground.height_at(x, z)).abs() < 0.1 {
+        // From one side of it to the other: what is finer it lies across.
+        let r = 0.4 * s;
+        let fall = |dx: f32, dz: f32| (ground.height_at(x - dx, z - dz) - ground.height_at(x + dx, z + dz)) / (2.0 * r);
+        up = Vec3::new(fall(r, 0.0).clamp(-1.0, 1.0), 1.0, fall(0.0, r).clamp(-1.0, 1.0)).normalize();
+    }
+    Transform::from_translation(Vec3::from_array(pos) + up * 0.15 * s)
+        .with_rotation(Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(skin::pick(id, 628) as f32 * 0.01))
         .with_scale(Vec3::new(s, s * 0.6, s))
 }
 
@@ -841,7 +850,7 @@ fn sync_food(
                 .and_then(|c| Some(transforms.get(*c.parts.first()?).ok()?.transform_point(Vec3::new(c.half()[0] + 0.1, -0.1, 0.0))))
                 .map_or(f.pos, |p| p.to_array());
             let mut tf = if is_meat {
-                meat_transform(f.id, at, f.energy)
+                meat_transform(f.id, at, f.energy, &snap.terrain)
             } else {
                 plant_transform(at, f.energy, max, f.kind)
             };
@@ -1014,6 +1023,20 @@ mod tests {
     /// The biggest change of `f` between two steps of 1/120 s over `secs`.
     fn jump(secs: f32, f: impl Fn(f32) -> f32) -> f32 {
         (0..(secs * 120.0) as usize).map(|k| (f((k + 1) as f32 / 120.0) - f(k as f32 / 120.0)).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn meat_lies_along_the_slope_it_is_on() {
+        // Ground rising one in two toward +x.
+        let mut t = Terrain { size: 20.0, res: 41, ..default() };
+        t.heights = (0..41 * 41).map(|k| 0.5 * 0.5 * (k % 41) as f32).collect::<Vec<f32>>().into();
+        let across = t.height_at(1.0, 0.0) - t.height_at(-1.0, 0.0);
+        let along = if across.abs() > 0.5 { Vec3::X } else { Vec3::Z };
+        let y = t.height_at(1.0, 2.0);
+        let up = meat_transform(3, [1.0, y, 2.0], 20.0, &t).rotation * Vec3::Y;
+        assert!((up.dot(along) / up.y + 0.5).abs() < 0.02, "{up}");
+        // Carried, it's level.
+        assert!((meat_transform(3, [1.0, y + 1.0, 2.0], 20.0, &t).rotation * Vec3::Y).y > 0.999);
     }
 
     #[test]
