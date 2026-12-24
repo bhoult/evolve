@@ -118,10 +118,12 @@ fn wave(in: VertexOutput) -> vec4<f32> {
     let dist = length(to_cam);
     let V = to_cam / dist;
     // Water is dragged up the face, so its streaks run up it; behind the crest it heaps.
-    let a = tex(vec2<f32>(along * 0.045, q * 0.02 - t * 0.05));
-    let b = tex(vec2<f32>(along * 0.11 + 0.3, q * 0.035 - t * 0.09));
+    let run = max(q, -4.0) * 0.02 + min(q + 4.0, 0.0) * 0.05;
+    // Too fine to see from afar, where it would only shimmer.
+    let rough = 1.0 - 0.8 * smoothstep(60.0, 260.0, dist);
+    let a = mix(0.5, tex(vec2<f32>(along * 0.045, run - t * 0.05)), rough);
+    let b = mix(0.5, tex(vec2<f32>(along * 0.09 + 0.3, run * 1.7 - t * 0.09)), rough);
     let c = tex(vec2<f32>(along * 0.02 - t * 0.01, q * 0.03 + 0.6));
-    let rough = 1.0 - smoothstep(60.0, 260.0, dist) * 0.7;
     let side = vec3<f32>(-model_way.z, 0.0, model_way.x);
     let N = normalize(vec3<f32>(0.0, 1.0, 0.0) - model_way * (in.glow.x + (a - 0.5) * 0.9 * rough) + side * (b - 0.5) * 0.8 * rough);
     let ndv = max(dot(N, V), 0.0);
@@ -139,11 +141,11 @@ fn wave(in: VertexOutput) -> vec4<f32> {
     // White along the crest, torn into lace down the face and trailing off behind, and churned
     // where the wave's foot and edges run over the ground.
     let crest = smoothstep(-9.0, -0.5, q) * (1.0 - smoothstep(0.2, 3.6, q));
-    let face = smoothstep(0.0, 1.0, q) * 0.34;
-    let trail = exp(q / 26.0) * step(q, 0.0) * 0.3;
-    let churn = (1.0 - smoothstep(0.3, 1.6, thick)) * 0.62;
-    let lace = 1.0 - abs(a - b) * 2.6;
-    let foam = clamp(smoothstep(0.62, 1.0, lace * 0.55 + c * 0.25 + max(max(crest * 0.75, face), max(trail, churn))), 0.0, 1.0);
+    let face = smoothstep(0.0, 1.0, q) * 0.24;
+    let trail = exp(q / 26.0) * step(q, 0.0) * 0.2;
+    let churn = (1.0 - smoothstep(0.3, 1.6, thick)) * 0.36;
+    let lace = mix(0.6, 1.0 - abs(a - b) * 2.6, rough);
+    let foam = smoothstep(0.52, 1.1, lace * 0.42 + c * 0.2 + max(max(crest * 0.55, face), max(trail, churn)));
     let white = (env.ambient.rgb * 1.5 + env.sun_color.rgb * max(env.sun.y, 0.0) * 0.55
         + env.moon_color.rgb * max(env.moon.y, 0.0) * 0.5) * (0.72 + 0.3 * a);
     var col = mix(mix(albedo * incoming, refl, F), white, foam);
@@ -170,7 +172,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let x2 = uv.x * uv.x;
         let edge = (1.0 - x2) * (1.0 - x2);
         let rays = 0.45 + 1.1 * tex(vec2<f32>(uv.x * 0.16 + seed + u * 0.05, uv.y * 0.05 + u * 0.1));
-        light = in.color.rgb * a * edge * (exp(-x2 * 4.0) * rays + 0.7 * exp(-x2 * 45.0));
+        light = in.color.rgb * a * edge * (exp(-x2 * 4.0) * rays + 0.4 * exp(-x2 * 30.0));
         return vec4<f32>(ungrade(light) * (1.0 - 0.6 * in.fog.w), 0.0);
     }
     if (in.look == RING) {

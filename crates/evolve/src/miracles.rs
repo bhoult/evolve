@@ -271,7 +271,7 @@ fn haze(r: f32, g: f32, b: f32, alpha: f32) -> [Vec4; 2] {
 
 /// Dust off the ground.
 fn dust(alpha: f32) -> [Vec4; 2] {
-    haze(0.42, 0.34, 0.25, alpha)
+    haze(0.36, 0.295, 0.21, alpha)
 }
 
 /// A light's color fading to another as it dies.
@@ -1177,9 +1177,9 @@ fn animate(
                             vel: out * speed + Vec3::Y * rise,
                             lift: 0.2,
                             drag: 0.15,
-                            life: st.range(2.4, 5.0),
+                            life: st.range(2.0, 4.2),
                             size: [size, size * 3.2],
-                            color: dust(0.75),
+                            color: dust(0.62),
                             ..SMOKE
                         };
                         st.spark(spark);
@@ -1710,7 +1710,7 @@ fn draw(
                 (0.0, burn * flicker(age) * 0.6, Vec3::new(2.5, 0.8, 0.15), 0.0)
             }
             Kind::Landfall => {
-                let (r, a) = spread(1.1, m.size * 3.4);
+                let (r, a) = spread(1.0, m.size * 2.1);
                 buf.ring(m.at, r.max(m.size), 3.0 + 0.2 * r, Vec4::new(0.55, 0.47, 0.37, 0.75 * a), 1.0, &ground_at);
                 (0.0, 0.0, Vec3::ZERO, 0.0)
             }
@@ -1722,7 +1722,7 @@ fn draw(
                     let wide = 9.0 + 12.0 * (1.0 - flash);
                     buf.sprite(Look::Glow, m.at + Vec3::Y * 2.0, wide, wide, Vec4::new(10.0, 8.0, 5.0, flash), 0.5, 0.0, 0.0, Vec3::ZERO);
                 }
-                let (r, a) = spread(0.9, m.size * 2.6);
+                let (r, a) = spread(0.8, m.size * 1.7);
                 buf.ring(m.at, r, 2.5 + 0.18 * r, Vec4::new(1.5, 1.15, 0.8, 0.7 * a), 0.35, &ground_at);
                 let burn = ((m.kind.length() - 1.8 - age) / (m.kind.length() - 2.3)).clamp(0.0, 1.0).sqrt();
                 let c = evolve_sim::acts::CRATER * 1.8;
@@ -1737,7 +1737,7 @@ fn draw(
         if shaft > 0.0 {
             // Widening and fading on its way up. (Manna's size is the spread of its food; its shaft
             // is narrower.)
-            let w = if m.kind == Kind::Manna { 2.5 } else { m.size * 1.4 + 0.6 };
+            let w = if m.kind == Kind::Manna { 2.5 } else { m.size * 1.6 + 0.8 };
             buf.ribbon(foot, foot + Vec3::Y * height, [w, w * 2.5], 0.011, color.extend(shaft), now * 0.25);
         }
     }
@@ -1943,7 +1943,9 @@ impl Buf {
                 let (px, pz) = (at.x + cos * d, at.z + sin * d);
                 // Lifted off the ground, more the farther the eye, so slopes don't cut through it.
                 let p = Vec3::new(px, ground(px, pz) + 0.25 + 0.06 * wide, pz);
-                self.vertex(p, color, [x, turn], [Look::Ring as i32 as f32 + 0.5, 0.0, dust, wide], Vec3::ZERO);
+                // It dies out up and down steep ground, and off the edge of the map.
+                let level = 1.0 - ((p.y - at.y).abs() / (4.0 + 0.4 * d)).min(1.0);
+                self.vertex(p, color * Vec4::new(1.0, 1.0, 1.0, level), [x, turn], [Look::Ring as i32 as f32 + 0.5, 0.0, dust, wide], Vec3::ZERO);
             }
         }
         self.grid(start, AROUND + 1, ACROSS + 1);
