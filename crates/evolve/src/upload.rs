@@ -6,7 +6,8 @@
 //! goes out a little each frame.
 //!
 //! Old copies are let go of on another thread too (`let_go`): the last one to drop a big world's
-//! ground hands several hundred MB back to the system, which takes tens of milliseconds.
+//! ground hands several hundred MB back to the system (12 to 18 ms, in
+//! `scene::tests::big_ground_costs`).
 
 use std::any::Any;
 use std::collections::VecDeque;

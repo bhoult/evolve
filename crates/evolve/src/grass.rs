@@ -16,7 +16,6 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, Buffer, BufferDescriptor, BufferUsages};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::shader::ShaderRef;
-use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
 use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
@@ -82,9 +81,6 @@ struct Grass {
     /// 100s of MB) and its points a side, the spot it's centered on, and when it was filled.
     from: Option<(Weak<Terrain>, usize, Vec2, f64)>,
     window: Window,
-    /// The next window, being filled off the main thread (60,000 points of a big terrain, each a
-    /// trip to memory: 5 to 50 ms), for the terrain and the spot it's for.
-    next: Option<(Weak<Terrain>, usize, Vec2, Task<Window>)>,
 }
 
 /// A tile's place in the grid. It covers whichever square of the world within reach falls on that
@@ -98,7 +94,7 @@ struct Tile {
 
 /// A square piece of the terrain, as the shader gets it.
 #[derive(Default)]
-pub(crate) struct Window {
+struct Window {
     origin: Vec2,
     step: f32,
     n: usize,
@@ -153,7 +149,7 @@ fn spawn_grass(
             Tile { slot: IVec2::new(i % TILES, i / TILES), square: None, level: 0 },
         ));
     }
-    commands.insert_resource(Grass { meshes, buffer, from: None, window: Window::default(), next: None });
+    commands.insert_resource(Grass { meshes, buffer, from: None, window: Window::default() });
 }
 
 /// Scattered numbers for the blades, the same every run.
@@ -225,7 +221,7 @@ fn square_for(slot: IVec2, at: IVec2) -> IVec2 {
 
 /// The terrain within reach of `at`: height, fertility, how bare feet and digging have left it,
 /// water and moisture.
-pub(crate) fn window(t: &Terrain, at: Vec2) -> Window {
+fn window(t: &Terrain, at: Vec2) -> Window {
     let cell = t.cell();
     let across = 2.0 * (REACH + MARGIN);
     let stride = (across / cell / (WINDOW - 2) as f32).ceil().max(1.0) as usize;
@@ -307,32 +303,21 @@ fn update_grass(
             tile.square = None;
             vis.set_if_neq(Visibility::Hidden);
         }
-        grass.next = None;
         return;
     }
     let now = time.elapsed_secs_f64();
     let stale = grass.from.as_ref().is_none_or(|(from, res, at, when)| {
         at.distance(flat) > MARGIN * 0.7 || from.as_ptr() != Arc::as_ptr(t) && (now - when > REFRESH || *res != t.res)
     });
-    let mut fresh = false;
-    if let Some((from, res, at, task)) = grass.next.take() {
-        if task.is_finished() {
-            grass.window = block_on(task);
-            queue.write_buffer(&grass.buffer, 0, &grass.window.bytes());
-            grass.from = Some((from, res, at, now));
-            fresh = true;
-        } else {
-            grass.next = Some((from, res, at, task));
-        }
-    } else if stale {
-        let terrain = t.clone();
-        let task = AsyncComputeTaskPool::get().spawn(async move { window(&terrain, flat) });
-        grass.next = Some((Arc::downgrade(t), t.res, flat, task));
+    if stale {
+        grass.window = window(t, flat);
+        queue.write_buffer(&grass.buffer, 0, &grass.window.bytes());
+        grass.from = Some((Arc::downgrade(t), t.res, flat, now));
     }
     let at = (flat / TILE).floor().as_ivec2();
     for (mut tile, mut transform, mut vis, mut mesh, mut aabb) in &mut tiles {
         let square = square_for(tile.slot, at);
-        if fresh || tile.square != Some(square) {
+        if stale || tile.square != Some(square) {
             tile.square = Some(square);
             let low = square.as_vec2() * TILE;
             let middle = low + TILE * 0.5;

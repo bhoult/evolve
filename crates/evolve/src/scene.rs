@@ -1117,11 +1117,6 @@ mod tests {
             }
             println!("builder thread: {:.1} ms for a chunk at full detail", ms(s) / 20.0);
             let s = Instant::now();
-            for _ in 0..5 {
-                std::hint::black_box(crate::grass::window(&t, Vec2::new(k as f32 * 40.0, 10.0)));
-            }
-            println!("the grass's window: {:.1} ms", ms(s) / 5.0);
-            let s = Instant::now();
             drop(std::mem::replace(&mut was, t));
             println!("dropping the last copy of the old ground: {:.0} ms", ms(s));
         }
