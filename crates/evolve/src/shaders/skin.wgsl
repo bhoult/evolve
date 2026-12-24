@@ -126,6 +126,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // small ones first, the broad patches several times farther off, so a creature at a middling
     // distance is still more than one flat colour.
     let texel = max(max(fwidth(p.x), fwidth(p.y)), fwidth(p.z));
+    let turning = max(length(dpdx(in.world_normal)), length(dpdy(in.world_normal)));
     let turned = TURN * p;
     let fine = pattern.z;
     let n = mix(0.5, noise3(turned * fine * 1.3 + pattern.w), 1.0 - smoothstep(0.2, 0.6, texel * fine));
@@ -147,7 +148,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         spots = mix(0.24, spots3(turned * cells + pattern.w, blur * 0.5), 1.0 - smoothstep(0.3, 0.8, blur));
     }
     let small = max(stripes * pattern.x, spots * pattern.y);
-    let marks = (1.0 - (1.0 - 0.95 * small) * (1.0 - 0.65 * broad)) * bold;
+    let marks = (1.0 - (1.0 - 0.95 * small) * (1.0 - 0.5 * broad)) * bold;
 
     // Body parts of the trunk know up from down; limbs swing about and don't.
     let belly = (1.0 - limb) * (1.0 - smoothstep(-0.38, 0.05, local.y));
@@ -160,8 +161,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // darker than they end up, as sunlight and tone mapping bring the two close together.
     let peak = max(max(own.r, own.g), max(own.b, 0.02));
     let deep = mix(own, own * own / peak, 0.65) * 0.08;
+    // The rest is lifted a little, so the creature is no darker on the whole and easy to spot.
+    c *= 1.0 + 0.2 * bold;
     c = mix(c, deep, marks * (1.0 - belly) * (1.0 - 0.5 * tip));
-    c = mix(c, deep, 0.45 * back * bold);
+    c = mix(c, deep, 0.25 * back * bold);
     c = mix(c, deep, 0.88 * tip * mix(0.55, 1.0, bold));
     let light = dot(own, vec3<f32>(0.3, 0.59, 0.11));
     // Paler in proportion to the body, so a dark one (starving, coloured by energy) stays dark.
@@ -183,7 +186,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Wet skin is darker and shines.
     c *= 1.0 - 0.32 * wet;
-    pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.16, wet);
+    pbr.material.perceptual_roughness = mix(pbr.material.perceptual_roughness, 0.18, wet);
+    // Where the skin turns a long way within a pixel, its highlight is spread as wide: a thin one
+    // on a distant limb would break into glittering dots.
+    let bend = min(0.5 * turning * turning, 0.25);
+    pbr.material.perceptual_roughness = pow(pow(pbr.material.perceptual_roughness, 4.0) + bend, 0.25);
 
     // A mouth across the front of the head: a hunter's is wide and toothed.
     if head > 0.5 {
