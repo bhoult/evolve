@@ -80,8 +80,8 @@ fn tussock_shade(tuft: vec4<f32>) -> f32 {
 /// or greens and straw far apart, a meadow looks like camouflage from above. Muted, so that
 /// creatures stand out. `big` and `n1` are the terrain's broad and meter-sized noise.
 fn meadow(xz: vec2<f32>, fertility: f32, big: f32, n1: f32) -> vec3<f32> {
-    let straw = tone(vec3<f32>(0.55, 0.53, 0.33));
-    let fresh = tone(vec3<f32>(0.43, 0.49, 0.25));
+    let straw = tone(vec3<f32>(0.54, 0.51, 0.31));
+    let fresh = tone(vec3<f32>(0.40, 0.47, 0.22));
     let lush = tone(vec3<f32>(0.31, 0.42, 0.20));
     let deep = tone(vec3<f32>(0.22, 0.33, 0.17));
     // Patches a few meters across, their edges frayed by the finer noise.
