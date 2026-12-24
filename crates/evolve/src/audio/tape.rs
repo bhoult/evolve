@@ -29,6 +29,9 @@ pub struct Tape(Option<SyncSender<(Instant, Heard)>>);
 const NOTES: usize = 16_384;
 /// How loud a video is: the volume slider all the way up, as videos are played next to louder ones.
 const VOLUME: f32 = 1.0;
+/// Room above the loudest peaks: compressing the sound for the file makes some of them higher
+/// (by 0.7 dB, measured), and a player cuts off what passes full scale.
+const HEADROOM: f32 = 0.8;
 /// How long the world has been sounding when a recording begins, so that it opens with waves
 /// already rolling in.
 const BEFORE: usize = 12;
@@ -156,6 +159,7 @@ impl Soundtrack {
         self.made = self.made.max(to);
         if let Some(s) = &mut self.synth {
             s.render(&mut self.kept[from..], 2);
+            self.kept[from..].iter_mut().for_each(|x| *x *= HEADROOM);
         }
     }
 }

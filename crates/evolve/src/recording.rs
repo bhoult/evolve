@@ -601,12 +601,13 @@ mod tests {
         let mut long = Vec::new();
         for f in &files {
             let small = ffmpeg(f, &["-map", "0:v", "-vf", "scale=1:1", "-pix_fmt", "gray", "-f", "rawvideo"]);
-            let sound = ffmpeg(f, &["-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "f32le"]);
+            let sound = ffmpeg(f, &["-map", "0:a", "-ac", "2", "-ar", "48000", "-f", "f32le"]);
             let sound: Vec<f32> = sound.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-            let (shown, heard) = (small.len() as f64 / FPS as f64, sound.len() as f64 / 48_000.0);
+            let (shown, heard) = (small.len() as f64 / FPS as f64, sound.len() as f64 / 96_000.0);
             assert!((shown - heard).abs() < 0.05, "{shown} s of pictures, {heard} s of sound");
+            assert!(sound.iter().all(|x| x.abs() < 1.0), "a player would cut its peaks off");
             let flash = small.iter().position(|l| *l > 128).map(|n| n as f64 / FPS as f64);
-            let bang = sound.iter().position(|x| x.abs() > 0.05).map(|n| n as f64 / 48_000.0);
+            let bang = sound.iter().position(|x| x.abs() > 0.05).map(|n| n as f64 / 96_000.0);
             long.push((shown, flash, bang));
             let _ = std::fs::remove_file(f);
         }
