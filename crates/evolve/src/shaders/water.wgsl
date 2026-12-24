@@ -219,7 +219,7 @@ fn web(p: vec2<f32>) -> f32 {
 /// holes it's just that much paler.
 fn lace(p: vec2<f32>, cover: f32, px: f32) -> f32 {
     let seen = 1.0 - smoothstep(0.08, 0.26, px);
-    if (cover <= 0.004 || seen <= 0.0) {
+    if (cover <= 0.03 || seen <= 0.0) {
         return cover * cover * 0.9;
     }
     // (Pushed about, or the holes are as even as a honeycomb.)
@@ -413,12 +413,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var beach: Surf;
     beach.film = 1.0;
     var over = 9.0;
+    // The depth no wave breaks beyond; it's a lot of work, so no farther out than that.
+    let band = 0.62 + 1.4 * sea;
     if (beyond > 0.0) {
         // Against the side of the map, where the land there stands out of the water.
         if (beyond < 8.0 && bed_depth < 0.0) {
             beach.foam = surf(xz, beyond * 0.3, beyond * 0.3, 0.3, vec2<f32>(0.0), 0.5, sea, t, fw).foam * smoothstep(0.0, -0.1, bed_depth);
         }
-    } else if (bed_depth < 2.0) {
+    } else if (bed_depth < band) {
         let here = clamp(in.world.xz, vec2<f32>(-half), vec2<f32>(half));
         let ground = terrain_height(here);
         over = env.world.x + in.lift - ground;
@@ -437,7 +439,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let facing = 0.45 + 0.55 * smoothstep(-0.4, 0.7, dot(wind_way, up));
         beach = surf(here, over, env.world.x - ground, steep, up, facing, sea, t, fw);
         // Gone by the depth this stops at, or it ends in a cut edge; and a dead level bed has none.
-        beach.foam *= (1.0 - smoothstep(1.3, 1.95, bed_depth)) * smoothstep(0.015, 0.06, steep);
+        beach.foam *= (1.0 - smoothstep(0.8 * band, 0.98 * band, bed_depth)) * smoothstep(0.015, 0.06, steep);
         if (over < 0.0) {
             // Only up a beach: not up a cliff, nor in a hollow inland that's as low as one.
             let down = clamp(here - up * ((0.25 - over) / max(steep, 0.04) + 0.6), vec2<f32>(-half), vec2<f32>(half));
