@@ -55,6 +55,8 @@ pub struct OrbitCam {
     rise: f32,
     /// How far the eye stands aside from leaves it would be inside.
     aside: Vec3,
+    /// The farthest it zooms out in this world, m.
+    farthest: f32,
 }
 
 impl Default for OrbitCam {
@@ -78,6 +80,7 @@ impl Default for OrbitCam {
             chase: Chase::default(),
             rise: 0.0,
             aside: Vec3::ZERO,
+            farthest: farthest(0.0),
         }
     }
 }
@@ -133,9 +136,15 @@ pub fn bloom() -> Bloom {
     }
 }
 
-/// The closest and farthest it zooms, m.
+/// The closest it zooms, m.
 const NEAREST: f32 = 2.0;
-const FARTHEST: f32 = 800.0;
+
+/// The farthest it zooms out, m: where the whole of a world `size` m across shows, corners and
+/// all, with some sea round it; farther only makes it smaller.
+fn farthest(size: f32) -> f32 {
+    (2.2 * size).clamp(400.0, 2500.0)
+}
+
 /// How much of the distance is left after zooming in by one notch of the wheel.
 const NOTCH: f32 = 0.9;
 /// How briskly a zoom happens, in 1/s: most of it within a fifth of a second.
@@ -145,6 +154,8 @@ const ZOOM_RATE: f32 = 12.0;
 const APPROACH_RATE: f32 = 1.8;
 const APPROACH_TO: f32 = 25.0;
 const FAR_OFF: f32 = 60.0;
+/// The view is on something this near the middle of it, m.
+const ON_IT: f32 = 3.0;
 /// How quickly the keys' motion starts and stops, in 1/s.
 const KEY_RATE: f32 = 9.0;
 /// How quickly the focus settles onto the ground under it, in 1/s.
@@ -221,7 +232,7 @@ fn mouse_control(
     drag.cursor = cursor;
 
     // While dragging a creature, the wheel lifts it instead of zooming.
-    if free && scroll.delta.y != 0.0 && tools.drag.is_none() {
+    if free && scroll.delta.y != 0.0 && !tools.holding() {
         let lines = match scroll.unit {
             MouseScrollUnit::Line => scroll.delta.y,
             MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
@@ -229,15 +240,17 @@ fn mouse_control(
         // A new way round drops what was left of the old one, so it answers at once.
         let more = lines * NOTCH.ln();
         let left = if cam.zoom * more < 0.0 || cam.zoom_rate != ZOOM_RATE { 0.0 } else { cam.zoom };
-        cam.zoom = zoom_left(cam.distance, left + more);
+        cam.farthest = farthest(snap.0.terrain.size);
+        cam.zoom = zoom_left(cam.distance, left + more, cam.farthest);
         cam.zoom_rate = ZOOM_RATE;
         cam.anchor = cursor.and_then(|c| ground_hit(&snap.0, eye, toward(c), cam.distance * REACH));
     }
 }
 
-/// `zoom` (the logarithm of how many times farther to go), cut to what the limits leave.
-fn zoom_left(distance: f32, zoom: f32) -> f32 {
-    (distance * zoom.exp()).clamp(NEAREST, FARTHEST).ln() - distance.ln()
+/// `zoom` (the logarithm of how many times farther to go), cut to what the limits leave. From
+/// beyond `farthest` (the command line can put it there) it only comes in.
+fn zoom_left(distance: f32, zoom: f32, farthest: f32) -> f32 {
+    (distance * zoom.exp()).clamp(NEAREST, farthest.max(distance)).ln() - distance.ln()
 }
 
 /// The way the pixel `at` looks, in the camera's own directions.
@@ -269,17 +282,22 @@ fn on_level(eye: Vec3, dir: Vec3, y: f32, reach: f32) -> Vec2 {
 }
 
 /// Where a line from `eye` along `dir` first meets the ground or the sea within `reach` m.
-fn ground_hit(snap: &Snapshot, eye: Vec3, dir: Vec3, reach: f32) -> Option<Vec3> {
+pub fn ground_hit(snap: &Snapshot, eye: Vec3, dir: Vec3, reach: f32) -> Option<Vec3> {
     let t = &snap.terrain;
     let level = |p: Vec3| if t.res < 3 { snap.params.water_level } else { t.height_at(p.x, p.z).max(snap.params.water_level) };
     let above = |far: f32| {
         let p = eye + dir * far;
         p.y > level(p)
     };
-    const STEPS: usize = 200;
-    let step = reach / STEPS as f32;
-    let k = (1..=STEPS).find(|&k| !above(k as f32 * step))?;
-    let (mut a, mut b) = ((k - 1) as f32 * step, k as f32 * step);
+    // In steps that grow with the distance, so a bank close by is no more missed than a hill.
+    let (mut a, mut b) = (0.0, 0.0);
+    while above(b) || b == 0.0 {
+        if b >= reach {
+            return None;
+        }
+        a = b;
+        b = (b * 1.02 + 0.3).min(reach);
+    }
     for _ in 0..12 {
         let m = (a + b) * 0.5;
         if above(m) { a = m } else { b = m }
@@ -308,9 +326,12 @@ fn key_control(keys: Res<ButtonInput<KeyCode>>, in_use: Res<KeysInUse>, mut cam:
     }
     let (fwd, right) = ground_axes(cam.yaw);
     let held = |k: KeyCode| keys.pressed(k) as u32 as f32;
-    let v = fwd * (held(KeyCode::KeyW) - held(KeyCode::KeyS)) + right * (held(KeyCode::KeyD) - held(KeyCode::KeyA));
+    // The arrows are a slider's, while it's the one in use.
+    let either = |a: KeyCode, arrow: KeyCode| (keys.pressed(a) || keys.pressed(arrow) && !in_use.control) as u32 as f32;
+    let v = fwd * (either(KeyCode::KeyW, KeyCode::ArrowUp) - either(KeyCode::KeyS, KeyCode::ArrowDown))
+        + right * (either(KeyCode::KeyD, KeyCode::ArrowRight) - either(KeyCode::KeyA, KeyCode::ArrowLeft));
     if v != Vec3::ZERO {
-        let fast = if keys.pressed(KeyCode::ShiftLeft) { 3.0 } else { 1.0 };
+        let fast = if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) { 3.0 } else { 1.0 };
         cam.want_vel = v.normalize() * key_speed(cam.distance) * fast;
         cam.follow = false;
     }
@@ -347,9 +368,9 @@ fn move_camera(snap: Res<Snap>, time: Res<Time>, tools: Res<ToolState>, mut cam:
         let com = center_of_mass(c);
         if cam.followed != Some(c.id) {
             cam.chase = Chase::default();
-            // Going to it from far off: come near enough to see it.
-            let away = com.distance(cam.focus);
-            if cam.followed.is_none() && cam.distance > FAR_OFF && away > 0.35 * cam.distance {
+            // Going to it from far off, wherever in the view it is: come near enough to see it.
+            // (Not if the view is on it already: it was only let go of for a moment.)
+            if cam.followed.is_none() && cam.distance > FAR_OFF && com.distance(cam.focus) > ON_IT {
                 cam.zoom = (APPROACH_TO / cam.distance).ln();
                 cam.zoom_rate = APPROACH_RATE;
             }
@@ -388,7 +409,7 @@ fn move_camera(snap: Res<Snap>, time: Res<Time>, tools: Res<ToolState>, mut cam:
 /// is on screen: the focus closes on it, or draws away, as much as the camera does.
 fn zoom_by(cam: &mut OrbitCam, part: f32) {
     let was = cam.distance;
-    cam.distance = (was * part.exp()).clamp(NEAREST, FARTHEST);
+    cam.distance = (was * part.exp()).clamp(NEAREST, cam.farthest.max(was));
     if let Some(p) = cam.anchor {
         let k = 1.0 - cam.distance / was;
         cam.focus.x += (p.x - cam.focus.x) * k;
@@ -611,11 +632,27 @@ mod tests {
     #[test]
     fn zoom_stops_at_its_limits_however_hard_the_wheel_is_spun() {
         for lines in [-500.0, -3.0, 1.0, 12.0, 500.0f32] {
-            let d = 50.0 * zoom_left(50.0, lines * NOTCH.ln()).exp();
-            assert!((NEAREST * 0.999..=FARTHEST * 1.001).contains(&d), "{lines} lines to {d}");
+            let d = 50.0 * zoom_left(50.0, lines * NOTCH.ln(), 800.0).exp();
+            assert!((NEAREST * 0.999..=800.0 * 1.001).contains(&d), "{lines} lines to {d}");
         }
-        assert!((50.0 * zoom_left(50.0, NOTCH.ln()).exp() - 45.0).abs() < 0.01);
-        assert!(zoom_left(NEAREST, -1.0).abs() < 1e-5, "nothing is stored up past the limit");
+        assert!((50.0 * zoom_left(50.0, NOTCH.ln(), 800.0).exp() - 45.0).abs() < 0.01);
+        assert!(zoom_left(NEAREST, -1.0, 800.0).abs() < 1e-5, "nothing is stored up past the limit");
+        // Put farther out than the wheel goes, it comes in from there without a leap.
+        assert!(zoom_left(3000.0, 1.0, 800.0).abs() < 1e-5);
+        assert!((zoom_left(3000.0, NOTCH.ln(), 800.0) - NOTCH.ln()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_whole_island_fits_the_view_from_farthest_out() {
+        for size in [220.0f32, 800.0] {
+            // Seen as steeply as at the start, with the side panels over a quarter of the width
+            // each: every corner shows between them.
+            let cam = OrbitCam { distance: farthest(size), yaw: std::f32::consts::FRAC_PI_4, ..default() };
+            for (x, z) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let at = pixel(&view(&cam), Vec3::new(x, 0.0, z) * size * 0.5);
+                assert!((0.25 * SIZE.x..0.75 * SIZE.x).contains(&at.x) && (70.0..SIZE.y).contains(&at.y), "{size}: {at}");
+            }
+        }
     }
 
     #[test]

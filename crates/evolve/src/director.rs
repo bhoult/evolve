@@ -222,7 +222,7 @@ fn size(c: &CreatureView) -> f32 {
     c.parts.iter().map(|p| Vec3::from_array(p.pos).distance(t)).fold(0.0, f32::max) + 0.4
 }
 
-fn diet(c: &CreatureView) -> &'static str {
+pub fn diet(c: &CreatureView) -> &'static str {
     match c.diet {
         d if d < 0.3 => "plant-eater",
         d if d > 0.7 => "meat-eater",
@@ -985,10 +985,10 @@ fn direct(
     let pointer_free = !egui.wants_any_pointer_input();
     let dragging = (buttons.pressed(MouseButton::Right) || buttons.pressed(MouseButton::Middle))
         && motion.delta != Vec2::ZERO;
+    use KeyCode::*;
     let moving = in_use.free(&keys)
-        && [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD, KeyCode::KeyQ, KeyCode::KeyE, KeyCode::KeyF]
-            .iter()
-            .any(|k| keys.pressed(*k));
+        && (keys.any_pressed([KeyW, KeyA, KeyS, KeyD, KeyQ, KeyE, KeyF])
+            || !in_use.control && keys.any_pressed([ArrowUp, ArrowDown, ArrowLeft, ArrowRight]));
     if (pointer_free && (dragging || scroll.delta.y != 0.0)) || moving || tools.drag.is_some() {
         d.toggle();
         return;
