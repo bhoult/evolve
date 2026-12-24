@@ -197,8 +197,9 @@ pub fn tree_transform(t: &TreeView, ground: &Terrain, tick: u64) -> Transform {
     if t.fallen <= 0.0 {
         return Transform::from_translation(base + Vec3::Y * 0.5 * tall).with_scale(scale);
     }
-    // The simulation counts whole seconds; between them the ticks do.
-    let fallen = (t.fallen - 1.0).max(0.0) + (tick % TICKS_PER_SECOND) as f32 / TICKS_PER_SECOND as f32;
+    // The simulation counts whole seconds, in the step before the tick after each; between them
+    // the ticks do.
+    let fallen = (t.fallen - 1.0).max(0.0) + ((tick + TICKS_PER_SECOND - 1) % TICKS_PER_SECOND) as f32 / TICKS_PER_SECOND as f32;
     let fall = (fallen / 3.0).clamp(0.0, 1.0);
     let turn = (t.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32 * 0.001;
     let axis = Vec3::new(turn.cos(), 0.0, turn.sin());
@@ -503,6 +504,8 @@ impl Plant {
     /// The dark, lumpy inside of a crown, that shows between its leaves. `detail` is how finely
     /// the balls are split. Faces buried in another ball are left out.
     fn core(&mut self, crown: &[Ball], detail: u32, color: Vec3, rng: &mut Rng) {
+        // With fewer leaves over it, from far off, more of it shows: it is less dark.
+        let color = if detail == 0 { color * 1.5 } else { color };
         for (i, &(c, r)) in crown.iter().enumerate() {
             let ball = Sphere::new(1.0).mesh().ico(detail).expect("few enough faces");
             let Some(VertexAttributeValues::Float32x3(ds)) = ball.attribute(Mesh::ATTRIBUTE_POSITION) else {
@@ -531,7 +534,7 @@ impl Plant {
     /// Scatters `n` sprays of leaves, `size` long and wide, over the outside of a crown. `lean`
     /// is the way they point: up for a poplar, drooping for a broadleaf.
     ///
-    /// The nearer `detail` makes each spray a sprig of leaves; the farther keeps one in three,
+    /// The nearer `detail` makes each spray a sprig of leaves; the farther keeps one in two,
     /// larger.
     #[allow(clippy::too_many_arguments)]
     fn leaves(&mut self, crown: &[Ball], n: usize, size: Vec2, lean: f32, color: Vec3, detail: Detail, rng: &mut Rng) {
@@ -567,10 +570,10 @@ impl Plant {
                     self.sprig(p, long, wide * 2.0, normal, c, &mut Rng(left as u64 + 7000));
                     continue;
                 }
-                Detail::Far if !left.is_multiple_of(3) => continue,
+                Detail::Far if !left.is_multiple_of(2) => continue,
                 _ => {}
             }
-            let (long, wide) = if detail == Detail::Far { (long * 1.6, wide * 1.6) } else { (long, wide) };
+            let (long, wide) = if detail == Detail::Far { (long * 1.42, wide * 1.42) } else { (long, wide) };
             let sag = out * size.y * 0.2;
             let v = [
                 self.vertex(p - long * 0.45, normal, c * 0.72, true),
@@ -932,9 +935,9 @@ mod tests {
                 // As director.rs has them (`tree_parts`), in mesh units: 0.9 to a tree's height.
                 let (widest, most) = match SHAPES.get(i / VARIANTS) {
                     Some(TreeShape::Conifer) => (0.334, [6500, 1700, 800]),
-                    Some(TreeShape::Broadleaf) => (0.325, [13500, 2250, 850]),
-                    Some(TreeShape::Poplar) => (0.181, [10500, 1700, 650]),
-                    None => (0.42, [1500, 250, 140]),
+                    Some(TreeShape::Broadleaf) => (0.325, [13500, 2250, 1100]),
+                    Some(TreeShape::Poplar) => (0.181, [10500, 1700, 850]),
+                    None => (0.42, [1500, 250, 170]),
                 };
                 assert!(reach <= widest, "plant {i} {detail:?} reaches {reach}");
                 assert!(ps.len() <= most[detail as usize], "plant {i} {detail:?} has {} vertices", ps.len());
@@ -1006,8 +1009,9 @@ mod tests {
             }
             // Nothing jumps as the whole seconds go by.
             let mut was = top(&up);
-            for k in 60..300 {
-                t.fallen = (k / 60) as f32;
+            for k in 61..300 {
+                // As the simulation does it: a second is counted, then the tick.
+                t.fallen = ((k - 1) / 60) as f32;
                 let now = tree_transform(&t, &ground, k);
                 assert!((foot(&now).y - (y - 0.1)).abs() < 1e-3);
                 assert!(top(&now).distance(was) < 0.35, "step {k}");
