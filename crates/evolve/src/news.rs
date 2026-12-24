@@ -270,13 +270,18 @@ impl News {
         let mut paint = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("news")));
         let (full, free) = (ctx.content_rect(), ctx.available_rect());
         let pad = egui::vec2(14.0, 6.0);
-        // As wide as the open part of the picture, or somewhat over the panels in a small window.
-        let widest = (free.width() - 40.0).max(360.0).min(full.width() - 40.0);
         let mut foot = free.bottom() - if raised { 130.0 } else { 14.0 };
+        let windows: Vec<egui::Rect> = ctx.memory(|m| {
+            let windows = m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Middle);
+            windows.filter_map(|l| m.area_rect(l.id)).filter(|r| r.bottom() > foot - 90.0 && r.top() < foot).collect()
+        });
+        let open = widest_gap(free.x_range(), windows.iter().map(|r| r.x_range()));
+        // As wide as the open part of the picture, or somewhat over the panels in a small window.
+        let widest = (open.span() - 40.0).max(360.0).min(full.width() - 40.0);
         for (text, color, alpha) in lines.into_iter().rev() {
             let galley = paint.layout(text, egui::FontId::proportional(14.0), color, widest - 2.0 * pad.x);
             let size = galley.size() + 2.0 * pad;
-            let left = (free.center().x - 0.5 * size.x).clamp(full.left() + 8.0, (full.right() - 8.0 - size.x).max(full.left() + 8.0));
+            let left = (open.center() - 0.5 * size.x).clamp(full.left() + 8.0, (full.right() - 8.0 - size.x).max(full.left() + 8.0));
             let slip = egui::Rect::from_min_size(egui::pos2(left, foot - size.y), size);
             paint.set_opacity(alpha);
             paint.rect(slip, 9.0, theme::SLIP, egui::Stroke::new(1.0, theme::SLIP_EDGE), egui::StrokeKind::Inside);
@@ -306,6 +311,23 @@ impl News {
             });
         }
     }
+}
+
+/// The widest stretch of `free` with none of the `windows` over it, so that news doesn't cover
+/// what's being read; all of `free` when none has room for a line of it.
+fn widest_gap(free: egui::Rangef, windows: impl Iterator<Item = egui::Rangef>) -> egui::Rangef {
+    let mut taken: Vec<egui::Rangef> = windows.collect();
+    taken.sort_by(|a, b| a.min.total_cmp(&b.min));
+    let mut best = egui::Rangef::new(free.min, free.min);
+    let mut from = free.min;
+    for w in taken.iter().chain([&egui::Rangef::new(free.max, free.max)]) {
+        let to = w.min.min(free.max);
+        if to - from > best.span() {
+            best = egui::Rangef::new(from, to);
+        }
+        from = from.max(w.max);
+    }
+    if best.span() < 300.0 { free } else { best }
 }
 
 impl Item {
@@ -393,6 +415,16 @@ mod tests {
         n.tell("A meteor strikes", 5.0);
         n.tell("creature #7's brain was trimmed to fit the GPU", 5.0);
         assert_eq!(n.items.len(), 3);
+    }
+
+    #[test]
+    fn news_keeps_off_the_windows() {
+        let r = egui::Rangef::new;
+        let gap = |w: &[egui::Rangef]| widest_gap(r(300.0, 1200.0), w.iter().copied());
+        assert_eq!(gap(&[]), r(300.0, 1200.0));
+        assert_eq!(gap(&[r(310.0, 600.0)]), r(600.0, 1200.0), "beside the inspector");
+        assert_eq!(gap(&[r(900.0, 1300.0), r(310.0, 500.0)]), r(500.0, 900.0), "between two");
+        assert_eq!(gap(&[r(310.0, 700.0), r(650.0, 1100.0)]), r(300.0, 1200.0), "no room beside them");
     }
 
     #[test]
