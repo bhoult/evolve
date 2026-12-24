@@ -66,6 +66,28 @@ fn speck(p: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(0.25 + 0.5 * r.xy - fract(p), r.z);
 }
 
+/// Short blades lying every way, laid over one another, as turf looks from close by: how light it is
+/// at a spot, 0.5 on average, dark in the gaps. `p` in blades: one starts in each unit cell.
+fn mown(p: vec2<f32>) -> f32 {
+    let c = vec2<i32>(floor(p));
+    let f = fract(p);
+    var light = 0.22;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let r = cell_rand(c + vec2<i32>(x, y));
+            let to = f - vec2<f32>(f32(x), f32(y)) - r.xy;
+            let way = normalize(vec2<f32>(r.z - 0.5, fract(r.x * 7.3) - 0.48));
+            let along = dot(to, way) * 1.25;
+            let across = abs(dot(to, vec2<f32>(-way.y, way.x)));
+            let wide = 0.19 * (1.0 - along * along);
+            let over = 1.0 - smoothstep(wide * 0.6, wide, across);
+            // Paler toward the tip.
+            light = mix(light, 0.42 + 0.3 * fract(r.y * 5.7) + 0.12 * along, over * step(0.0, wide));
+        }
+    }
+    return light;
+}
+
 /// Grass tussocks to the meter.
 const TUSSOCKS: f32 = 2.2;
 
@@ -121,12 +143,17 @@ fn wet_rough(rough: f32, wetness: f32, dip: f32) -> f32 {
 }
 
 /// Bare rock, 0 to 1: steep slopes and high ground. `height01` is the height as a fraction of
-/// the terrain's.
-fn rock_cover(slope: f32, height01: f32, big: f32, n1: f32, n2: f32) -> f32 {
-    let rough = (n1 - 0.5) * 0.16 + (n2 - 0.5) * 0.07;
+/// the terrain's. Its edge is frayed at every size: by noise a few meters across (`rock_edge`), seen
+/// from any height, and finer from closer by.
+fn rock_cover(slope: f32, height01: f32, big: f32, edge: f32, n1: f32, n2: f32) -> f32 {
+    let rough = (edge - 0.5) * 0.26 + (n1 - 0.5) * 0.2 + (n2 - 0.5) * 0.1;
     return clamp(
-        smoothstep(0.29, 0.37, slope + rough) + smoothstep(0.84, 0.94, height01 + (big - 0.5) * 0.4 + rough * 0.4),
+        smoothstep(0.28, 0.38, slope + rough) + smoothstep(0.84, 0.95, height01 + (big - 0.5) * 0.4 + rough * 0.7),
         0.0, 1.0);
+}
+
+fn rock_edge(xz: vec2<f32>) -> f32 {
+    return gnoise(xz * 0.31 + 17.0);
 }
 
 /// Sand, 0 to 1: a band above the waterline that varies along the coast.
@@ -183,6 +210,13 @@ fn standing(xz: vec2<f32>) -> vec3<f32> {
 /// The share of the sky's light left at a spot, by its `standing`.
 fn sky_left(dark: vec3<f32>) -> f32 {
     return (1.0 - dark.x) * (1.0 - dark.y);
+}
+
+/// The share of the sun's light left there. Its real shadows are apart from this: it's what the
+/// leaves and bodies close by keep from the ground all round, without which nothing seemed to stand
+/// firmly in full sun.
+fn sun_left(dark: vec3<f32>) -> f32 {
+    return mix(1.0, sky_left(dark), 0.45);
 }
 
 /// Meadow grown under trees: thinner, over brown litter and moss.

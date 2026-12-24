@@ -178,6 +178,8 @@ fn tree_balls(t: &TreeView, ground: &Terrain, tick: u64, mut leaves: impl FnMut(
     }
     let thick = 0.06 * t.height;
     low(Ball::new(up(0.03), thick, LOW * there, ground));
+    // Its roots and the rank growth round its foot, or it stood on the ground like a pin.
+    low(Ball::new(up(0.06), 2.2 * thick, 0.5 * LOW * there, ground));
     if t.fallen > 0.0 {
         for share in [0.12, 0.2, 0.28] {
             low(Ball::new(up(share), thick * 0.7, LOW * there, ground));
@@ -226,7 +228,9 @@ fn draw_far(snap: &Snapshot, light: Vec3) -> Far {
             t,
             snap.tick,
             |b| {
-                crowns.draw(&b);
+                // Nearer the ground than it hangs: by its real height a crown standing alone takes
+                // a tenth of the light under it, which nobody can see.
+                crowns.draw(&Ball { up: b.up.min(b.radius.max(0.65 * b.up)), ..b });
                 draw_shadow(&mut shadows, &b, t, light);
             },
             |b| {
@@ -275,6 +279,25 @@ fn look_of(snap: &Snapshot) -> u64 {
     snap.plants.iter().fold(trees, |h, p| mix(h, p.id))
 }
 
+/// The same for what stands still in the near map, which shows bushes growing and meat being eaten.
+fn near_look(snap: &Snapshot, low: Vec2) -> u64 {
+    let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+    let across = NEAR as f32 / NEAR_FINE;
+    let near = |p: [f32; 3], by: f32| p[0] > low.x - by && p[2] > low.y - by && p[0] < low.x + across + by && p[2] < low.y + across + by;
+    let full = snap.params.plant_max_energy.max(1e-3);
+    let mut h = snap.world_epoch;
+    for t in snap.trees.iter().filter(|t| near(t.pos, t.height)) {
+        h = mix(mix(h, t.id), (t.height * 8.0) as u64 ^ (((t.fallen * 8.0) as u64) << 32));
+    }
+    for p in snap.plants.iter().filter(|p| near(p.pos, 1.5)) {
+        h = mix(mix(h, p.id), (p.energy / full * 12.0) as u64);
+    }
+    for m in snap.meat.iter().filter(|m| near(m.pos, 2.0)) {
+        h = mix(mix(h, (m.pos[0] * 16.0) as i64 as u64), (m.pos[2] * 16.0) as i64 as u64 ^ (((m.energy / 4.0) as u64) << 32));
+    }
+    h
+}
+
 #[derive(Resource)]
 struct Shade {
     epoch: Option<u64>,
@@ -291,6 +314,10 @@ struct Shade {
     near: Vec<u8>,
     from: Option<Arc<Snapshot>>,
     near_at: f64,
+    near_look: u64,
+    /// When, and at which moment of the world, what moves was last drawn.
+    moved_at: f64,
+    moment: (u64, f32),
     /// Where things that move were drawn into it last.
     moved: Vec<Part>,
 }
@@ -310,6 +337,9 @@ impl Default for Shade {
             near: vec![0; NEAR * NEAR],
             from: None,
             near_at: 0.0,
+            near_look: 0,
+            moved_at: 0.0,
+            moment: (0, 0.0),
             moved: Vec::new(),
         }
     }
@@ -359,7 +389,19 @@ fn update_shade(
     // On whole texels, so what it shows stays put as it moves.
     let low = ((middle - across * 0.5) * NEAR_FINE).round() / NEAR_FINE;
     let gone = shade.from.is_none() || low.distance(shade.still.low) > DRIFT;
-    let fresh = shade.from.as_ref().is_none_or(|f| f.world_epoch != snap.world_epoch || (now - shade.near_at > 0.25 && !Arc::ptr_eq(f, snap)));
+    let mut fresh = shade.from.as_ref().is_none_or(|f| f.world_epoch != snap.world_epoch);
+    if !gone && !fresh && now - shade.near_at > 0.25 {
+        shade.near_at = now;
+        fresh = shade.near_look != near_look(snap, shade.still.low);
+    }
+    // What moves, every other frame at most, and not while the world stands still.
+    let alpha = interp.alpha(clock.elapsed_secs_f64());
+    let moment = (snap.tick, alpha);
+    if !gone && !fresh && (moment == shade.moment || now - shade.moved_at < 0.024) {
+        queue.write_buffer(&gpu.buffer, start, bytemuck::cast_slice(&head(shade.still.low)));
+        return;
+    }
+    (shade.moment, shade.moved_at) = (moment, now);
     if gone || fresh {
         if gone {
             shade.still.low = low;
@@ -367,7 +409,9 @@ fn update_shade(
         draw_still(&mut shade.still, snap);
         shade.from = Some(snap.clone());
         shade.near_at = now;
-        shade.all = shade.still.clone();
+        shade.near_look = near_look(snap, shade.still.low);
+        shade.all.low = shade.still.low;
+        shade.all.left.copy_from_slice(&shade.still.left);
         shade.moved.clear();
     } else {
         // Wipe what moved.
@@ -379,7 +423,7 @@ fn update_shade(
         }
     }
     let mut touched = std::mem::take(&mut shade.moved);
-    let drawn = draw_moving(&mut shade.all, snap, &interp, interp.alpha(clock.elapsed_secs_f64()));
+    let drawn = draw_moving(&mut shade.all, snap, &interp, alpha);
     if gone || fresh {
         touched = vec![[0, NEAR, 0, NEAR]];
     } else {

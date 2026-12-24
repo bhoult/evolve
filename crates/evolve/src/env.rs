@@ -119,6 +119,10 @@ impl Default for GraphicsSettings {
 /// `update_env`).
 const LIGHT_EVERY: f64 = 3.0;
 
+/// How far the sun or moon goes before their shadows follow, rad: a few centimeters at the tip of a
+/// tall tree's.
+const SUN_STEP: f32 = 0.0015;
+
 /// The size of the light for soft shadows (see `GraphicsSettings::soft_shadows`) in a clear sky
 /// and under full cloud.
 const SOFT_CLEAR: f32 = 4.0;
@@ -575,7 +579,11 @@ fn update_env(
         dl.color = Color::linear_rgb(lcolor.x, lcolor.y, lcolor.z);
         *last_light = time.elapsed_secs_f64();
     }
-    if tf.forward().dot(-ldir) < 0.9999 && (since > LIGHT_EVERY || tf.forward().dot(-ldir) < 0.999) {
+    // Its direction goes in steps too small to see (a degree at a time, every shadow on the island
+    // jumped at once).
+    let off = tf.forward().cross(-ldir).length() + if tf.forward().dot(-ldir) < 0.0 { 1.0 } else { 0.0 };
+    let steps = SUN_STEP;
+    if off > steps {
         let up = if ldir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         *tf = Transform::default().looking_to(-ldir, up);
     }

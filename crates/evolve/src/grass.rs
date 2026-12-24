@@ -26,16 +26,16 @@ pub struct GrassPlugin;
 
 /// How far from the camera grass grows, m, and how close it's at its thickest. As in grass.wgsl.
 const REACH: f32 = 36.0;
-const FULL: f32 = 8.0;
+const FULL: f32 = 5.0;
 /// Width of a tile, m.
 const TILE: f32 = 8.0;
 /// Tiles along a side of the grid: enough to cover the reach wherever the camera is in its tile.
 const TILES: i32 = 2 * (REACH / TILE) as i32 + 3;
 /// Blades to the square meter where they're thickest.
-const DENSITY: f32 = 130.0;
+const DENSITY: f32 = 260.0;
 /// The share of the blades in each of the meshes a tile can be drawn with, and how many joints
 /// each blade has between its root and its tip.
-const LEVELS: [(f32, usize); 5] = [(1.0, 2), (0.75, 1), (0.5, 1), (0.32, 1), (0.2, 0)];
+const LEVELS: [(f32, usize); 5] = [(1.0, 2), (0.6, 1), (0.35, 1), (0.2, 1), (0.12, 0)];
 /// Points along a side of the terrain window at most. A finer terrain is sampled every few points.
 const WINDOW: usize = 256;
 /// The window reaches this much past the grass, m, so it needn't move with every step.

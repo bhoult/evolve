@@ -12,7 +12,7 @@
     mesh_view_bindings::{lights, view},
 }
 #import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
-#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough, standing, sky_left, under_trees, litter}
+#import evolve::ground::{meadow, rock_cover, rock_edge, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough, standing, sky_left, sun_left, under_trees, litter}
 
 // Must match grass.rs.
 struct Patch {
@@ -25,7 +25,7 @@ struct Patch {
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage, read> ground: Patch;
 
 /// Blades are at their thickest within this far of the camera, m; past it they thin out.
-const FULL: f32 = 8.0;
+const FULL: f32 = 5.0;
 /// They start to shrink here, and are gone by REACH (as grass.rs).
 const SHRINK: f32 = 20.0;
 const REACH: f32 = 36.0;
@@ -106,7 +106,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     ));
     let slope = 1.0 - n.y;
     let soil = soil_at(root);
-    let rock = rock_cover(slope, above / max(env.world.w, 1.0), big, n1, n2);
+    let rock = rock_cover(slope, above / max(env.world.w, 1.0), big, rock_edge(root), n1, n2);
     let sand = sand_cover(above, slope, big, n1, n2);
     var grows = (1.0 - smoothstep(0.1, 0.5, rock)) * (1.0 - smoothstep(0.15, 0.7, sand))
         * (1.0 - smoothstep(0.1, 0.4, soil.y + (n1 - 0.5) * 0.15)) * (1.0 - smoothstep(0.04, 0.3, soil.z));
@@ -126,7 +126,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     var tall = (0.09 + 0.08 * clamp(soil.x + (big - 0.5) * 0.6, 0.0, 1.0)) * (0.65 + 0.7 * r.x) * (0.7 + 0.55 * clump);
     tall *= stands * (0.5 + 0.5 * grows) * (1.0 - smoothstep(SHRINK, REACH, d)) * smoothstep(0.4, 1.2, d);
     // As wide as makes up for the blades gone, and never much under a pixel.
-    let wide = 0.011 * (0.75 + 0.5 * r.z) * pow(kept, -0.8) * (0.6 + 0.4 * stands) + 0.0004 * d;
+    let wide = 0.0072 * (0.75 + 0.5 * r.z) * pow(kept, -0.8) * (0.6 + 0.4 * stands) + 0.0004 * d;
 
     // Leaning out of its tussock and whichever way it grew, then bent by the wind as the trees are.
     let turn = r.y * 6.2831853;
@@ -154,7 +154,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     // The ground's color there, in its tussocks' shades; darker at the root, paler at the tip.
     // Far off it closes on the ground's own.
     let near = 1.0 - smoothstep(10.0, REACH * 0.9, d);
-    var c = under_trees(meadow(root, soil.x, big, n1), stood, n1, n2) * (0.82 + 0.28 * n2) * (1.0 + tussock_shade(tuft));
+    var c = under_trees(meadow(root, soil.x, big, n1), stood, n1, n2) * (0.82 + 0.28 * n2) * (0.87 + 0.26 * rock_edge(root)) * (1.0 + tussock_shade(tuft));
     c *= mix(1.0, mix(0.68, 1.4, up) * (0.82 + 0.36 * r.z), 0.35 + 0.65 * near);
     // Some blades have gone to straw.
     let dry = step(0.9, r.y) * (1.0 - 0.6 * soil.x) * near;
@@ -170,7 +170,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     out.world_normal = normalize(n + vec3<f32>(across.x, 0.0, across.y) * v.uv.x * 0.35 * near);
     // How rough (wet blades shine as the wet ground does), and how much sun the clouds let through:
     // it hardly changes along a blade, and there are far fewer corners than pixels.
-    out.uv = vec2<f32>(wet_rough(0.95, wetness, dip), cloud_shadow(wp));
+    out.uv = vec2<f32>(wet_rough(0.95, wetness, dip), cloud_shadow(wp) * sun_left(stood));
     out.color = vec4<f32>(c, open_sky(slope, dip) * sky_left(stood));
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index = v.instance_index;

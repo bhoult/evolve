@@ -6,7 +6,7 @@
 // buffer, interpolated smoothly per pixel. The surface of deep water is a second mesh whose UV is
 // (depth, -1). Drawn deferred (for ray-traced lighting, raytracing.rs) it only writes what the
 // ground is; the lighting is worked out later.
-#import evolve::ground::{band, meadow, rock_cover, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, standing, sky_left, under_trees, TUSSOCKS}
+#import evolve::ground::{band, meadow, rock_cover, rock_edge, mown, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, standing, sky_left, sun_left, under_trees, TUSSOCKS}
 #import bevy_pbr::pbr_fragment::pbr_input_from_standard_material
 #ifdef PREPASS_PIPELINE
 #import bevy_pbr::{
@@ -242,7 +242,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let seabed = lin(vec3<f32>(0.66, 0.62, 0.48));
     let seabed_deep = lin(vec3<f32>(0.30, 0.34, 0.30));
     // Land: grass by fertility in patches and tussocks, rock on steep slopes and high ground.
-    let rockiness = rock_cover(slope, above / th, big, n1, n2);
+    let edge = rock_edge(p.xz);
+    let rockiness = rock_cover(slope, above / th, big, edge, n1, n2);
     let sandy = sand_cover(above, slope, big, n1, n2);
     // Close up there's much to work out, and only where grass shows.
     let turf = rockiness < 1.0 && sandy < 1.0;
@@ -252,6 +253,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // sun on it, lit by the sky alone, looked like clipped hedge.
     var gaps = 1.0;
     grass *= 0.82 + 0.28 * n2 + 0.24 * (n3 - 0.5);
+    // Swells of taller and shorter growth, which still show from high up, where hills were smooth.
+    grass *= 0.87 + 0.26 * edge;
     let tufts = band(px, TUSSOCKS * 1.4);
     if (tufts > 0.0 && turf) {
         let tuft = tussock(p.xz, n1, n2);
@@ -276,6 +279,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if (closeup > 0.0 && turf) {
         let blades = vnoise(p.xz * vec2<f32>(48.0, 31.0)) * 0.6 + vnoise(p.xz * vec2<f32>(23.0, 61.0)) * 0.4;
         grass *= 1.0 + (blades - 0.5) * 0.6 * closeup;
+    }
+    // Underfoot, the short blades between the tall ones (grass.wgsl).
+    let near_turf = band(px, 55.0);
+    if (near_turf > 0.0 && turf) {
+        grass *= mix(1.0, 0.45 + 1.1 * mown(p.xz * 27.0 + vec2<f32>(n2, n1) * 1.5), near_turf);
     }
     // How far the rock's ledges and the sand's ripples tilt the surface; added to the bumps below.
     var relief = vec3<f32>(0.0);
@@ -390,14 +398,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
     let on_land = smoothstep(0.0, 0.25, above);
-    let path = smoothstep(0.08, 0.7, worn + (n1 - 0.5) * 0.15) * on_land * (1.0 - 0.7 * rockiness);
+    let path = smoothstep(0.12, 0.8, worn + (n1 - 0.5) * 0.3 + (n2 - 0.5) * 0.2 * mid) * on_land * (1.0 - 0.7 * rockiness);
     if (path > 0.001) {
         let dirt = lin(vec3<f32>(0.45, 0.37, 0.27)) * (0.85 + 0.25 * n2 + 0.25 * (n3 - 0.5)) * crumbs(p.xz, px);
         col = mix(col, dirt, path * (1.0 - 0.5 * sandy));
         rough = mix(rough, 0.92, path);
         let mud = path * smoothstep(0.3, 0.75, max(soil_wet, env.weather.w));
-        let mud_col = lin(vec3<f32>(0.20, 0.14, 0.09)) * (0.85 + 0.3 * n2);
-        col = mix(col, mud_col, mud);
+        // (No darker than that: where the soil is soaked all over, a hillside with a few hundred
+        // trodden spots looked like a leopard.)
+        let mud_col = lin(vec3<f32>(0.31, 0.24, 0.155)) * (0.8 + 0.4 * n2);
+        col = mix(col, mud_col, mud * 0.85);
         // Slick, with puddles standing in its hollows.
         let puddle = smoothstep(0.55, 0.7, n1 + (n2 - 0.5) * 0.3);
         rough = mix(rough, mix(0.35, 0.08, puddle), mud);
@@ -470,7 +480,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.perceptual_roughness = rough;
     // Cloud shadows dim the direct light only. Darkening the base color dims the ambient diffuse
     // too, so that part is added back (Bevy's ambient diffuse term with the albedo lost).
-    var shade = cloud_shadow(p);
+    var shade = cloud_shadow(p) * mix(sun_left(stood), 1.0, cover);
 #ifndef PREPASS_PIPELINE
     // So do the crowns' shadows, past where the real ones stop.
     if (env.light.w > 0.5) {
