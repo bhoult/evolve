@@ -1,5 +1,5 @@
 //! Ray-traced lighting (`--raytracing`, in builds with the `raytracing` feature): Bevy Solari
-//! lights the scene, sun and sky shadows and light bounced off the ground included, by tracing
+//! lights the scene, the sun's shadows and light bounced off the ground included, by tracing
 //! rays through copies of its meshes.
 //!
 //! Solari traces only meshes in one layout (positions, normals, uvs and tangents, u32 indices)
@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use bevy::asset::RenderAssetUsages;
+use bevy::asset::{AssetEventSystems, RenderAssetUsages};
 use bevy::camera::CameraMainTextureUsages;
 use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::core_pipeline::prepass::{DeferredPrepass, DepthPrepass};
@@ -35,9 +35,13 @@ impl Plugin for RaytracingPlugin {
             .add_systems(Startup, stand_in_materials)
             .add_systems(
                 PostUpdate,
-                (cameras, refresh_copies, trace_new_meshes, follow_visibility)
-                    .chain()
-                    .after(VisibilitySystems::VisibilityPropagate),
+                (
+                    // Before this frame's asset events go out: a copy written after them is taken to
+                    // the GPU by an earlier change's event, and its own event then finds nothing left
+                    // to take, which leaves the mesh untraced.
+                    (cameras, refresh_copies, trace_new_meshes).chain().before(AssetEventSystems),
+                    follow_visibility.after(trace_new_meshes).after(VisibilitySystems::VisibilityPropagate),
+                ),
             )
             .add_systems(Last, pace);
     }
@@ -71,6 +75,10 @@ struct StandIns {
 /// a child of it. Traced while the entity is visible.
 #[derive(Component)]
 struct Traced(Handle<Mesh>);
+
+/// The child a piece of ground or a tree is traced through.
+#[derive(Component)]
+struct StandIn(Entity);
 
 fn stand_in_materials(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
     let plain = |r: f32, g: f32, b: f32| StandardMaterial {
@@ -176,8 +184,8 @@ fn trace_new_meshes(
     materials: Res<Assets<StandardMaterial>>,
     stand_ins: Res<StandIns>,
     plain: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>, Option<&RenderLayers>), (Changed<Mesh3d>, Without<NotShadowCaster>)>,
-    ground: Query<(Entity, &Mesh3d), (Changed<Mesh3d>, With<MeshMaterial3d<TerrainMaterial>>, Without<NotShadowCaster>)>,
-    trees: Query<(Entity, &Mesh3d), (Changed<Mesh3d>, With<MeshMaterial3d<TreeMaterial>>, Without<NotShadowCaster>)>,
+    ground: Query<(Entity, &Mesh3d, Option<&StandIn>), (Changed<Mesh3d>, With<MeshMaterial3d<TerrainMaterial>>, Without<NotShadowCaster>)>,
+    trees: Query<(Entity, &Mesh3d, Option<&StandIn>), (Changed<Mesh3d>, With<MeshMaterial3d<TreeMaterial>>, Without<NotShadowCaster>)>,
 ) {
     for (e, mesh, material, layers) in &plain {
         let solid = materials
@@ -189,10 +197,20 @@ fn trace_new_meshes(
             None => commands.entity(e).remove::<(Traced, RaytracingMesh3d)>(),
         };
     }
-    let stood_in = ground.iter().map(|(e, m)| (e, m, &stand_ins.ground)).chain(trees.iter().map(|(e, m)| (e, m, &stand_ins.tree)));
-    for (e, mesh, material) in stood_in {
+    let stood_in = ground
+        .iter()
+        .map(|(e, m, child)| (e, m, child, &stand_ins.ground))
+        .chain(trees.iter().map(|(e, m, child)| (e, m, child, &stand_ins.tree)));
+    for (e, mesh, child, material) in stood_in {
         let Some(h) = copy_of(mesh.id(), &mut copies, &mut meshes) else { continue };
-        commands.entity(e).with_child((Traced(h), MeshMaterial3d(material.clone()), Transform::default(), Visibility::Inherited));
+        // The ground's meshes count as changed each time they're rebuilt.
+        if let Some(child) = child {
+            commands.entity(child.0).insert(Traced(h));
+            continue;
+        }
+        let child =
+            commands.spawn((Traced(h), MeshMaterial3d(material.clone()), Transform::default(), Visibility::Inherited, ChildOf(e))).id();
+        commands.entity(e).insert(StandIn(child));
     }
 }
 
