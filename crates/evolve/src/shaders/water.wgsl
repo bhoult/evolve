@@ -580,10 +580,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let gust = smoothstep(0.25, 0.8, 0.6 * vnoise(xz * 0.04 + t * 0.01)
             + 0.4 * vnoise(vec2<f32>(xz.x * 0.809 - xz.y * 0.588, xz.x * 0.588 + xz.y * 0.809) * 0.13 - t * 0.02));
         var cover = whitecaps(xz, shore, t, sea) * smoothstep(0.3, 0.6, sea);
-        // Old foam gathers in long lines down the wind.
+        // Old foam gathers in long lines down the wind. Only close by: from afar the holes in it
+        // look like netting.
         let lines = streaks(xz + vnoise_d(xz * 0.05).yz * 3.0, way, 0.55, 14.0);
         cover *= 0.72 + 0.56 * lines;
-        cover = max(cover, 0.34 * smoothstep(0.6, 0.95, sea) * smoothstep(0.6, 0.85, lines) * (0.4 + 0.6 * gust) * shore * (1.0 - smoothstep(0.12, 0.4, fw_mean)));
+        let old = smoothstep(0.6, 0.95, sea) * smoothstep(0.6, 0.85, lines) * (0.4 + 0.6 * gust) * shore;
+        cover = max(cover, 0.34 * old * (1.0 - smoothstep(0.05, 0.14, fw_mean)));
         foam = max(foam, lace(xz, min(cover, 1.0), fw_mean) * (1.0 - smoothstep(0.5, 1.6, fw_mean)) * 0.92);
     }
     if (stirred.z > 0.001) {
