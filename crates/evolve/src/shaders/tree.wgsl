@@ -17,7 +17,7 @@
 }
 #endif
 #import evolve::env::{env, hash3i}
-#import evolve::ground::standing
+#import evolve::ground::standing_there
 
 /// Per-plant random numbers, from where the plant's foot stands: a falling tree's stays put.
 fn plant_hash(model: mat4x4<f32>) -> vec3<f32> {
@@ -117,7 +117,7 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     // tree, whose own crown's shade is in its mesh already.
     let up = vertex.position.y + 0.45;
     let tree = smoothstep(1.0, 1.4, length(model[1].xyz));
-    let over = standing((model * vec4<f32>(0.0, -0.45, 0.0, 1.0)).xz).x;
+    let over = standing_there((model * vec4<f32>(0.0, -0.45, 0.0, 1.0)).xz).x;
     let gloom = max(over - 0.3 * tree, 0.0) * (1.0 - tree * smoothstep(0.15, 0.6, up));
     c.a = 0.5 * vertex.color.a + 0.49 * (1.0 - gloom);
 #endif

@@ -144,13 +144,15 @@ fn wet_rough(rough: f32, wetness: f32, dip: f32) -> f32 {
 
 /// Bare rock, 0 to 1: steep slopes and high ground. `height01` is the height as a fraction of
 /// the terrain's. Its edge is frayed at every size: by noise a few meters across (`rock_edge`), seen
-/// from any height, and finer from closer by.
-fn rock_cover(slope: f32, height01: f32, big: f32, edge: f32, n1: f32, n2: f32) -> f32 {
-    let rough = (edge - 0.5) * 0.26 + (n1 - 0.5) * 0.2 + (n2 - 0.5) * 0.1;
+/// from any height, and finer from closer by. `soft` is how gradual it is: ROCK_EDGE underfoot.
+fn rock_cover(slope: f32, height01: f32, big: f32, edge: f32, n1: f32, n2: f32, soft: f32) -> f32 {
+    let rough = (edge - 0.5) * 0.36 + (n1 - 0.5) * 0.26 + (n2 - 0.5) * 0.1;
     return clamp(
-        smoothstep(0.28, 0.38, slope + rough) + smoothstep(0.84, 0.95, height01 + (big - 0.5) * 0.4 + rough * 0.7),
+        smoothstep(0.33 - soft, 0.33 + soft, slope + rough) + smoothstep(0.84, 0.95, height01 + (big - 0.5) * 0.4 + rough * 0.7),
         0.0, 1.0);
 }
+
+const ROCK_EDGE: f32 = 0.05;
 
 fn rock_edge(xz: vec2<f32>) -> f32 {
     return gnoise(xz * 0.31 + 17.0);
@@ -165,18 +167,28 @@ fn sand_cover(above: f32, slope: f32, big: f32, n1: f32, n2: f32) -> f32 {
 /// Texels along a side of the near map of shade. Must match shade.rs.
 const SHADE_NEAR: i32 = 512;
 
-fn shade_near(i: i32) -> f32 {
-    return f32((env.shade[i / 4] >> (u32(i % 4) * 8u)) & 255u) / 255.0;
+/// Three texels of the near map in a row, from the `i`th: they're four to a word, so in two at most.
+fn shade_near(i: i32) -> vec3<f32> {
+    let here = env.shade[i / 4];
+    let next = env.shade[(i + 2) / 4];
+    let k = vec3<i32>(i, i + 1, i + 2);
+    let word = select(vec3<u32>(here), vec3<u32>(next), k / 4 > vec3<i32>(i / 4));
+    return vec3<f32>((word >> (vec3<u32>(k % 4) * 8u)) & vec3<u32>(255u)) / 255.0;
 }
 
 fn shade_far(i: i32) -> vec3<f32> {
     return unpack4x8unorm(env.shade[SHADE_NEAR * SHADE_NEAR / 4 + i]).xyz;
 }
 
+/// How far inside the near map a spot is, in texels; less than nothing outside or with none.
+fn in_near_map(q: vec2<f32>) -> f32 {
+    return select(-1.0, min(min(q.x, q.y), f32(SHADE_NEAR) - max(q.x, q.y)) - 2.0, env.shade_near.w > 0.0);
+}
+
 /// What stands on the ground around a spot keeps from it (shade.rs), 0 to 1 each: x the sky, by the
 /// crowns of trees; y the sky, by low things beside it (bushes, stones, trunks, creatures); z the
-/// sun or moon, by the shadows of crowns.
-fn standing(xz: vec2<f32>) -> vec3<f32> {
+/// sun or moon, by the shadows of crowns. `px` is meters per pixel there.
+fn standing(xz: vec2<f32>, px: f32) -> vec3<f32> {
     let far = env.shade_far;
     if (far.y < 2.0) {
         return vec3<f32>(0.0);
@@ -190,19 +202,38 @@ fn standing(xz: vec2<f32>) -> vec3<f32> {
     // Finer near the camera, blending into the far map at its edges.
     let near = env.shade_near;
     let q = (xz - near.xy) * near.z;
-    let edge = min(min(q.x, q.y), f32(SHADE_NEAR) - max(q.x, q.y)) - 2.0;
-    if (edge > 0.0 && near.w > 0.0) {
+    let edge = in_near_map(q);
+    if (edge > 0.0) {
         // Quadratic B-spline over 3 by 3 texels: straight between them, close up its squares showed.
         let m = vec2<i32>(q);
         let d = q - vec2<f32>(m) - 0.5;
         let wx = vec3<f32>(0.5 * (0.5 - d.x) * (0.5 - d.x), 0.75 - d.x * d.x, 0.5 * (0.5 + d.x) * (0.5 + d.x));
-        let wz = vec3<f32>(0.5 * (0.5 - d.y) * (0.5 - d.y), 0.75 - d.y * d.y, 0.5 * (0.5 + d.y) * (0.5 + d.y));
-        var low = 0.0;
-        for (var i = 0; i < 3; i++) {
-            let row = (m.y + i - 1) * SHADE_NEAR + m.x;
-            low += wz[i] * dot(wx, vec3<f32>(shade_near(row - 1), shade_near(row), shade_near(row + 1)));
+        let row = m.y * SHADE_NEAR + m.x - 1;
+        var low = dot(wx, shade_near(row));
+        // (From where a texel is a pixel or so, the row alone does.)
+        if (px < 0.1) {
+            let wz = vec3<f32>(0.5 * (0.5 - d.y) * (0.5 - d.y), 0.75 - d.y * d.y, 0.5 * (0.5 + d.y) * (0.5 + d.y));
+            low = low * wz.y + dot(wx, shade_near(row - SHADE_NEAR)) * wz.x + dot(wx, shade_near(row + SHADE_NEAR)) * wz.z;
         }
         dark.y = mix(dark.y, low, min(edge / 48.0, 1.0) * near.w);
+    }
+    return dark * env.shade_deep.xyz;
+}
+
+/// The same for a blade of grass or a bush, of which there are very many: from the nearest texels.
+fn standing_there(xz: vec2<f32>) -> vec3<f32> {
+    let far = env.shade_far;
+    if (far.y < 2.0) {
+        return vec3<f32>(0.0);
+    }
+    let c = vec2<i32>(clamp((xz - far.x) * far.z, vec2<f32>(0.0), vec2<f32>(far.y - 1.0)));
+    var dark = shade_far(c.y * i32(far.y) + c.x);
+    let q = (xz - env.shade_near.xy) * env.shade_near.z;
+    let edge = in_near_map(q);
+    if (edge > 0.0) {
+        let i = i32(q.y) * SHADE_NEAR + i32(q.x);
+        let low = f32((env.shade[i / 4] >> (u32(i % 4) * 8u)) & 255u) / 255.0;
+        dark.y = mix(dark.y, low, min(edge / 48.0, 1.0) * env.shade_near.w);
     }
     return dark * env.shade_deep.xyz;
 }
@@ -234,7 +265,7 @@ fn litter(dark: vec3<f32>, n1: f32) -> f32 {
     return smoothstep(0.28, 0.62, dark.x + (n1 - 0.5) * 0.25) * env.shade_deep.w;
 }
 
-/// The earth where the land is cut off at the side of the map (water.wgsl paints it): turf and dark
+/// The earth where the land is cut off at the side of the map (cut.wgsl): turf and dark
 /// topsoil with roots hanging in it, clay with stones, then beds of rock, wet where the sea reaches.
 /// `u` is how far along the cut `p` is, `under` how far below the turf, `px` meters per pixel.
 fn cut_earth(p: vec3<f32>, u: f32, under: f32, px: f32) -> vec3<f32> {
@@ -246,14 +277,14 @@ fn cut_earth(p: vec3<f32>, u: f32, under: f32, px: f32) -> vec3<f32> {
 
     // Beds of rock, tilted and folded as the ones on the hills are, each its own shade, a lip of
     // light along its top and a dark seam under it.
-    let level = dot(p, vec3<f32>(0.14, 1.0, 0.09)) * 1.3 + (vnoise(vec2<f32>(u * 0.045, 7.0)) - 0.5) * 6.0 + (n1 - 0.5) * 0.4;
+    let level = dot(p, vec3<f32>(0.14, 1.0, 0.09)) * 1.3 + (vnoise(p.xz * 0.045 + 7.0) - 0.5) * 6.0 + (n1 - 0.5) * 0.4;
     let s = level + 0.36 * sin(level * 2.3);
     let bed = i32(floor(s));
     let f = fract(s);
     let own = cell_rand(vec2<i32>(bed, 23));
     let along = u * 0.55 + f32(bed) * 0.37 + (n2 - 0.5) * 0.25;
     let block = cell_rand(vec2<i32>(bed, i32(floor(along)) + 100));
-    let tint = 0.12 + 0.7 * own.x + (block.x - 0.5) * 0.2 + (n1 - 0.5) * 0.5 + (n2 - 0.5) * 0.6 + (n3 - 0.5) * 0.5;
+    let tint = 0.12 + 0.7 * own.x + (block.x - 0.5) * 0.2 + (n1 - 0.5) * 0.5 + (n2 - 0.5) * 0.4 + (n3 - 0.5) * 0.4;
     var earth = mix(tone(vec3<f32>(0.33, 0.29, 0.25)), tone(vec3<f32>(0.62, 0.55, 0.45)), clamp(tint, 0.0, 1.0));
     earth *= mix(vec3<f32>(1.0), vec3<f32>(1.22, 0.95, 0.70), step(0.6, own.y) * 0.8);
     earth *= 1.0 + 0.10 * sin(s * 27.0 + (n1 - 0.5) * 9.0) * band(px, 7.0) * step(0.4, own.z);
@@ -287,8 +318,8 @@ fn cut_earth(p: vec3<f32>, u: f32, under: f32, px: f32) -> vec3<f32> {
     }
 
     // Water seeping out over the rock, and the sea's reach, dark and a little green.
-    let seep = smoothstep(0.6, 0.75, vnoise(vec2<f32>(u * 0.9, above * 0.07 + 2.0))) * smoothstep(0.8, 1.4, under / deep);
-    earth *= 1.0 - 0.28 * seep;
+    let seep = smoothstep(0.6, 0.75, vnoise(vec2<f32>(u * 0.9, above * 0.3 + 2.0))) * smoothstep(0.8, 1.4, under / deep);
+    earth *= 1.0 - 0.18 * seep * band(px, 1.2);
     let reach = 0.55 + 0.9 * env.sea.y + (n1 - 0.5) * 0.4;
     let wet = 1.0 - smoothstep(reach * 0.55, reach, above);
     earth = mix(earth, earth * vec3<f32>(0.42, 0.47, 0.38), wet);

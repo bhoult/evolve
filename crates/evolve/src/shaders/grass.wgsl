@@ -12,7 +12,7 @@
     mesh_view_bindings::{lights, view},
 }
 #import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
-#import evolve::ground::{meadow, rock_cover, rock_edge, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough, standing, sky_left, sun_left, under_trees, litter}
+#import evolve::ground::{meadow, rock_cover, rock_edge, ROCK_EDGE, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough, standing_there, sky_left, sun_left, under_trees, litter}
 
 // Must match grass.rs.
 struct Patch {
@@ -106,7 +106,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     ));
     let slope = 1.0 - n.y;
     let soil = soil_at(root);
-    let rock = rock_cover(slope, above / max(env.world.w, 1.0), big, rock_edge(root), n1, n2);
+    let rock = rock_cover(slope, above / max(env.world.w, 1.0), big, rock_edge(root), n1, n2, ROCK_EDGE);
     let sand = sand_cover(above, slope, big, n1, n2);
     var grows = (1.0 - smoothstep(0.1, 0.5, rock)) * (1.0 - smoothstep(0.15, 0.7, sand))
         * (1.0 - smoothstep(0.1, 0.4, soil.y + (n1 - 0.5) * 0.15)) * (1.0 - smoothstep(0.04, 0.3, soil.z));
@@ -114,7 +114,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     let tuft = tussock(root, n1, n2);
     let clump = 1.0 - smoothstep(0.3, 0.75, tuft.z);
     // And under trees.
-    let stood = standing(root);
+    let stood = standing_there(root);
     let cover = grows * mix(0.6, 1.0, clamp(soil.x + clump * 0.5, 0.0, 1.0)) * (1.0 - 0.6 * litter(stood, n1));
     // The last blades to stay at any distance shrink away rather than vanish.
     let room = kept * cover;

@@ -160,7 +160,7 @@ impl Map {
 
 /// How dark each gets the ground at most: under crowns, beside low things, in the crowns' shadows
 /// past the real ones; and how much of the ground under trees is leaf litter.
-const DEEP: [f32; 4] = [0.75, 0.8, 0.8, 0.6];
+const DEEP: [f32; 4] = [0.9, 0.9, 0.8, 0.6];
 
 /// How much sky the leaves of a crown close off, and what lies on the ground.
 const LEAVES: f32 = 0.8;
@@ -179,7 +179,7 @@ fn tree_balls(t: &TreeView, ground: &Terrain, tick: u64, mut leaves: impl FnMut(
     let thick = 0.06 * t.height;
     low(Ball::new(up(0.03), thick, LOW * there, ground));
     // Its roots and the rank growth round its foot, or it stood on the ground like a pin.
-    low(Ball::new(up(0.06), 2.2 * thick, 0.5 * LOW * there, ground));
+    low(Ball::new(up(0.06), 2.2 * thick, 0.8 * LOW * there, ground));
     if t.fallen > 0.0 {
         for share in [0.12, 0.2, 0.28] {
             low(Ball::new(up(share), thick * 0.7, LOW * there, ground));

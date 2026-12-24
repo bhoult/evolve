@@ -121,7 +121,7 @@ const LIGHT_EVERY: f64 = 3.0;
 
 /// How far the sun or moon goes before their shadows follow, rad: a few centimeters at the tip of a
 /// tall tree's.
-const SUN_STEP: f32 = 0.0015;
+const SUN_STEP: f32 = 0.003;
 
 /// The size of the light for soft shadows (see `GraphicsSettings::soft_shadows`) in a clear sky
 /// and under full cloud.
@@ -256,6 +256,7 @@ impl Plugin for EnvPlugin {
         embedded_asset!(app, "shaders/water.wgsl");
         embedded_asset!(app, "shaders/terrain.wgsl");
         embedded_asset!(app, "shaders/tree.wgsl");
+        embedded_asset!(app, "shaders/cut.wgsl");
         embedded_asset!(app, "shaders/rain.wgsl");
         embedded_asset!(app, "shaders/skin.wgsl");
         app.init_resource::<Env>()

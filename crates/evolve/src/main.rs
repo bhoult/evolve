@@ -4,6 +4,7 @@
 mod audio;
 mod brain3d;
 mod camera;
+mod cut;
 mod director;
 mod env;
 mod flow;
@@ -338,6 +339,7 @@ fn main() -> AppExit {
             flow::FlowPlugin,
             grass::GrassPlugin,
             shade::ShadePlugin,
+            cut::CutPlugin,
             settings::SettingsPlugin,
             skin::SkinPlugin,
         ))
