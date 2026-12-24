@@ -45,6 +45,9 @@ struct VertexOutput {
     // rgb fog color toward here, w how much of it there is.
     @location(5) fog: vec4<f32>,
     @location(6) @interpolate(flat) look: i32,
+    // Height over the ground or the sea, m (by corners: smoke covers too much of the screen to
+    // look it up for every pixel).
+    @location(7) over: f32,
 }
 
 @vertex
@@ -64,6 +67,10 @@ fn vertex(v: Vertex) -> VertexOutput {
     }
     out.world = (model * vec4<f32>(p, 1.0)).xyz;
     out.clip = position_world_to_clip(out.world);
+    out.over = 1e3;
+    if (out.look != WAVE && out.look != ROCK && v.more.w > 0.3) {
+        out.over = out.world.y - max(terrain_height(out.world.xz), env.world.x);
+    }
     out.uv = v.uv;
     out.color = v.color;
     out.more = v.more;
@@ -168,8 +175,9 @@ fn wave(in: VertexOutput) -> vec4<f32> {
     let white = (env.ambient.rgb * 1.5 + env.sun_color.rgb * max(env.sun.y, 0.0) * 0.55
         + env.moon_color.rgb * max(env.moon.y, 0.0) * 0.5) * (0.72 + 0.3 * a);
     var col = mix(mix(albedo * incoming, refl, F), white, foam);
-    // Behind, the flood thins out over the ground it covers.
-    let alpha = film * mix(0.93 * smoothstep(-78.0, -30.0, q) , 1.0, foam * smoothstep(-78.0, -50.0, q));
+    // Behind, the flood thins out over the ground it covers; far to its sides the wave sinks away.
+    let ends = 1.0 - smoothstep(150.0, 208.0, abs(along));
+    let alpha = film * mix(0.93 * smoothstep(-78.0, -30.0, q) , 1.0, foam * smoothstep(-78.0, -50.0, q)) * ends;
     col = mix(col, in.fog.rgb, in.fog.w);
     return vec4<f32>(col * alpha, alpha);
 }
@@ -213,8 +221,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Clouds and fires melt into the ground instead of being cut off by it.
     if (in.more.w > 0.3 && in.look != ROCK) {
-        let ground = max(terrain_height(in.world.xz), env.world.x);
-        a *= smoothstep(-0.02, 0.5, (in.world.y - ground) / min(in.more.w, 3.0));
+        a *= smoothstep(-0.02, 0.5, in.over / min(in.more.w, 3.0));
         if (a < 0.003) {
             return vec4<f32>(0.0);
         }
@@ -240,6 +247,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             let rot = mat2x2<f32>(cos(turn), sin(turn), -sin(turn), cos(turn));
             let q = rot * uv * 0.17 + vec2<f32>(seed * 7.3, seed * 3.1 - u * 0.05);
             let n1 = tex(q);
+            // Too thin here to show, whatever the finer noise says.
+            if (1.0 - r2 + (n1 - 0.5) * 0.975 + 0.2625 - 0.45 * u <= 0.0) {
+                return vec4<f32>(0.0);
+            }
             let n = n1 * 0.65 + tex(q * 2.7 + 0.37) * 0.35;
             let body = 1.0 - r2 + (n - 0.5) * 1.5 - 0.45 * u;
             a *= smoothstep(0.0, 0.7, body);

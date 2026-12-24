@@ -953,7 +953,7 @@ fn animate(
             st.spark(spark);
         }
         // Fire that cools to smoke as it falls behind.
-        for _ in 0..st.count(110.0, dt) {
+        for _ in 0..st.count(80.0, dt) {
             let jitter = Vec3::new(st.range(-1.0, 1.0), st.range(-0.6, 1.0), st.range(-1.0, 1.0));
             let size = st.range(0.9, 1.6);
             let spark = Spark {
@@ -1170,7 +1170,7 @@ fn animate(
             Kind::Landfall => {
                 if first {
                     // Dust racing out from under it and boiling up around it, and earth flung up.
-                    for k in 0..96 {
+                    for k in 0..72 {
                         let out = st.outward();
                         let low = k % 3 != 0;
                         let size = st.range(1.4, 2.4);
@@ -1208,7 +1208,7 @@ fn animate(
                 if first {
                     // The fireball, rolling up into a mushroom of smoke: a base bursting outward,
                     // a stem behind, and a cap that rises fastest and spreads.
-                    for k in 0..84 {
+                    for k in 0..63 {
                         let out = st.outward();
                         let size = st.range(1.4, 2.2);
                         let (vel, drag, heat, cool, life) = match k % 3 {
@@ -1222,8 +1222,8 @@ fn animate(
                             lift: 0.8,
                             drag,
                             life,
-                            size: [size, size * 3.0],
-                            color: haze(0.1, 0.088, 0.08, 0.9),
+                            size: [size, size * 2.7],
+                            color: haze(0.1, 0.088, 0.08, 0.95),
                             heat,
                             cool,
                             ..SMOKE
@@ -1259,7 +1259,7 @@ fn animate(
                         st.spark(spark);
                     }
                     // Dust racing out along the ground.
-                    for _ in 0..70 {
+                    for _ in 0..48 {
                         let out = st.outward();
                         let size = st.range(0.9, 1.6);
                         let spark = Spark {
@@ -1568,7 +1568,7 @@ fn animate(
         }
         let ground = snap.terrain.height_at(x, z).max(snap.params.water_level);
         let owed = st.swirl_owed.entry(seed).or_insert(0.0);
-        *owed += 210.0 * s * dt;
+        *owed += 160.0 * s * dt;
         let n = owed.floor();
         *owed -= n;
         for _ in 0..n as usize {
