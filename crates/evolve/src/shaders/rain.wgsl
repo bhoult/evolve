@@ -68,15 +68,18 @@ fn vertex(v: Vertex) -> VertexOutput {
         if (far || since > SPLASH) {
             return hidden();
         }
-        // Back along its way to where it struck.
+        // Back along its way to where it struck. On the sea the water draws its own rings.
         let hit = p.xz - vel.xz * since;
-        let foot = vec3<f32>(hit.x, max(terrain_height(hit), env.world.x) + 0.01, hit.y);
+        let foot = vec3<f32>(hit.x, terrain_height(hit) + 0.01, hit.y);
+        if (foot.y < env.world.x) {
+            return hidden();
+        }
         let to_cam = cam - foot;
         let d = length(to_cam);
         let u = since / SPLASH;
         let size = (0.035 + 0.06 * u) * (0.7 + 0.6 * fract(pick * 97.0));
         let across = normalize(vec3<f32>(to_cam.z, 0.0, -to_cam.x) + vec3<f32>(1e-5, 0.0, 0.0));
-        let tall = normalize(cross(to_cam, across)) * -1.0;
+        let tall = normalize(cross(to_cam, across));
         let world = foot + across * sign(v.uv.x) * size + tall * sign(tall.y) * (1.0 - v.uv.y) * size;
         var out: VertexOutput;
         out.clip = view.clip_from_world * vec4<f32>(world + to_cam / max(d, 1e-3) * 0.05, 1.0);
