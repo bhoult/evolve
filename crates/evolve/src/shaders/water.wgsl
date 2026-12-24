@@ -424,6 +424,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let here = clamp(in.world.xz, vec2<f32>(-half), vec2<f32>(half));
         let ground = terrain_height(here);
         over = env.world.x + in.lift - ground;
+        // Higher than any wave runs up (see `surf`).
+        if (over < -0.3 - 0.53 * sea) {
+            return vec4<f32>(0.0);
+        }
         // The lie of the land, over a stride: from one grid point to the next it's all corners.
         let e = max(env.world.y / max(env.world.z - 1.0, 1.0), 0.8);
         let lo = max(here - e, vec2<f32>(-half));
