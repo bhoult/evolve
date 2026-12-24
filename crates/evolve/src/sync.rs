@@ -417,12 +417,13 @@ fn sync_creatures(
             return false;
         }
         if let Some(m) = hides.get_mut(&d.material) {
-            // Grey within the first third, transparent by the end.
+            // Grey within the first third, and solid until near the end: a half-transparent body
+            // shows its insides.
             let [r, g, b] = d.color;
             let grey = 0.5 * (0.3 * r + 0.59 * g + 0.11 * b);
             let k = (3.0 * t).min(1.0);
             let mix = |c: f32| c + (grey - c) * k;
-            m.base_color = Color::srgba(mix(r), mix(g), mix(b), 1.0 - t);
+            m.base_color = Color::srgba(mix(r), mix(g), mix(b), ((1.0 - t) / 0.35).min(1.0));
         }
         true
     });

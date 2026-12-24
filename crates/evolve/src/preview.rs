@@ -284,7 +284,7 @@ fn rebuild_preview(
     if let Some(cam) = pv.camera
         && let Ok(mut tf) = camera.get_mut(cam)
     {
-        let target = ORIGIN + lift * 0.6;
+        let target = ORIGIN + lift * 0.9;
         *tf = Transform::from_translation(target + Vec3::new(0.0, d * 0.45, d)).looking_at(target, Vec3::Y);
     }
     for mut tf in &mut floor {

@@ -69,7 +69,7 @@ fn spots3(p: vec3<f32>, soft: f32) -> f32 {
         let h = hash3(cell);
         let h4 = fract(h * vec4<f32>(1.0, 16.0, 256.0, 4096.0));
         let middle = vec3<f32>(cell) + 0.5 + (h4.xyz - 0.5) * 0.6;
-        let r = 0.28 + 0.15 * h4.w;
+        let r = 0.26 + 0.19 * h4.w;
         m = max(m, 1.0 - smoothstep(r - 0.05 - soft, r + 0.03 + soft, distance(p, middle)));
     }
     return m;
@@ -142,26 +142,27 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     var spots = 0.0;
     if pattern.y > 0.0 {
-        let cells = fine * 0.8;
+        let cells = fine * 0.65;
         let blur = texel * cells;
         spots = mix(0.24, spots3(turned * cells + pattern.w, blur * 0.5), 1.0 - smoothstep(0.3, 0.8, blur));
     }
     let small = max(stripes * pattern.x, spots * pattern.y);
-    let marks = (1.0 - (1.0 - 0.85 * small) * (1.0 - 0.4 * broad)) * bold;
+    let marks = (1.0 - (1.0 - 0.95 * small) * (1.0 - 0.65 * broad)) * bold;
 
     // Body parts of the trunk know up from down; limbs swing about and don't.
     let belly = (1.0 - limb) * (1.0 - smoothstep(-0.38, 0.05, local.y));
     let back = (1.0 - limb) * smoothstep(0.1, 0.5, local.y);
-    let tip = limb * smoothstep(0.4, 1.0, along);
+    let tip = limb * smoothstep(0.3, 0.8, along);
 
     var c = pbr.material.base_color.rgb;
     let own = c;
-    // The markings are the body's own colour, deeper: darker and richer rather than greyer.
+    // The markings are the body's own colour, deeper: darker and richer rather than greyer. Much
+    // darker than they end up, as sunlight and tone mapping bring the two close together.
     let peak = max(max(own.r, own.g), max(own.b, 0.02));
-    let deep = mix(own, own * own / peak, 0.65) * 0.34;
+    let deep = mix(own, own * own / peak, 0.65) * 0.08;
     c = mix(c, deep, marks * (1.0 - belly) * (1.0 - 0.5 * tip));
-    c = mix(c, deep, 0.35 * back * bold);
-    c = mix(c, deep, 0.8 * tip * mix(0.6, 1.0, bold));
+    c = mix(c, deep, 0.45 * back * bold);
+    c = mix(c, deep, 0.88 * tip * mix(0.55, 1.0, bold));
     let light = dot(own, vec3<f32>(0.3, 0.59, 0.11));
     // Paler in proportion to the body, so a dark one (starving, coloured by energy) stays dark.
     c = mix(c, mix(own, vec3<f32>(1.0, 0.94, 0.82) * min(1.6 * light, 0.9), 0.6), belly * 0.85);
@@ -169,14 +170,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Wounds: raw patches that spread as its health goes, and the colour drains from the rest.
     if hurt > 0.0 {
-        let scale = 7.0;
-        let sore = noise3(turned.zxy * vec3<f32>(scale, scale * 2.2, scale) + pattern.w * 2.3);
-        let level = 0.86 - 0.42 * hurt;
-        let seen = 1.0 - smoothstep(0.25, 0.8, texel * scale * 2.2);
-        let raw = mix(0.35 * hurt, smoothstep(level - 0.02, level + 0.05, sore), seen);
-        let rim = seen * smoothstep(level - 0.1, level, sore);
-        c = mix(c, vec3<f32>(dot(c, vec3<f32>(0.3, 0.59, 0.11))) * 0.85, 0.35 * hurt * bold);
-        c = mix(c * (1.0 - 0.45 * rim), vec3<f32>(0.24, 0.012, 0.01), raw * 0.9);
+        let scale = 9.0;
+        // Longer one way than the other, like gashes.
+        let sore = noise3(turned.zxy * vec3<f32>(0.6, 1.9, 1.3) * scale + pattern.w * 2.3);
+        let level = 0.9 - 0.24 * hurt;
+        let seen = 1.0 - smoothstep(0.25, 0.8, texel * scale * 1.9);
+        let raw = mix(0.2 * hurt, smoothstep(level - 0.02, level + 0.06, sore), seen);
+        let bruise = seen * smoothstep(level - 0.14, level, sore);
+        c = mix(c, vec3<f32>(dot(c, vec3<f32>(0.3, 0.59, 0.11))) * 0.8, 0.45 * hurt * bold);
+        c = mix(c * (1.0 - 0.55 * bruise), vec3<f32>(0.13, 0.006, 0.006), raw * 0.95);
     }
 
     // Wet skin is darker and shines.
