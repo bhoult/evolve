@@ -241,17 +241,7 @@ fn update_terrain(
         return;
     }
     let state = &mut *state;
-    // A finished scan: mark the chunks that changed, and queue the water and heights that did.
-    if let Some((newer, rx)) = &state.scan {
-        match rx.lock().map_or(Err(TryRecvError::Disconnected), |rx| rx.try_recv()) {
-            Ok(scan) => {
-                let newer = newer.clone();
-                state.apply(newer, scan);
-            }
-            Err(TryRecvError::Disconnected) => state.scan = None,
-            Err(TryRecvError::Empty) => {}
-        }
-    }
+    state.finish_scan();
     let now = time.elapsed_secs_f64();
     let news = !state.built_from.as_ref().is_some_and(|b| Arc::ptr_eq(b, t));
     if state.new_world(t, snap.0.world_epoch) {
@@ -318,9 +308,22 @@ impl TerrainState {
         self.scan = Some((t.clone(), Mutex::new(rx)));
     }
 
-    /// Marks the chunks a scan found changed and queues what it found to send; the chunks now
-    /// stand for `newer`.
-    fn apply(&mut self, newer: Arc<Terrain>, scan: Scan) {
+    /// Takes in what a scan found, once it's done: marks the chunks that changed, and queues the
+    /// water and heights that did. The chunks now stand for the newer copy.
+    fn finish_scan(&mut self) {
+        let Some((newer, rx)) = &self.scan else {
+            return;
+        };
+        let scan = match rx.lock().map_or(Err(TryRecvError::Disconnected), |rx| rx.try_recv()) {
+            Ok(scan) => scan,
+            Err(TryRecvError::Empty) => return,
+            // It panicked (which is on stderr), and took the older copy with it: start over.
+            Err(TryRecvError::Disconnected) => {
+                self.scan = None;
+                return;
+            }
+        };
+        self.built_from = Some(newer.clone());
         for (c, &(ground, lake)) in self.chunks.iter_mut().zip(&scan.chunks) {
             c.stale |= ground;
             c.lake_stale |= lake;
@@ -332,7 +335,6 @@ impl TerrainState {
         });
         self.surface_uploads.queue(scan.surface);
         self.height_uploads.queue(scan.heights);
-        self.built_from = Some(newer);
         self.scan = None;
     }
 
@@ -942,6 +944,29 @@ mod tests {
         layout(t.res).iter().map(|c| c.at).collect()
     }
 
+    /// The two buffers as writing them whole would leave them.
+    fn whole(t: &Terrain) -> [Vec<u32>; 2] {
+        [(0..t.res * t.res).map(|k| pack_surface(t, k)).collect(), t.heights.iter().map(|h| h.to_bits()).collect()]
+    }
+
+    /// A frame's share of what waits, written to buffers that stand in for the GPU's.
+    fn send(up: [&mut Uploads; 2], gpu: &mut [Vec<u32>; 2], share: usize) {
+        for (up, buffer) in up.into_iter().zip(gpu) {
+            up.send(share, |at, b| bytemuck::cast_slice_mut::<u32, u8>(buffer)[at as usize..at as usize + b.len()].copy_from_slice(b));
+        }
+    }
+
+    /// No point of the buffers is a visible step from the terrain.
+    fn assert_current([surface, heights]: &[Vec<u32>; 2], t: &Terrain) {
+        for at in 0..t.res * t.res {
+            let [w, m] = [surface[at] as u16, (surface[at] >> 16) as u16].map(|b| half::f16::from_bits(b).to_f32());
+            assert!((w - t.water[at]).abs() < 1.0 / 400.0 + 1e-3, "water at {at}: {w}, really {}", t.water[at]);
+            assert!((m - t.moisture[at]).abs() < 1.0 / 64.0 + 1e-3, "wetness at {at}: {m}, really {}", t.moisture[at]);
+            let h = f32::from_bits(heights[at]);
+            assert!((h - t.heights[at]).abs() < 2.0 / HEIGHT_STEPS, "height at {at}: {h}, really {}", t.heights[at]);
+        }
+    }
+
     /// The buffers sent piece by piece, second after second, are never a visible step from what
     /// writing them whole would leave, and a layer that has just appeared is sent whole.
     #[test]
@@ -949,31 +974,55 @@ mod tests {
         let mut t = terrain(600, 220.0);
         t.water = Vec::new().into();
         let squares = squares(&t);
-        let whole = |t: &Terrain| (0..t.res * t.res).map(|k| pack_surface(t, k)).collect::<Vec<u32>>();
-        let (mut surface, mut heights) = (whole(&t), t.heights.iter().map(|h| h.to_bits()).collect::<Vec<u32>>());
-        let unpack = |v: u32| [v as u16, (v >> 16) as u16].map(|b| half::f16::from_bits(b).to_f32());
+        let mut gpu = whole(&t);
         for k in 0..30 {
             let next = a_second_later(&t, k);
             let found = scan(&t, &next, &squares);
-            for (buffer, pieces) in [(&mut surface, found.surface), (&mut heights, found.heights)] {
-                let mut up = Uploads::default();
-                up.queue(pieces);
-                while !up.is_empty() {
-                    up.send(100_000, |at, b| bytemuck::cast_slice_mut::<u32, u8>(buffer)[at as usize..at as usize + b.len()].copy_from_slice(b));
-                }
+            let (mut surface, mut heights) = (Uploads::default(), Uploads::default());
+            surface.queue(found.surface);
+            heights.queue(found.heights);
+            while !(surface.is_empty() && heights.is_empty()) {
+                send([&mut surface, &mut heights], &mut gpu, 100_000);
             }
             t = next;
             if k == 0 {
-                assert!(surface == whole(&t), "a new layer is sent whole");
+                assert!(gpu[0] == whole(&t)[0], "a new layer is sent whole");
             }
-            for at in 0..t.res * t.res {
-                let [w, m] = unpack(surface[at]);
-                assert!((w - t.water[at]).abs() < 1.0 / 400.0 + 1e-3, "water at {at}: {w}, really {}", t.water[at]);
-                assert!((m - t.moisture[at]).abs() < 1.0 / 64.0 + 1e-3, "wetness at {at}: {m}, really {}", t.moisture[at]);
-                let h = f32::from_bits(heights[at]);
-                assert!((h - t.heights[at]).abs() < 2.0 / HEIGHT_STEPS, "height at {at}: {h}, really {}", t.heights[at]);
-            }
+            assert_current(&gpu, &t);
         }
+    }
+
+    /// Copies of the ground that come faster than they can be compared and sent: some are passed
+    /// over, and what changed in them isn't lost.
+    #[test]
+    fn copies_passed_over_lose_nothing() {
+        let mut first = terrain(600, 220.0);
+        first.ensure_layers();
+        let mut latest = Arc::new(first);
+        let mut gpu = whole(&latest);
+        let mut state = TerrainState { chunks: layout(latest.res), built_from: Some(latest.clone()), ..default() };
+        let (mut copies, mut scans, mut frame) = (0, 0, 0);
+        loop {
+            if copies < 25 && frame % 2 == 0 {
+                latest = Arc::new(a_second_later(&latest, copies));
+                copies += 1;
+            }
+            state.finish_scan();
+            let current = state.built_from.as_ref().is_some_and(|b| Arc::ptr_eq(b, &latest));
+            if current && state.sent() && copies == 25 {
+                break;
+            }
+            if !current && state.scan.is_none() && state.sent() {
+                state.look_for_changes(&latest);
+                scans += 1;
+            }
+            send([&mut state.surface_uploads, &mut state.height_uploads], &mut gpu, 50_000);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            frame += 1;
+            assert!(frame < 60_000, "never caught up");
+        }
+        assert!(scans > 1 && scans < copies, "{scans} comparisons of {copies} copies");
+        assert_current(&gpu, &latest);
     }
 
     /// A scan marks the chunks whose ground or lakes visibly changed, neighbours that share the

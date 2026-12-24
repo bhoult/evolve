@@ -70,7 +70,7 @@ pub struct Shown(pub bool);
 #[derive(Resource)]
 pub struct Interp {
     pub prev: Arc<Snapshot>,
-    pub prev_index: bevy::platform::collections::HashMap<u64, usize>,
+    pub prev_index: std::collections::HashMap<u64, usize>,
     pub arrived: f64,
     pub interval: f64,
 }
