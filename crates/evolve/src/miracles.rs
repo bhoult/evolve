@@ -300,10 +300,10 @@ struct Miracles {
     /// The tsunami's wall of water (shaped once; moved, turned and scaled to the wave each frame).
     wave: Option<Entity>,
     wave_look: (Handle<Mesh>, Handle<MiracleMaterial>),
-    /// The totems standing: where, what kind, and their pole, head and light.
-    totems: Vec<(Vec3, TotemKind, [Entity; 3])>,
-    /// Pole, then a head for each kind (love, war, fear).
-    totem_look: (Handle<Mesh>, Handle<Mesh>, Handle<StandardMaterial>, [Handle<StandardMaterial>; 3]),
+    /// The totems standing: where, what kind, their pole, head and light, and when they came up.
+    totems: Vec<(Vec3, TotemKind, [Entity; 3], f32)>,
+    /// Pole and its paint, then a head and its glow for each kind (love, war, fear).
+    totem_look: (Handle<Mesh>, Handle<StandardMaterial>, [(Handle<Mesh>, Handle<StandardMaterial>); 3]),
 }
 
 /// A totem's glow: love pink, war red, fear violet.
@@ -346,7 +346,7 @@ impl Miracles {
                 commands.entity(e).despawn();
             }
         }
-        for (_, _, ents) in self.totems.drain(..) {
+        for (_, _, ents, _) in self.totems.drain(..) {
             for e in ents {
                 commands.entity(e).despawn();
             }
@@ -487,6 +487,107 @@ fn chunk_mesh() -> Mesh {
     mesh
 }
 
+/// How tall a totem's pole is, and where the middle of its head is, m.
+const POLE: f32 = 4.0;
+const HEAD: f32 = 4.65;
+
+/// Seconds a totem takes to rise out of the ground.
+const RAISE: f32 = 1.1;
+
+/// How far a totem still has to rise, m.
+fn sunk(age: f32) -> f32 {
+    let left = 1.0 - (age / RAISE).clamp(0.0, 1.0);
+    (HEAD + 0.8) * left * left
+}
+
+/// A totem's pole, its foot at 0 (and some more below, for slopes): three faces carved one above
+/// the other, looking both ways, their brows, eyes and mouths painted.
+fn totem_pole() -> Mesh {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    const AROUND: u32 = 40;
+    const ROWS: u32 = 96;
+    let bump = |x: f32, at: f32, wide: f32| (-((x - at) / wide).powi(2)).exp();
+    let (mut at, mut colors, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    for r in 0..=ROWS {
+        let y = -0.8 + (POLE + 0.8) * r as f32 / ROWS as f32;
+        let tier = (y * 3.0 / POLE).clamp(0.0, 2.999);
+        let v = if y < 0.0 { 0.0 } else { tier.fract() };
+        let paint = [Vec3::new(0.42, 0.09, 0.04), Vec3::new(0.05, 0.22, 0.24), Vec3::new(0.5, 0.29, 0.05)][tier as usize];
+        for i in 0..=AROUND {
+            let a = i as f32 / AROUND as f32 * TAU;
+            // How far round from the middle of the nearer face.
+            let f = (a + FRAC_PI_2).rem_euclid(PI) - FRAC_PI_2;
+            let side = f.abs();
+            let brow = bump(v, 0.8, 0.07) * bump(side, 0.35, 0.55);
+            let nose = bump(side, 0.0, 0.2) * bump(v, 0.52, 0.14);
+            let eye = bump(side, 0.52, 0.2) * bump(v, 0.64, 0.075);
+            let mouth = bump(side, 0.0, 0.6) * bump(v, 0.24, 0.06);
+            let groove = bump(v, 0.0, 0.035) + bump(v, 1.0, 0.035);
+            let wide = 0.36 - 0.02 * y + 0.12 * brow + 0.15 * nose - 0.05 * eye - 0.09 * mouth - 0.07 * groove;
+            at.push([a.sin() * wide, y, a.cos() * wide]);
+            let grain = 0.85 + 0.15 * (a * 9.0 + (y * 2.0).sin()).sin();
+            let mut c = Vec3::new(0.2, 0.115, 0.06) * grain;
+            c = c.lerp(paint, (brow * 1.6).min(1.0) * 0.9);
+            c = c.lerp(Vec3::new(0.62, 0.56, 0.44), ((eye - 0.35) * 4.0).clamp(0.0, 1.0));
+            c = c.lerp(Vec3::splat(0.012), ((eye - 0.86) * 12.0).clamp(0.0, 1.0));
+            c = c.lerp(Vec3::new(0.05, 0.012, 0.01), ((mouth - 0.4) * 4.0).clamp(0.0, 1.0));
+            c *= 1.0 - 0.6 * groove.min(1.0);
+            colors.push(c.extend(1.0).to_array());
+            if r < ROWS && i < AROUND {
+                let k = r * (AROUND + 1) + i;
+                let up = k + AROUND + 1;
+                indices.extend_from_slice(&[k, k + 1, up, k + 1, up + 1, up]);
+            }
+        }
+    }
+    // A lid on top.
+    let rim = ROWS * (AROUND + 1);
+    let mid = at.len() as u32;
+    at.push([0.0, POLE, 0.0]);
+    colors.push([0.2, 0.115, 0.06, 1.0]);
+    for i in 0..AROUND {
+        indices.extend_from_slice(&[rim + i, rim + i + 1, mid]);
+    }
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, at);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh.compute_smooth_normals();
+    mesh
+}
+
+/// What a totem bears on top, told apart by shape as well as color: a heart, a spiked ball, or a
+/// crooked wisp.
+fn totem_head(kind: TotemKind) -> Mesh {
+    let mut mesh = Sphere::new(1.0).mesh().ico(12).expect("a small icosphere");
+    let gold = 1.618_034;
+    if let Some(VertexAttributeValues::Float32x3(at)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+        for p in at.iter_mut() {
+            let v = Vec3::from_array(*p);
+            let out = match kind {
+                TotemKind::Love => Vec3::new(v.x * 0.62, (v.y + 0.75 * v.x.abs().powf(0.67) - 0.2) * 0.55, v.z * 0.34),
+                TotemKind::War => {
+                    // A spike toward each corner of an icosahedron.
+                    let q = v.abs();
+                    let near = [Vec3::new(0.0, 1.0, gold), Vec3::new(1.0, gold, 0.0), Vec3::new(gold, 0.0, 1.0)]
+                        .map(|c| q.dot(c.normalize()))
+                        .into_iter()
+                        .fold(0.0, f32::max);
+                    v * (0.36 + 0.5 * near.powi(40))
+                }
+                TotemKind::Fear => {
+                    let up = v.y.max(0.0);
+                    let thin = 1.0 - 0.85 * up * up;
+                    Vec3::new(v.x * thin * 0.45 + 0.22 * (up * 4.5).sin() * up, v.y * 0.45 + up * up * 0.55, v.z * thin * 0.45)
+                }
+            };
+            *p = out.to_array();
+        }
+    }
+    mesh.compute_smooth_normals();
+    mesh
+}
+
 /// Soft noise that tiles: a few layers of smoothed random dots, stretched to use the whole range.
 fn noise_image() -> Image {
     const N: usize = 128;
@@ -558,21 +659,18 @@ fn setup(
         meshes.add(chunk_mesh()),
         materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 1.0, reflectance: 0.1, ..default() }),
     );
-    let wood = materials.add(StandardMaterial { base_color: Color::srgb(0.28, 0.2, 0.13), perceptual_roughness: 0.9, ..default() });
+    let wood = materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.9, reflectance: 0.2, ..default() });
     let heads = [TotemKind::Love, TotemKind::War, TotemKind::Fear].map(|k| {
         let c = totem_color(k);
-        materials.add(StandardMaterial {
+        let glow = materials.add(StandardMaterial {
             base_color: Color::srgb(c.x * 0.5, c.y * 0.5, c.z * 0.5),
-            emissive: LinearRgba::rgb(c.x * 2.5, c.y * 2.5, c.z * 2.5),
+            // Not so bright that its shape is lost.
+            emissive: LinearRgba::rgb(c.x * 1.1, c.y * 1.1, c.z * 1.1),
             ..default()
-        })
+        });
+        (meshes.add(totem_head(k)), glow)
     });
-    let totem_look = (
-        meshes.add(Cylinder::new(0.22, 1.0)),
-        meshes.add(Sphere::new(0.55).mesh().ico(2).expect("a small icosphere")),
-        wood,
-        heads,
-    );
+    let totem_look = (meshes.add(totem_pole()), wood, heads);
     commands.insert_resource(Miracles {
         wave: None,
         wave_look,
@@ -1153,14 +1251,27 @@ fn animate(
             Kind::Manna => {
                 let e = envelope(age, 0.3, 1.5, m.kind.length());
                 // Golden flakes drifting down over the spot.
-                for _ in 0..emit(m, 0, 130.0 * (1.0 - age / 2.5).max(0.0)) {
-                    let high = st.range(15.0, 30.0);
+                for _ in 0..emit(m, 0, 170.0 * (1.0 - age / 2.5).max(0.0)) {
+                    let high = st.range(8.0, 26.0);
                     let spark = Spark {
                         pos: st.around(at + Vec3::Y * high, s),
                         vel: Vec3::new(st.range(-0.6, 0.6), -st.range(3.0, 6.0), st.range(-0.6, 0.6)),
                         life: st.range(3.0, 5.0),
-                        size: [0.11, 0.07],
-                        color: embers([4.0, 3.2, 1.6], [3.0, 2.2, 0.9]),
+                        size: [0.17, 0.1],
+                        color: embers([5.0, 3.6, 1.3], [3.6, 2.3, 0.7]),
+                        trail: 0.03,
+                        ..LIGHT
+                    };
+                    st.spark(spark);
+                }
+                // And glints rising where the food has come up.
+                for _ in 0..emit(m, 1, 60.0 * e) {
+                    let spark = Spark {
+                        pos: st.around(at + Vec3::Y * 0.2, s),
+                        vel: Vec3::Y * st.range(0.4, 1.4),
+                        life: st.range(0.6, 1.4),
+                        size: [0.13, 0.03],
+                        color: embers([5.0, 3.8, 1.5], [3.0, 2.0, 0.6]),
                         ..LIGHT
                     };
                     st.spark(spark);
@@ -1376,50 +1487,74 @@ fn animate(
     // round its head and its reach marked faintly on the ground. (Matched by where they stand,
     // so one stays put while the ground under it is raised or lowered.)
     let flat = |a: Vec3, b: Vec3| (a.x - b.x).hypot(a.z - b.z) < 0.5;
-    st.totems.retain_mut(|(pos, kind, ents)| {
+    let mut stirred: Vec<(Vec3, usize)> = Vec::new();
+    st.totems.retain_mut(|(pos, kind, ents, born)| {
         let Some(&(p, _)) = snap.totems.iter().find(|&&(p, k)| k == *kind && flat(Vec3::from_array(p), *pos)) else {
             for &e in ents.iter() {
                 commands.entity(e).despawn();
             }
+            // It goes in a cloud of dust.
+            stirred.extend((0..5).map(|k| (*pos + Vec3::Y * k as f32, 5)));
             return false;
         };
-        let rise = p[1] - pos.y;
-        if rise.abs() > 0.01 {
-            pos.y = p[1];
-            for &e in &ents[..2] {
-                if let Ok(mut tf) = chunks.get_mut(e) {
-                    tf.translation.y += rise;
-                }
-            }
-            if let Ok((_, mut tf)) = lights.get_mut(ents[2]) {
-                tf.translation.y += rise;
-            }
+        pos.y = p[1];
+        let age = now - *born;
+        let foot = *pos - Vec3::Y * sunk(age);
+        if age < RAISE {
+            stirred.push((*pos, (40.0 * dt).ceil() as usize));
+        }
+        if let Ok(mut tf) = chunks.get_mut(ents[0]) {
+            tf.translation = foot;
+        }
+        if let Ok(mut tf) = chunks.get_mut(ents[1]) {
+            // Turning slowly, so its shape shows from every side.
+            *tf = Transform::from_translation(foot + Vec3::Y * HEAD).with_rotation(Quat::from_rotation_y(now * 0.7));
+        }
+        if let Ok((_, mut tf)) = lights.get_mut(ents[2]) {
+            tf.translation = foot + Vec3::Y * (HEAD + 0.2);
         }
         true
     });
+    for (at, n) in stirred {
+        for _ in 0..n {
+            let out = st.outward();
+            let size = st.range(0.4, 0.7);
+            let spark = Spark {
+                pos: at + out * 0.4,
+                vel: out * st.range(0.5, 2.0) + Vec3::Y * st.range(0.2, 1.0),
+                life: st.range(1.0, 2.0),
+                size: [size, size * 2.4],
+                color: dust(0.6),
+                ..SMOKE
+            };
+            st.spark(spark);
+        }
+    }
     for &(p, kind) in &snap.totems {
         let pos = Vec3::from_array(p);
-        if st.totems.iter().any(|&(q, k, _)| k == kind && flat(q, pos)) {
+        if st.totems.iter().any(|&(q, k, _, _)| k == kind && flat(q, pos)) {
             continue;
         }
-        let (pole, head, wood, heads) = st.totem_look.clone();
+        let (pole, wood, heads) = st.totem_look.clone();
+        let (head, glow) = heads[kind as usize].clone();
         let c = totem_color(kind);
+        let foot = pos - Vec3::Y * sunk(0.0);
         let ents = [
-            commands.spawn((Mesh3d(pole), MeshMaterial3d(wood), Transform::from_translation(pos + Vec3::Y * 2.0).with_scale(Vec3::new(1.0, 4.0, 1.0)))).id(),
-            commands.spawn((Mesh3d(head), MeshMaterial3d(heads[kind as usize].clone()), Transform::from_translation(pos + Vec3::Y * 4.4))).id(),
+            commands.spawn((Mesh3d(pole), MeshMaterial3d(wood), Transform::from_translation(foot))).id(),
+            commands.spawn((Mesh3d(head), MeshMaterial3d(glow), Transform::from_translation(foot + Vec3::Y * HEAD))).id(),
             commands
                 .spawn((
                     PointLight { color: Color::srgb(c.x, c.y, c.z), intensity: 250_000.0, range: 25.0, shadows_enabled: false, ..default() },
-                    Transform::from_translation(pos + Vec3::Y * 4.6),
+                    Transform::from_translation(foot + Vec3::Y * (HEAD + 0.2)),
                 ))
                 .id(),
         ];
-        st.totems.push((pos, kind, ents));
+        st.totems.push((pos, kind, ents, now));
     }
-    let totems: Vec<(Vec3, TotemKind)> = st.totems.iter().map(|&(p, k, _)| (p, k)).collect();
+    let totems: Vec<(Vec3, TotemKind)> = st.totems.iter().map(|&(p, k, _, _)| (p, k)).collect();
     for (pos, kind) in totems {
         let c = totem_color(kind);
-        let head = pos + Vec3::Y * 4.4;
+        let head = pos + Vec3::Y * HEAD;
         for _ in 0..st.count(20.0, dt) {
             let a = st.range(0.0, std::f32::consts::TAU);
             let ring = Vec3::new(a.cos(), 0.0, a.sin()) * evolve_sim::acts::TOTEM_REACH;
@@ -1448,8 +1583,9 @@ fn animate(
                         lift: 0.1,
                         drag: 0.6,
                         life,
-                        size: [0.4, 1.2],
-                        color: haze(0.09, 0.03, 0.15, 0.7),
+                        // Thin, or it would hide the head.
+                        size: [0.25, 0.9],
+                        color: haze(0.09, 0.03, 0.15, 0.4),
                         ..SMOKE
                     };
                     st.spark(spark);
@@ -1530,10 +1666,10 @@ fn animate(
     if snap.quaking {
         cam.shake = cam.shake.max(0.35);
     }
-    // Springs bubble where they rise (past a dozen, they share the bubbles, each at random).
+    // Springs gush and froth where they rise (past a dozen, they share the bubbles, each at random).
     let t = &snap.terrain;
     let n = t.springs.len();
-    st.spring_owed += 45.0 * n.min(12) as f32 * dt;
+    st.spring_owed += 110.0 * n.min(12) as f32 * dt;
     let bubbles = st.spring_owed.floor();
     st.spring_owed -= bubbles;
     for _ in 0..bubbles as usize {
@@ -1544,11 +1680,11 @@ fn animate(
         let at = |v: usize| (v as f32 / (t.res - 1) as f32 - 0.5) * t.size;
         let (x, z) = (at(j), at(i));
         let surface = t.height_at(x, z) + t.water_at(x, z);
-        let froth = st.rand() < 0.3;
-        let pos = st.around(Vec3::new(x, surface + 0.05, z), if froth { 1.0 } else { 0.6 });
-        let vel = if froth { Vec3::ZERO } else { Vec3::new(st.range(-0.5, 0.5), st.range(1.5, 3.0), st.range(-0.5, 0.5)) };
-        let life = st.range(0.6, 1.2);
-        let (size, alpha) = if froth { ([0.4, 0.7], 0.55) } else { ([0.18, 0.1], 0.95) };
+        let froth = st.rand() < 0.2;
+        let pos = st.around(Vec3::new(x, surface + 0.05, z), if froth { 0.9 } else { 0.18 });
+        let vel = if froth { Vec3::ZERO } else { st.outward() * st.range(0.1, 1.1) + Vec3::Y * st.range(2.5, 4.8) };
+        let life = if froth { st.range(0.7, 1.3) } else { st.range(0.6, 0.95) };
+        let (size, alpha) = if froth { ([0.2, 0.5], 0.4) } else { ([0.07, 0.05], 0.9) };
         let spark = Spark {
             pos,
             vel,
@@ -1557,6 +1693,7 @@ fn animate(
             life,
             size,
             color: [Vec4::new(0.9, 0.95, 1.0, alpha), Vec4::new(0.85, 0.92, 1.0, 0.0)],
+            trail: if froth { 0.0 } else { 0.05 },
             ..DROP
         };
         st.spark(spark);
@@ -1644,7 +1781,7 @@ fn draw(
 ) {
     let st = &mut *st;
     let (mut tf, mut vis) = ent.into_inner();
-    let empty = st.miracles.is_empty() && st.sparks.is_empty() && st.swirls.is_empty() && st.flights.is_empty();
+    let empty = st.miracles.is_empty() && st.totems.is_empty() && st.sparks.is_empty() && st.swirls.is_empty() && st.flights.is_empty();
     let want = if empty { Visibility::Hidden } else { Visibility::Inherited };
     if *vis != want {
         *vis = want;
@@ -1670,6 +1807,17 @@ fn draw(
         buf.sprite(Look::Glow, pos, 2.6, 2.6, Vec4::new(10.0, 8.0, 5.5, 1.0), 0.5, 0.0, 0.0, Vec3::ZERO);
         buf.sprite(Look::Glow, pos, 9.0, 9.0, Vec4::new(3.0, 1.5, 0.5, 0.45), 0.5, 0.0, 0.0, Vec3::ZERO);
         fires.push((pos, Vec3::new(3.0, 1.4, 0.5), 6.0));
+    }
+    // Each totem's reach, a line of light over the ground, and the haze of light round its head.
+    for &(pos, kind, _, born) in &st.totems {
+        let c = totem_color(kind);
+        let age = now - born;
+        let grown = 1.0 - (1.0 - (age / 1.6).min(1.0)).powi(3);
+        let wide = (0.0022 * pos.distance(cam_pos)).max(0.28);
+        let beat = 0.34 + 0.1 * (now * 1.6).sin();
+        buf.ring(pos, evolve_sim::acts::TOTEM_REACH * grown, wide, (c * 1.3).extend(beat), 0.0, &ground_at);
+        let head = pos + Vec3::Y * (HEAD - sunk(age));
+        buf.sprite(Look::Glow, head, 1.7, 1.7, (c * 0.9).extend(0.5), 0.5, 0.0, 0.0, Vec3::ZERO);
     }
     for m in &st.miracles {
         let age = now - m.t0;
@@ -1718,7 +1866,14 @@ fn draw(
                 buf.ring(m.at, r.max(m.size), 3.0 + 0.2 * r, Vec4::new(0.55, 0.47, 0.37, 0.75 * a), 1.0, &ground_at);
                 (0.0, 0.0, Vec3::ZERO, 0.0)
             }
-            Kind::Manna => (envelope(age, 0.3, 1.5, m.kind.length()) * 0.4, 0.0, Vec3::new(2.4, 1.9, 0.9), 120.0),
+            Kind::Manna => {
+                let e = envelope(age, 0.3, 1.5, m.kind.length());
+                let (r, a) = spread(1.8, m.size + 3.0);
+                buf.ring(foot + Vec3::Y * m.size, r, 1.4 + 0.2 * r, Vec4::new(2.4, 1.6, 0.5, 0.7 * a), 0.0, &ground_at);
+                // A pool of light over the spot.
+                buf.ring(foot + Vec3::Y * m.size, m.size * 0.55, m.size * 0.8, Vec4::new(1.6, 1.1, 0.4, 0.3 * e), 0.0, &ground_at);
+                (e * 0.85, 0.0, Vec3::new(2.4, 1.7, 0.6), 120.0)
+            }
             // The flash of the impact, a moment wide, and its shock racing out over the ground.
             Kind::Impact => {
                 let flash = (-age / 0.11).exp();
@@ -1727,7 +1882,7 @@ fn draw(
                     buf.sprite(Look::Glow, m.at + Vec3::Y * 2.0, wide, wide, Vec4::new(10.0, 8.0, 5.0, flash), 0.5, 0.0, 0.0, Vec3::ZERO);
                 }
                 let (r, a) = spread(0.8, m.size * 1.7);
-                buf.ring(m.at, r, 2.5 + 0.18 * r, Vec4::new(1.5, 1.15, 0.8, 0.7 * a), 0.35, &ground_at);
+                buf.ring(m.at, r, 2.5 + 0.18 * r, Vec4::new(1.0, 0.8, 0.58, 0.7 * a), 0.7, &ground_at);
                 let burn = ((m.kind.length() - 1.8 - age) / (m.kind.length() - 2.3)).clamp(0.0, 1.0).sqrt();
                 let c = evolve_sim::acts::CRATER * 1.8;
                 buf.sprite(Look::Glow, m.at + Vec3::Y, c, c, Vec4::new(2.2, 0.7, 0.12, 0.45 * burn * flicker(age)), 0.5, 0.0, 0.0, Vec3::ZERO);
@@ -1741,7 +1896,7 @@ fn draw(
         if shaft > 0.0 {
             // Widening and fading on its way up. (Manna's size is the spread of its food; its shaft
             // is narrower.)
-            let w = if m.kind == Kind::Manna { 2.5 } else { m.size * 1.6 + 0.8 };
+            let w = if m.kind == Kind::Manna { 3.2 } else { m.size * 1.6 + 0.8 };
             buf.ribbon(foot, foot + Vec3::Y * height, [w, w * 2.5], 0.011, color.extend(shaft), now * 0.25);
         }
     }
@@ -1801,7 +1956,7 @@ fn draw(
                         // Bright for most of its life, then gone.
                         let c = p.color[0].lerp(p.color[1], u * u);
                         if p.trail > 0.0 {
-                            buf.streak(p.pos, p.vel * p.trail, size, c);
+                            buf.streak(p.look, p.pos, p.vel * p.trail, size, c);
                         } else {
                             buf.sprite(p.look, p.pos, size, size, c, p.seed, u, 0.0, Vec3::ZERO);
                         }
@@ -1883,13 +2038,13 @@ impl Buf {
         self.plane(look, c, self.right * half, self.up * tall, color, seed, u, heat, glow);
     }
 
-    /// A spark drawn out along the way it flies.
-    fn streak(&mut self, c: Vec3, way: Vec3, half: f32, color: Vec4) {
+    /// A spark or a drop drawn out along the way it flies.
+    fn streak(&mut self, look: Look, c: Vec3, way: Vec3, half: f32, color: Vec4) {
         let way = way - self.ahead * way.dot(self.ahead);
         let long = way.length();
         let y = if long > 1e-3 { way / long } else { self.up };
         let x = self.ahead.cross(y);
-        self.plane(Look::Glow, c, x * half, y * (half + long), color, 0.5, 0.0, 0.0, Vec3::ZERO);
+        self.plane(look, c, x * half, y * (half + long), color, 0.5, 0.0, 0.0, Vec3::ZERO);
     }
 
     /// A shaft of light between two points, `wide` (half) at its ends, brightest at the first and

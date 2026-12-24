@@ -150,13 +150,14 @@ first) and the time of day, with a small dial of where the sun or the moon stand
 (the one in hand shows on its button).
 - *Call a storm* brings a storm over the whole island for four minutes: it builds over half a minute
   to a downpour and a gale with lightning, and dies away over the last 45 seconds. The menu then
-  offers to calm it early (the time left also shows beside the menu). Plants grow faster in it, streams swell and lakes
-  fill. A saved world keeps its storm.
+  offers to calm it early (the time left also shows beside the menu). Plants grow faster in it,
+  streams swell and lakes fill. A saved world keeps its storm.
 - *Meteor*: click a spot and a meteor streaks down onto it, roaring, trailing fire and
   smoke. It blasts out a crater 4 m across the bowl, its earth thrown up into a rim (earth is
   conserved, and the crater can't go deeper than `dig_depth`), kills whatever it lands on, hurts
   and throws everything within 16 m (up and away, harder the closer), scatters boulders, and
-  burns the plants nearby. A fireball, a mushroom of smoke, a ring of dust and flying rock follow,
+  burns the plants nearby. A shock ring races out over the ground, a fireball rolls up and cools
+  into a mushroom of smoke, dust billows out along the ground and rocks fly, trailing smoke,
   the view jolts, and the crater burns for a while. Creatures thrown by it land unhurt by the
   landing itself: nothing in the world takes fall damage.
 - *Whirlwind*: click a spot and a whirlwind touches down there. It spins up in place over
@@ -176,40 +177,46 @@ first) and the time of day, with a small dial of where the sun or the moon stand
   a second into the first hollow in its way and fills it (about 0.35 m³ a second, a pond within
   minutes); only when that is full does it spill over the rim and run on, into the next hollow
   or down to the sea, wearing a channel wherever it runs.
-  Click a spring to stop it. Springs bubble and froth where they rise, and saves keep them.
+  Click a spring to stop it. Springs gush and froth where they rise, and saves keep them.
 - *Earthquake*: click a spot and the land splits across your view through it: a jagged crack of
   raw earth up to 3 m deep opens, the ground on one side heaves up nearly a meter, dust bursts
   from it, and for six seconds everything within 70 m shakes (and so does the view).
-- *Land from the sky*: click a spot and a clod of earth topped with grass tumbles down onto it,
-  trailing dust. A hill 9 m across rises where it lands, standing out of the sea if it fell into
-  it, so it adds to the island. It crushes what it lands on and throws what's near.
-- *Manna*: click a spot and food falls from heaven: sixteen full-grown plants in a ring 6 m
-  across, under a soft shaft of golden light and drifting golden flakes, to a choir.
+- *Land from the sky*: click a spot and a ragged clod of earth topped with grass tumbles down onto
+  it, trailing dust, and more dust races out from under it. A hill 9 m across rises where it lands,
+  standing out of the sea if it fell into it, so it adds to the island. It crushes what it lands on
+  and throws what's near.
+- *Manna*: click a spot and food falls from heaven: sixteen full-grown plants
+  scattered over a circle 12 m across, under a soft shaft of golden light, with golden flakes
+  drifting down and a ring of light opening over the ground, to a choir.
 - *Tsunami*: click a shore and a great wave rolls in from the open sea beyond it, toward the
   island's middle, at 12 m/s: about 7 m high at sea, it builds over the first seconds and is spent
   by the end of its 24. Its water stands up to the crest's height over the ground it reaches
   (higher ground stays dry), and in it creatures float and hold their breath, and are carried
   off: water drag is against the wave's own flow, so it sweeps along what it covers. Plants and
-  meat under more than 0.8 m of it are washed away. Drawn as a wall of water with a foaming
-  crest, spray and foam thrown off it wherever it's above ground, to a deep roar.
+  meat under more than 0.8 m of it are washed away. Drawn as a wall of water, green where the light
+  comes through its top, with a foaming crest and lacy foam on the flood behind it, spray and foam
+  thrown off it wherever it's above ground, to a deep roar.
 - *Totem*: pick love, war or fear beside the tools, then click to raise one (click a totem to take
   it down). It sways every creature within 16 m (fully over the inner half), overriding its own
   leanings:
-  - *Love*: the mating drive fills, the wait between matings shrinks to a second or two, the urge to mate
-    is turned on, and caution about being fed enough is forgotten. Each child still has to be
+  - *Love*: the mating drive fills, the wait between matings shrinks to a second or two, the urge to
+    mate is turned on, and caution about being fed enough is forgotten. Each child still has to be
     paid for, so love can't make energy from nothing.
   - *War*: the urge to bite is turned on, and each is drawn toward the nearest other creature.
   - *Fear*: it hurts and it feels bad, creatures sense where it stands, and every step away from
     it is a relief (a reward, so they learn to run). It doesn't move them: whether they get away
     is up to their own legs.
-  - Totems are carved poles with a glowing head (pink, red or violet), what they stir drifting
-    round it, and their reach marked by a faint ring on the ground. Saves keep them.
+  - Totems are carved and painted poles that rise out of the ground, with a glowing head (a pink
+    heart, a red spiked ball or a violet wisp) and what they stir drifting round it; a ring of
+    light on the ground marks their reach. Saves keep them.
 
 **Miracles.** When the hand of god (you) touches a creature, it shows.
 - *Feed* is a blessing: a shaft of golden light comes down from the sky onto the creature, which
-  glows in it while golden motes rise around it and fall down the shaft, to a choir's chord.
-- *Kill* is a smite: lightning out of a clear sky strikes it (the flash and the thunder of a strike
-  that close), sparks fly, and fire burns where it fell, shedding embers, for a few seconds.
+  glows in it while golden motes rise around it and fall down the shaft, to a choir's chord. A
+  ring of light opens over the ground from it.
+- *Kill* is a smite: lightning out of a clear sky strikes it, a branching bolt that flickers (with the
+  flash and the thunder of a strike that close), sparks fly, and fire burns where it fell, shedding
+  embers and smoke, for a few seconds.
 - *Remove* takes it up: a white shaft, and a rush of light rising away with it.
 - *Blessing of heaven* (the creature inspector, on and off): the creature glows gold and can't
   die (hunger, wounds, drowning, thirst and age leave it at half its energy and health instead;
@@ -220,8 +227,8 @@ first) and the time of day, with a small dial of where the sun or the moon stand
   colors through the night's cool grading. With the lightning checkbox off (in Graphics), a smite
   still strikes but doesn't flash the whole sky.
 - `--miracle KIND:N` (with `--select-first` and `--screenshot`) works one on or near the selected
-  creature N frames before the screenshot: bless, smite, take, meteor, whirl, quake, land,
-  spring, manna, love, war, fear or tsunami.
+  creature (the one nearest the middle of the view if none is) N frames before the screenshot:
+  bless, smite, take, meteor, whirl, quake, land, spring, manna, love, war, fear or tsunami.
 
 **Leaders** (in the right panel) names who's ahead right now: top score, oldest, most evolved,
 biggest brain, fastest, farthest travelled, biggest eater, most children, best hunter, heaviest
