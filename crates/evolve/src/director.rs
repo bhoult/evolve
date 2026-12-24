@@ -33,7 +33,9 @@ pub struct DirectorPlugin;
 impl Plugin for DirectorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Director>()
-            .add_systems(Startup, |args: Res<Args>, mut d: ResMut<Director>| d.active = args.director)
+            .add_systems(Startup, |args: Res<Args>, mut d: ResMut<Director>| {
+                (d.active, d.cut) = (args.director, args.director)
+            })
             .add_systems(PreUpdate, direct.after(crate::refresh_snapshot).after(InputSystems));
     }
 }
@@ -169,6 +171,9 @@ pub struct Director {
     /// Smoothed ground speed of each creature, to find steady walkers rather than tumblers.
     speeds: HashMap<u64, f32>,
     since_vista: u32,
+    /// The next shot starts at once, without gliding there: the world is new, and wherever the
+    /// camera was means nothing in it.
+    cut: bool,
     rng: u64,
 }
 
@@ -453,17 +458,6 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
     // Longer for a long way, a big turn, or a great change of distance, so none of them whips by.
     let zoom = (distance * closer / cam.distance.max(0.1)).ln().abs();
     let glide = (1.5 + jump / 80.0 + 0.45 * (yaw - from.2).abs() + 0.25 * zoom).min(4.5) as f64;
-    // The shot itself starts once the camera is there, and so does its caption, which would
-    // otherwise name what isn't in the picture yet. A long shot keeps its caption only for a
-    // while, then has a clean screen.
-    let length = shot_length(d, c.kind);
-    let there = now + CAPTION_AT * glide;
-    d.caption = Some(Caption {
-        title: c.title,
-        detail: c.detail,
-        started: there,
-        until: there + length.min(10.0),
-    });
     let mut shot = Shot {
         kind: c.kind,
         subject: c.subject,
@@ -477,9 +471,9 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
         from,
         from_rate: (cam.vel, cam.spin),
         glide,
-        length: length + glide,
+        length: 0.0,
         arc: (jump * 0.35).min(120.0),
-        climb: (jump / 50.0).min(1.0) * 0.35,
+        climb: (jump / 50.0).min(1.0) * 0.25,
         focus,
         focus_vel: Vec3::ZERO,
         chase: Chase::default(),
@@ -494,17 +488,44 @@ fn start_shot(d: &mut Director, cam: &OrbitCam, snap: &Snapshot, sky: Sky, c: Ca
         hidden: None,
         lost: None,
     };
-    fly_over(&mut shot, snap);
+    if std::mem::take(&mut d.cut) {
+        cut(&mut shot);
+    } else {
+        fly_over(&mut shot, snap);
+    }
+    // The shot itself starts once the camera is there, and so does its caption, which would
+    // otherwise name what isn't in the picture yet. A long shot keeps its caption only for a
+    // while, then has a clean screen.
+    let length = shot_length(d, c.kind);
+    shot.length = length + shot.glide;
+    let there = now + CAPTION_AT * shot.glide;
+    d.caption = Some(Caption {
+        title: c.title,
+        detail: c.detail,
+        started: there,
+        until: there + length.min(10.0),
+    });
     d.shot = Some(shot);
 }
 
+/// Starts a shot at its own view, without a glide there.
+fn cut(shot: &mut Shot) {
+    shot.from = (shot.focus, shot.spread * shot.closer, shot.yaw, shot.pitch);
+    shot.from_rate = (Vec3::ZERO, 0.0);
+    (shot.glide, shot.arc, shot.climb) = (0.0, 0.0, 0.0);
+}
+
 /// Has a glide go as high over the trees on its way as it needs to: the first of a few arcs that
-/// keeps leaves from filling the picture along it, or the best of them.
+/// keeps leaves from filling the picture along it, or the best of them. The higher it goes the
+/// longer it takes, so the view never tips up and down in a hurry. Deep in a wood, where every
+/// way would go through leaf after leaf, it cuts instead.
 fn fly_over(shot: &mut Shot, snap: &Snapshot) {
     let (climb, arc) = (shot.climb, shot.arc);
-    let mut best = (f32::MAX, climb, arc);
-    for (more_climb, more_arc) in [(0.0, 0.0), (0.25, 4.0), (0.5, 8.0), (0.7, 16.0), (0.8, 30.0)] {
-        (shot.climb, shot.arc) = (climb + more_climb, arc + more_arc);
+    // Never near straight down, where the horizon and all sense of the place is lost.
+    let room = (1.15 - shot.from.3.max(shot.pitch)).max(0.0);
+    let mut best = (f32::MAX, climb.min(room), arc);
+    for (more_climb, more_arc) in HIGHER {
+        (shot.climb, shot.arc) = ((climb + more_climb).min(room), arc + more_arc);
         // A higher flight than it needs is a detour.
         let cost = leaves_on_the_way(shot, snap) + 0.1 * more_climb;
         if cost < best.0 {
@@ -514,8 +535,18 @@ fn fly_over(shot: &mut Shot, snap: &Snapshot) {
             break;
         }
     }
+    if best.0 > THROUGH_LEAVES {
+        return cut(shot);
+    }
     (shot.climb, shot.arc) = (best.1, best.2);
+    shot.glide = shot.glide.max(1.2 + 3.5 * shot.climb as f64).max(1.2 + 0.12 * (shot.arc - arc) as f64);
 }
+
+/// How much steeper it may look down (rad), and how much farther off it may draw (m), to clear
+/// the trees on its way.
+const HIGHER: [(f32, f32); 6] = [(0.0, 0.0), (0.2, 4.0), (0.4, 8.0), (0.6, 14.0), (0.75, 22.0), (0.75, 34.0)];
+/// How full of leaves (see `leaves_on_the_way`) the best way to a shot may be to go there at all.
+const THROUGH_LEAVES: f32 = 0.5;
 
 /// How full of leaves the picture gets on the way to a shot, 0..1: on average, and at its worst.
 fn leaves_on_the_way(shot: &Shot, snap: &Snapshot) -> f32 {
@@ -911,6 +942,7 @@ fn direct(
         d.recent.clear();
         d.shot = None;
         d.caption = None;
+        d.cut = d.active;
     }
     for h in snap.highlights.iter() {
         if h.seq <= d.last_seq {
@@ -1054,7 +1086,7 @@ fn glide(shot: &Shot, held: f64) -> (Vec3, f32, f32, f32) {
     // By ratio, not by meters: things then grow in the picture at an even pace, instead of all
     // at once at the end of a long way in.
     let distance = d0 * (shot.spread * shot.closer / d0).powf(s) + shot.arc * over;
-    let pitch = (p0 + (shot.pitch - p0) * s + shot.climb * over).min(1.5);
+    let pitch = p0 + (shot.pitch - p0) * s + shot.climb * over;
     (f0.lerp(shot.focus, s), distance, y0 + (shot.yaw - y0) * s, pitch)
 }
 
@@ -1304,6 +1336,28 @@ mod tests {
         }
         let end = glide(&shot, 3.0);
         assert!(end.0.length() < 1e-3 && (end.1 - 12.0).abs() < 1e-3 && (end.2 - 2.0).abs() < 1e-5);
+        // Between two near shots in a deep wood, however high it has to go, it doesn't hurry.
+        let mut trees = Vec::new();
+        for i in -10..=10 {
+            for j in -10..=10 {
+                trees.push(tree(trees.len() as u64, i as f32 * 4.0, j as f32 * 4.0, 14.0));
+            }
+        }
+        for snap in [world(Vec::new()), world(trees)] {
+            for (from, pitch) in [(0.3, 0.3), (0.9, 0.2), (0.2, 1.1)] {
+                let mut shot = circling(0.8, 0.0);
+                (shot.pitch, shot.from, shot.glide) = (pitch, (Vec3::X * 12.0, 8.0, 0.0, from), 1.8);
+                (shot.climb, shot.arc) = (0.25, 4.0);
+                fly_over(&mut shot, &snap);
+                assert!(shot.glide < 6.0);
+                for k in 0..(shot.glide / h) as usize {
+                    let (a, b, c) = (glide(&shot, k as f64 * h), glide(&shot, (k + 1) as f64 * h), glide(&shot, (k + 20) as f64 * h));
+                    let tip = ((b.3 - a.3) / h as f32).abs();
+                    assert!(tip < 1.1 && b.3 < 1.45, "tips at {tip} rad/s, to {}", b.3);
+                    assert!((c.1 / a.1).ln().abs() < 0.8, "{} to {}", a.1, c.1);
+                }
+            }
+        }
         // Halfway it looks down from higher, over the trees, and comes down again.
         shot.climb = 0.3;
         assert!(glide(&shot, 1.5).3 > 0.7 && (glide(&shot, 3.0).3 - 0.3).abs() < 1e-3);
@@ -1364,18 +1418,30 @@ mod tests {
             let mut shot = circling(0.3, 0.0);
             shot.focus = Vec3::X * 35.0;
             shot.from = (Vec3::X * -35.0, 10.0, 0.0, 0.3);
-            (shot.glide, shot.climb, shot.arc) = (2.4, 0.35, 15.0);
+            (shot.glide, shot.climb, shot.arc) = (2.4, 0.25, 24.5);
             shot
         };
         let mut shot = across();
         fly_over(&mut shot, &world(Vec::new()));
-        assert_eq!((shot.climb, shot.arc), (0.35, 15.0), "nothing to fly over");
+        assert_eq!((shot.climb, shot.arc), (0.25, 24.5), "nothing to fly over");
         let mut shot = across();
-        shot.arc = 0.0;
         let snap = world(trees);
         let before = leaves_on_the_way(&shot, &snap);
         fly_over(&mut shot, &snap);
         let after = leaves_on_the_way(&shot, &snap);
-        assert!(before > 0.3 && after < before * 0.5, "{before} to {after}");
+        assert!(shot.glide > 2.4 && before > 0.3 && after < before * 0.5, "{before} to {after}");
+        // From one spot deep in a wood to the next there's no way but through the leaves: it cuts.
+        let mut trees = Vec::new();
+        for i in -8..=8 {
+            for j in -8..=8 {
+                trees.push(tree(trees.len() as u64, i as f32 * 5.0, j as f32 * 5.0, 12.0));
+            }
+        }
+        let mut shot = across();
+        (shot.focus, shot.from.0, shot.arc) = (Vec3::X * 10.0, Vec3::X * -10.0, 7.0);
+        fly_over(&mut shot, &world(trees));
+        assert_eq!(shot.glide, 0.0);
+        let own = (shot.focus, shot.spread, shot.yaw, shot.pitch);
+        assert!(glide(&shot, 0.0) == own && glide(&shot, 0.01) == own);
     }
 }

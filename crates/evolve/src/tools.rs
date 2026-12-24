@@ -343,6 +343,11 @@ fn use_tool(
             Hit::Terrain => "terrain".into(),
         };
         println!("pick-test: pointer hit {what} at {point:.2}");
+        if !matches!(kind, Hit::Creature { .. })
+            && let Some((id, part, _)) = missed(hit.distance)
+        {
+            println!("pick-test: close enough to creature #{id} part {part}, which it takes");
+        }
     }
 
     if painting {
@@ -568,7 +573,8 @@ fn pick_test(
         if let Some((id, p0)) = *start {
             match torso_of(id) {
                 Some(p1) => println!(
-                    "pick-test: creature #{id} torso moved {:.2} m (from {p0:.2} to {p1:.2})",
+                    "pick-test: {} creature #{id} torso moved {:.2} m (from {p0:.2} to {p1:.2})",
+                    if snap.0.grabbing { "held," } else { "NOT HELD," },
                     (p1 - p0).length()
                 ),
                 None => println!("pick-test: creature #{id} is gone"),
