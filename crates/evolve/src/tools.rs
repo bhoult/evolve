@@ -526,15 +526,17 @@ fn select_first_for_screenshot(
     }
 }
 
-/// `--pick-test`: press on whatever is under the screen center (the followed creature), drag it
-/// sideways for a second and a half, and report how far the creature moved.
+/// `--pick-test`: press on the followed creature's torso (the middle of the screen can fall
+/// between its limbs), drag it sideways for a second and a half, and report how far the creature moved.
 fn pick_test(
     args: Res<crate::Args>,
     frames: Res<bevy::diagnostic::FrameCount>,
     window: Single<&Window, With<PrimaryWindow>>,
     snap: Res<Snap>,
+    camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
     mut fake: ResMut<FakePointer>,
     mut start: Local<Option<(u64, Vec3)>>,
+    mut from: Local<Vec2>,
 ) {
     if !args.pick_test {
         return;
@@ -552,14 +554,16 @@ fn pick_test(
             .map(|c| Vec3::from_array(c.parts[0].pos))
     };
     if f == begin {
-        fake.pos = Some(center);
+        let torso = snap.0.selected.as_ref().and_then(|s| torso_of(s.id));
+        *from = torso.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()).unwrap_or(center);
+        fake.pos = Some(*from);
         fake.just_pressed = true;
         fake.pressed = true;
         if let Some(sel) = &snap.0.selected {
             *start = torso_of(sel.id).map(|p| (sel.id, p));
         }
     } else if f > begin && f < begin + 90 {
-        fake.pos = Some(center + Vec2::new((f - begin) as f32 * 3.0, 0.0));
+        fake.pos = Some(*from + Vec2::new((f - begin) as f32 * 3.0, 0.0));
     } else if f == begin + 90 {
         if let Some((id, p0)) = *start {
             match torso_of(id) {
