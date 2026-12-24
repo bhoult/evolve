@@ -310,7 +310,7 @@ struct Surf {
 fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: f32, sea: f32, t: f32, fw: f32) -> Surf {
     var out: Surf;
     // Each stretch of shore keeps its own time, and no front is quite straight.
-    let turn = t / SWASH + vnoise(p * 0.021) * 1.3 + (vnoise(p * 0.11 + 3.7) - 0.5) * 0.3 + (vnoise(p * 0.45 + 9.1) - 0.5) * 0.09;
+    let turn = t / SWASH + vnoise(p * 0.021) * 1.3 + (vnoise(p * 0.11 + 3.7) - 0.5) * 0.3 + (vnoise(p * 0.45 + 9.1) - 0.5) * 0.11 + (vnoise(p * 1.7 + 2.3) - 0.5) * 0.05;
     let since = fract(turn);
     // Some waves are bigger than others.
     let size = 0.55 + 0.45 * cell_rand(vec2<i32>(i32(floor(turn)), 3)).x;

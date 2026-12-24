@@ -1,6 +1,6 @@
 // Rain streaks falling through a box that wraps around the camera. Each streak is one quad:
 // position holds its random seed, uv.x the side (-1, 1; the far layer -2, 2) and uv.y the end (0 top, 1 bottom).
-// One that has just reached the ground is a little crown of splash there instead.
+// One that has just reached the ground is a few droplets thrown up there instead.
 #import bevy_pbr::mesh_view_bindings::view
 #import evolve::env::{env, fog_factor, fog_color, hash_u}
 #import evolve::heights::terrain_height
@@ -77,14 +77,14 @@ fn vertex(v: Vertex) -> VertexOutput {
         let to_cam = cam - foot;
         let d = length(to_cam);
         let u = since / SPLASH;
-        let size = (0.035 + 0.06 * u) * (0.7 + 0.6 * fract(pick * 97.0));
+        let size = 0.085 * (0.7 + 0.6 * fract(pick * 97.0));
         let across = normalize(vec3<f32>(to_cam.z, 0.0, -to_cam.x) + vec3<f32>(1e-5, 0.0, 0.0));
         let tall = normalize(cross(to_cam, across));
         let world = foot + across * sign(v.uv.x) * size + tall * sign(tall.y) * (1.0 - v.uv.y) * size;
         var out: VertexOutput;
         out.clip = view.clip_from_world * vec4<f32>(world + to_cam / max(d, 1e-3) * 0.05, 1.0);
         out.uv = vec2<f32>(sign(v.uv.x), 1.0 - v.uv.y);
-        out.alpha = 0.6 * (1.0 - u) * (1.0 - smoothstep(9.0, 20.0, d));
+        out.alpha = 0.8 * (1.0 - u * u) * (1.0 - smoothstep(9.0, 20.0, d));
         out.color = rain_color(to_cam, d);
         out.splash = u;
         return out;
@@ -115,10 +115,15 @@ fn vertex(v: Vertex) -> VertexOutput {
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if (in.splash >= 0.0) {
-        // A thin crown, open at the top.
-        let r = length(in.uv);
-        let x = (r - 0.78) / 0.17;
-        let b = clamp(in.alpha * exp(-x * x) * smoothstep(1.0, 0.45, in.uv.y), 0.0, 1.0);
+        // Out to the sides, up and down again.
+        var throws = array<vec2<f32>, 4>(vec2<f32>(-0.95, 0.55), vec2<f32>(-0.3, 0.95), vec2<f32>(0.42, 0.8), vec2<f32>(0.9, 0.4));
+        let u = in.splash;
+        var b = 0.0;
+        for (var i = 0; i < 4; i++) {
+            let at = throws[i] * vec2<f32>(0.2 + 0.7 * u, 3.4 * u * (1.1 - u));
+            b = max(b, 1.0 - smoothstep(0.07, 0.2, length(in.uv - at)));
+        }
+        b = clamp(in.alpha * b, 0.0, 1.0);
         return vec4<f32>(in.color * b, b);
     }
     let edge = 1.0 - abs(in.uv.x);
