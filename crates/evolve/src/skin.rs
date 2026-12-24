@@ -10,6 +10,9 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
+use evolve_sim::body::PartShape;
+use evolve_sim::snapshot::PartView;
+
 use crate::env::shader;
 
 pub struct SkinPlugin;
@@ -28,17 +31,20 @@ impl Plugin for SkinPlugin {
 pub struct SkinExt {
     /// How strong its stripes and its spots are, how fine they are, and an offset of its own.
     pattern: Vec4,
+    /// What shows of how it's doing (see `Look`).
+    state: Vec4,
 }
 
 /// Mirrored in skin.wgsl.
 #[derive(Clone, Default, ShaderType)]
 struct SkinUniform {
     pattern: Vec4,
+    state: Vec4,
 }
 
 impl From<&SkinExt> for SkinUniform {
     fn from(s: &SkinExt) -> Self {
-        Self { pattern: s.pattern }
+        Self { pattern: s.pattern, state: s.state }
     }
 }
 
@@ -65,8 +71,41 @@ impl SkinExt {
         let bold = 0.75 + 0.25 * wave(5.0);
         Self {
             pattern: Vec4::new(bold * hunter, bold * (1.0 - hunter), 8.0 + 5.0 * wave(3.0), pick(id, 1000) as f32 * 0.037),
+            state: Vec4::ZERO,
         }
     }
+}
+
+/// How a creature looks just now.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Look {
+    pub color: [f32; 3],
+    glow: [f32; 3],
+    state: Vec4,
+}
+
+impl Look {
+    /// `health` is 0..1, `wet` as `wetness` gives it, and `plain` tones the markings down, for
+    /// when the colour stands for a number to be read off. `beat` is how often the glow pulses a
+    /// second; below 0 it's steady and the jaws are open.
+    pub fn new(color: [f32; 3], glow: [f32; 3], beat: f32, health: f32, wet: f32, plain: bool) -> Self {
+        // In steps: each change sends the material to the graphics card again.
+        let step = |x: f32, n: f32| (x.clamp(0.0, 1.0) * n).round() / n;
+        // The first scratches don't show.
+        let hurt = step((0.9 - health) / 0.9, 8.0);
+        Self {
+            color: color.map(|x| step(x, 48.0)),
+            glow,
+            state: Vec4::new(hurt, step(wet, 4.0), if plain { 0.45 } else { 1.0 }, beat),
+        }
+    }
+}
+
+/// How wet a creature is, 0..1, `dt` seconds after it was `before`: water and rain wet it at once,
+/// and it takes a while to dry.
+pub fn wetness(before: f32, in_water: f32, rain: f32, dt: f32) -> f32 {
+    const DRYING: f32 = 12.0;
+    (before - dt / DRYING).max((in_water * 3.0).min(1.0)).max(0.8 * rain)
 }
 
 /// A stable choice out of `n` for the thing with this id.
@@ -101,17 +140,33 @@ pub struct Hides<'w> {
 }
 
 impl Hides<'_> {
-    pub fn add(&mut self, color: [f32; 3], emissive: [f32; 3], markings: SkinExt) -> Hide {
-        let base = StandardMaterial {
-            base_color: Color::srgb(color[0], color[1], color[2]),
-            emissive: LinearRgba::rgb(emissive[0], emissive[1], emissive[2]),
+    pub fn add(&mut self, look: Look, markings: SkinExt) -> Hide {
+        let mut base = StandardMaterial {
             perceptual_roughness: 0.48,
             ..default()
         };
+        paint(&mut base, &look);
         if self.args.raytracing {
             Hide::Plain(self.plain.add(base))
         } else {
-            Hide::Skin(self.skins.add(ExtendedMaterial { base, extension: markings }))
+            let extension = SkinExt { state: look.state, ..markings };
+            Hide::Skin(self.skins.add(ExtendedMaterial { base, extension }))
+        }
+    }
+
+    pub fn set(&mut self, hide: &Hide, look: &Look) {
+        match hide {
+            Hide::Skin(h) => {
+                if let Some(m) = self.skins.get_mut(h) {
+                    paint(&mut m.base, look);
+                    m.extension.state = look.state;
+                }
+            }
+            Hide::Plain(h) => {
+                if let Some(m) = self.plain.get_mut(h) {
+                    paint(m, look);
+                }
+            }
         }
     }
 
@@ -129,6 +184,11 @@ impl Hides<'_> {
             Hide::Plain(h) => drop(self.plain.remove(h)),
         }
     }
+}
+
+fn paint(m: &mut StandardMaterial, look: &Look) {
+    m.base_color = Color::srgb_from_array(look.color);
+    m.emissive = LinearRgba::rgb(look.glow[0], look.glow[1], look.glow[2]);
 }
 
 /// How much of a box's half width its rounded edges take.
@@ -187,8 +247,8 @@ fn mesh(at: Vec<Vec3>, normals: Vec<Vec3>, tris: Vec<u32>) -> Mesh {
         .with_inserted_indices(Indices::U32(tris))
 }
 
-/// Tells the skin shader what each point is part of: (1 on a limb, how far along it from the
-/// joint), in the texture coordinates, which nothing else uses.
+/// Tells the skin shader what each point is part of: (1 on a limb and -1 on the head, how far
+/// along the limb from the joint), in the texture coordinates, which nothing else uses.
 fn mark(mut m: Mesh, f: impl Fn(Vec3) -> [f32; 2]) -> Mesh {
     let uv: Vec<[f32; 2]> = points(&m).into_iter().map(f).collect();
     m.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
@@ -202,10 +262,16 @@ fn points(m: &Mesh) -> Vec<Vec3> {
     }
 }
 
-/// The torso and the spine's segments: a unit box, scaled to size.
+/// The spine's segments: a unit box, scaled to size.
 pub fn trunk_mesh() -> Mesh {
     let (p, n, t) = rounded_box(3, ROUND);
     mark(mesh(p, n, t), |p| [0.0, p.x + 0.5])
+}
+
+/// The torso, which is also the head: the same box, marked for the shader to put a mouth on.
+pub fn head_mesh() -> Mesh {
+    let (p, n, t) = rounded_box(3, ROUND);
+    mark(mesh(p, n, t), |p| [-1.0, p.x + 0.5])
 }
 
 /// A limb's flat oar blade: a unit box, scaled to size, its tip toward +y.
@@ -214,10 +280,15 @@ pub fn paddle_mesh() -> Mesh {
     mark(mesh(p, n, t), |p| [1.0, p.y + 0.5])
 }
 
-/// Whether a box part is an oar blade rather than a piece of the trunk (blades are thin; see
-/// `body::body_plan`).
-pub fn is_paddle(part: usize, half: [f32; 3]) -> bool {
-    part > 0 && half[2] < 0.3 * half[0] && half[2] < half[1]
+/// Whether a box part is an oar blade rather than a piece of the trunk. The spine's segments are
+/// the torso (`body[0]`) made narrower, as high for their width as it is unless that would be too
+/// thin (see `body::body_plan`); blades have their own proportions.
+pub fn is_paddle(part: usize, half: [f32; 3], body: &[PartView]) -> bool {
+    /// The thinnest a spine segment gets, half its width.
+    const THINNEST: f32 = 0.03;
+    let Some(PartShape::Box { half: torso }) = body.first().map(|p| p.shape) else { return part > 0 };
+    let taper = (half[1] / torso[1]).min(half[2] / torso[2]);
+    part > 0 && [1, 2].iter().any(|&i| (half[i] - (torso[i] * taper).max(THINNEST)).abs() > 1e-4)
 }
 
 /// A limb segment, its far end toward +y.
@@ -234,8 +305,7 @@ pub fn rim_width(distance: f32) -> f32 {
 }
 
 /// The size of a copy of a body part `w` bigger all round, as a scale on the part's own mesh.
-pub fn grown(shape: evolve_sim::body::PartShape, w: f32) -> Vec3 {
-    use evolve_sim::body::PartShape;
+pub fn grown(shape: PartShape, w: f32) -> Vec3 {
     match shape {
         PartShape::Box { half } => Vec3::from_array(half) * 2.0 + 2.0 * w,
         PartShape::Capsule { half_height, radius } => {
@@ -366,41 +436,132 @@ fn of(c: Color) -> Vec3 {
     Vec3::new(c.red, c.green, c.blue)
 }
 
-/// Chunks of meat about 1 across: lean and streaked with fat, some with a bone through them.
+/// A round bone (or anything else long and thin) along a line of points.
+fn tube(line: &[Vec3], radius: impl Fn(f32) -> f32) -> Mesh {
+    const ROUND: u32 = 8;
+    let (mut at, mut normals, mut tris) = (Vec::new(), Vec::new(), Vec::new());
+    let last = line.len() - 1;
+    for (i, &p) in line.iter().enumerate() {
+        let ahead = (line[(i + 1).min(last)] - line[i.saturating_sub(1)]).normalize();
+        let (u, v) = ahead.any_orthonormal_pair();
+        for k in 0..ROUND {
+            let a = k as f32 * std::f32::consts::TAU / ROUND as f32;
+            let out = u * a.cos() + v * a.sin();
+            at.push(p + out * radius(i as f32 / last as f32));
+            normals.push(out);
+        }
+    }
+    for i in 0..last as u32 {
+        for k in 0..ROUND {
+            let next = (k + 1) % ROUND;
+            let (a, b) = (i * ROUND + k, (i + 1) * ROUND + k);
+            let (c, d) = ((i + 1) * ROUND + next, i * ROUND + next);
+            tris.extend([a, d, c, a, c, b]);
+        }
+    }
+    mesh(at, normals, tris)
+}
+
+/// Moves each point of a shape, and shades it anew.
+fn bent(mut m: Mesh, f: impl Fn(Vec3) -> Vec3) -> Mesh {
+    let at: Vec<[f32; 3]> = points(&m).into_iter().map(|p| f(p).to_array()).collect();
+    m.insert_attribute(Mesh::ATTRIBUTE_POSITION, at);
+    m.compute_smooth_normals();
+    m
+}
+
+/// Where the ground is under a piece of meat about 1 across, before sync.rs flattens it.
+const MEAT_FLOOR: f32 = -0.25;
+
+/// Pieces of meat about 1 across, each of a shape that says so from a distance: a haunch with the
+/// bone sticking out, a rib cage, and a cut steak with its rim of fat. Mostly red, which is all
+/// that can be told from far off.
 pub fn meat_meshes() -> Vec<Mesh> {
     let base = of(MEAT);
-    let (lean, dark, fat) = (lin(0.70, 0.16, 0.13), lin(0.42, 0.07, 0.07), lin(0.93, 0.74, 0.62));
-    let bone = lin(0.93, 0.89, 0.78);
-    let chunk = |seed: f32| {
-        let m = reshaped(Sphere::new(0.5).mesh().ico(4).unwrap(), |p| 0.92 + 0.13 * lumps(p, seed));
-        painted(m, Transform::IDENTITY, base, move |p| {
-            let red = dark.lerp(lean, (0.55 + p.y * 1.3).clamp(0.0, 1.0));
-            // Streaks of fat bent through the flesh.
-            let streak = (p.x * 19.0 + 2.6 * lumps(p * 1.4, seed + 4.0) + p.z * 6.0).sin();
-            red.lerp(fat, ((streak - 0.8) / 0.18).clamp(0.0, 1.0) * 0.6)
-        })
+    let (lean, dark, fat) = (lin(0.74, 0.15, 0.12), lin(0.44, 0.07, 0.06), lin(0.90, 0.66, 0.54));
+    let bone = lin(0.93, 0.89, 0.77);
+    let ball = |detail: u32| Sphere::new(0.5).mesh().ico(detail).unwrap();
+    let knob = |at: Vec3, r: f32| {
+        painted(Sphere::new(r).mesh().ico(2).unwrap(), Transform::from_translation(at), base, move |_| bone)
     };
-    let bone_through = |tilt: f32| {
-        let turn = Quat::from_rotation_y(tilt) * Quat::from_rotation_z(0.18);
-        let place = |at: Vec3| Transform::from_translation(turn * at).with_rotation(turn);
-        let paint = move |_: Vec3| bone;
-        let mut parts = vec![painted(
-            Cylinder::new(0.06, 1.16).mesh().resolution(10).build(),
-            place(Vec3::ZERO) * Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
-            base,
-            paint,
-        )];
-        for (x, z) in [(0.6, 0.055), (0.6, -0.055), (-0.6, 0.055), (-0.6, -0.055)] {
-            parts.push(painted(Sphere::new(0.085).mesh().ico(1).unwrap(), place(Vec3::new(x, 0.0, z)), base, paint));
+    let smooth = |a: f32, b: f32, x: f32| {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    // Thick at one end, where it was cut through, and narrowing to the bone.
+    let cut = -0.36;
+    let leg = bent(ball(4), |p| {
+        let thin = 1.0 - 0.72 * smooth(-0.15, 0.5, p.x);
+        let q = Vec3::new(p.x, p.y * thin, p.z * thin) * (1.0 + 0.04 * lumps(p, 0.7));
+        Vec3::new(q.x.max(cut), q.y + 0.13, q.z * 0.9)
+    });
+    let leg = painted(leg, Transform::IDENTITY, base, |p| {
+        if p.x < cut + 0.004 {
+            // The cut face: fat round lean round bone.
+            let r = Vec2::new(p.y - 0.13, p.z / 0.9).length();
+            let flesh = lean.lerp(fat, smooth(0.3, 0.33, r));
+            return bone.lerp(flesh, smooth(0.06, 0.08, r));
         }
-        parts
-    };
-    let with_bone = |seed: f32, tilt: f32| {
-        let mut parts = vec![chunk(seed)];
-        parts.extend(bone_through(tilt));
-        merge(parts)
-    };
-    vec![chunk(0.7), with_bone(2.9, 0.3), chunk(5.2)]
+        let skin = dark.lerp(lean, smooth(-0.2, 0.35, p.y));
+        skin.lerp(fat, 0.4 * smooth(0.24, 0.4, p.y + 0.07 * lumps(p * 1.6, 3.0)))
+    });
+    let shank = painted(
+        tube(&[Vec3::new(0.3, 0.13, 0.0), Vec3::new(0.7, 0.13, 0.0)], |_| 0.055),
+        Transform::IDENTITY,
+        base,
+        |_| bone,
+    );
+    let haunch = merge(vec![
+        leg,
+        shank,
+        knob(Vec3::new(0.7, 0.15, 0.06), 0.085),
+        knob(Vec3::new(0.7, 0.13, -0.06), 0.085),
+    ]);
+
+    // Ribs arching over what's left of the flesh, along a backbone.
+    let flesh = bent(ball(3), |p| {
+        let q = Vec3::new(p.x * 0.98, p.y * 0.75, p.z * 0.82) * (1.0 + 0.09 * lumps(p, 2.9));
+        q + Vec3::Y * -0.06
+    });
+    let mut cage = vec![painted(flesh, Transform::IDENTITY, base, |p| {
+        let streak = (p.x * 15.0 + 1.5 * lumps(p, 4.0)).sin();
+        dark.lerp(lean, smooth(-0.2, 0.2, p.y)).lerp(fat, 0.3 * smooth(0.6, 0.95, streak))
+    })];
+    for k in 0..4 {
+        let x = -0.33 + 0.21 * k as f32;
+        let tall = [0.62, 0.72, 0.68, 0.52][k];
+        // From the backbone lying on one side, up and over.
+        let line: Vec<Vec3> = (0..=10)
+            .map(|i| {
+                let a = 0.12 + 2.6 * i as f32 / 10.0;
+                Vec3::new(x + 0.05 * a, MEAT_FLOOR + 0.1 + tall * a.sin(), -0.4 * a.cos())
+            })
+            .collect();
+        cage.push(painted(tube(&line, |t| 0.034 * (1.0 - 0.4 * t)), Transform::IDENTITY, base, |_| bone));
+        cage.push(knob(line[10], 0.021));
+    }
+    let spine: Vec<Vec3> = (0..=24).map(|i| Vec3::new(-0.5 + i as f32 / 24.0, -0.09, -0.4)).collect();
+    cage.push(painted(tube(&spine, |t| 0.05 + 0.02 * (t * 37.7).cos()), Transform::IDENTITY, base, |_| bone));
+    cage.extend([-0.5, 0.5].map(|x| knob(Vec3::new(x, -0.09, -0.4), 0.07)));
+    let ribs = merge(cage);
+
+    // A thick slice lying at a slant.
+    let slab = bent(ball(4), |p| {
+        let q = p * (1.0 + 0.1 * lumps(p * 0.8, 5.2));
+        Vec3::new(q.x, (q.y * 1.3).clamp(-0.13, 0.13), q.z * 0.8)
+    });
+    let slab = painted(slab, Transform::IDENTITY, base, |p| {
+        let r = Vec2::new(p.x, p.z / 0.8).length() / (1.0 + 0.1 * lumps(p * 0.8, 5.2));
+        let eye = Vec2::new(p.x - 0.16, p.z - 0.06).length();
+        let vein = (p.x * 17.0 + 2.4 * lumps(p * 1.5, 9.0) + p.z * 9.0).sin();
+        let meat = lean.lerp(fat, 0.4 * smooth(0.86, 0.98, vein));
+        let meat = meat.lerp(fat, smooth(0.42, 0.45, r));
+        bone.lerp(meat, smooth(0.075, 0.095, eye))
+    });
+    let steak = slab.transformed_by(Transform::from_xyz(0.0, -0.04, 0.0).with_rotation(Quat::from_rotation_z(0.2)));
+
+    vec![haunch, ribs, steak]
 }
 
 /// A round fruit 1 across, blushing on one side, dimpled at the top, with a stalk and a leaf.
@@ -495,7 +656,7 @@ mod tests {
 
     #[test]
     fn shapes_fill_but_never_leave_the_physics_shape() {
-        for m in [trunk_mesh(), paddle_mesh()] {
+        for m in [head_mesh(), trunk_mesh(), paddle_mesh()] {
             assert!((reach(&m) - 0.5).abs().max_element() < 1e-4, "{}", reach(&m));
             assert!(faces_out(&m));
         }
@@ -514,6 +675,57 @@ mod tests {
         let open: Vec<f32> = (0..2000).map(|k| eyes_open(42, k as f64 * 0.01)).collect();
         assert!(open.iter().filter(|&&o| o == 1.0).count() > 1800);
         assert!(open.iter().any(|&o| o < 0.3));
+    }
+
+    #[test]
+    fn blades_are_told_from_the_trunk() {
+        let mut rng = evolve_sim::rng::Rng::new(7);
+        let params = evolve_sim::SimParams::default();
+        let (mut blades, mut thin, mut spines) = (0, 0, 0);
+        for _ in 0..600 {
+            let mut g = evolve_sim::genome::Genome::random(&mut rng, &params);
+            for _ in 0..6 {
+                g.mutate(&mut rng, &params);
+            }
+            let plan = evolve_sim::body::body_plan(&g);
+            let body: Vec<PartView> =
+                plan.iter().map(|p| PartView { shape: p.shape, pos: [0.0; 3], rot: [0.0; 4] }).collect();
+            for (k, p) in plan.iter().enumerate() {
+                if let PartShape::Box { half } = p.shape {
+                    assert_eq!(is_paddle(k, half, &body), !p.trunk, "{half:?}, torso {:?}", body[0].shape);
+                    blades += !p.trunk as u32;
+                    thin += (!p.trunk && half[2] >= 0.3 * half[0]) as u32;
+                    spines += (p.trunk && k > 0) as u32;
+                }
+            }
+        }
+        assert!(blades > 50 && spines > 50 && thin > 0, "{blades} {spines} {thin}");
+    }
+
+    #[test]
+    fn meat_lies_on_the_ground_and_stays_its_size() {
+        for m in meat_meshes() {
+            let r = reach(&m);
+            assert!(r.max_element() < 0.8, "{r}");
+            let low = points(&m).into_iter().map(|p| p.y).fold(f32::MAX, f32::min);
+            assert!((-0.45..-0.1).contains(&low), "{low}");
+        }
+        assert!(faces_out(&tube(&[Vec3::NEG_X, Vec3::X], |_| 0.1)));
+    }
+
+    #[test]
+    fn water_wets_at_once_and_dries_slowly() {
+        let soaked = wetness(0.0, 1.0, 0.0, 0.02);
+        assert_eq!(soaked, 1.0);
+        let later = wetness(soaked, 0.0, 0.0, 3.0);
+        assert!(later > 0.5 && later < 1.0, "{later}");
+    }
+
+    #[test]
+    fn small_changes_leave_the_look_alone() {
+        let at = |health, wet| Look::new([0.5; 3], [0.0; 3], 0.0, health, wet, false);
+        assert!(at(1.0, 0.0) == at(0.97, 0.05));
+        assert!(at(1.0, 0.0) != at(0.4, 0.0));
     }
 
     #[test]
