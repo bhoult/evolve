@@ -178,9 +178,9 @@ pub fn tree_shape(id: u64) -> TreeShape {
 }
 
 /// Where a tree is drawn. The simulation leaves standing trees at the height they had when the
-/// ground wears away or heals under them, by meters in an old world, so the trunk is drawn as
-/// much longer or shorter as it takes to stand on the ground, with the crown (and the fruit in
-/// it) left where the simulation has them.
+/// ground wears away or heals under them, by meters in an old world. They are drawn standing on
+/// the ground: a little taller or shorter, so the crown stays where the simulation has it, and
+/// past what would show in their shape, moved up or down.
 ///
 /// A tree that died topples over about three seconds, away from where its id points, about the
 /// foot of its trunk, and comes to rest on the lie of the land. At the end of its time it sinks
@@ -189,7 +189,7 @@ pub fn tree_transform(t: &TreeView, ground: &Terrain, tick: u64) -> Transform {
     let floor = |p: Vec3| ground.height_at(p.x, p.z);
     let pos = Vec3::from_array(t.pos);
     let foot = pos.with_y(floor(pos));
-    let longer = (pos.y - foot.y).clamp(-0.3 * t.height, 0.3 * t.height);
+    let longer = (pos.y - foot.y).clamp(-0.12 * t.height, 0.12 * t.height);
     let tall = t.height + longer;
     let wide = t.height / 0.9;
     let base = foot - Vec3::Y * 0.1;
@@ -291,7 +291,8 @@ impl HungFruit {
             .min_by(|a, b| off(a).total_cmp(&off(b)))?;
         let on = tree_transform(tree, &snap.terrain, snap.tick);
         let reach = &self.reach[tree_mesh(tree.id)];
-        let mut at = (pos - on.translation) / on.scale;
+        // Where it hangs in the tree as the simulation has it, wherever that is drawn.
+        let mut at = (pos - Vec3::from_array(tree.pos)) * 0.9 / tree.height - Vec3::Y * 0.45;
         at.y = at.y.max(reach.0 + 0.05);
         let out = at.xz().length();
         let within = (reach.at(at.y) / out.max(1e-3)).min(1.0);
@@ -996,11 +997,13 @@ mod tests {
         let foot = |t: &Transform| t.transform_point(Vec3::Y * -0.45);
         let top = |t: &Transform| t.transform_point(Vec3::Y * 0.45);
         let y = ground.height_at(12.0, 30.0);
-        for left_at in [0.0, 1.5, -1.0] {
+        for left_at in [0.0, 1.0, -1.0, 4.0] {
             let mut t = TreeView { id: 9, pos: [12.0, y + left_at, 30.0], height: 10.0, fallen: 0.0 };
             let up = tree_transform(&t, &ground, 5);
             assert!((foot(&up).y - (y - 0.1)).abs() < 1e-3);
-            assert!((top(&up).y - (y + left_at + 9.9)).abs() < 1e-3, "its top stays where it is");
+            if left_at.abs() < 1.2 {
+                assert!((top(&up).y - (y + left_at + 9.9)).abs() < 1e-3, "its top stays where it is");
+            }
             // Nothing jumps as the whole seconds go by.
             let mut was = top(&up);
             for k in 60..300 {
