@@ -1416,7 +1416,7 @@ fn inspector(
 ) -> bool {
     let mut open = true;
     theme::window(ctx, format!("Creature #{}", c.id), Place::Inspector, egui::vec2(350.0, f32::INFINITY))
-        .id(egui::Id::new("inspector"))
+        .id(theme::window_id(ctx, "inspector"))
         .open(&mut open)
         .resizable(true)
         .vscroll(true)
@@ -1735,9 +1735,14 @@ fn leaders_list(ui: &mut egui::Ui, snap: &Snapshot, link: &SimLink, cam: &mut Or
                 match best {
                     Some((c, v)) => {
                         let [r, g, b] = c.color.map(|x| (x.clamp(0.0, 1.0) * 255.0) as u8);
-                        let text = egui::RichText::new(format!("#{}", c.id)).color(egui::Color32::from_rgb(r, g, b));
+                        let picked = snap.selected.as_ref().is_some_and(|s| s.id == c.id);
+                        let mut text = egui::RichText::new(format!("#{}", c.id));
+                        // In its own color, but for the one selected: not every color reads on brass.
+                        if !picked {
+                            text = text.color(egui::Color32::from_rgb(r, g, b));
+                        }
                         if ui
-                            .selectable_label(snap.selected.as_ref().is_some_and(|s| s.id == c.id), text)
+                            .selectable_label(picked, text)
                             .on_hover_text("Go and follow it")
                             .clicked()
                         {
@@ -2016,12 +2021,8 @@ fn zoo_window(
                                 }
                             }
                             theme::note(ui, "Yellow joints are hinges (one axis, cheap); pink ones are swivels (two axes, like a tentacle).");
-                            egui::Grid::new("zoo_detail").num_columns(2).show(ui, |ui| {
-                                let mut row = |k: &str, v: String| {
-                                    ui.weak(k);
-                                    ui.label(v);
-                                    ui.end_row();
-                                };
+                            {
+                                let mut row = |k: &str, v: String| theme::fact(ui, k, v);
                                 row(
                                     "Body",
                                     format!(
@@ -2037,7 +2038,7 @@ fn zoo_window(
                                 row("Diet", format!("{:.0}% meat", e.diet * 100.0));
                                 row("Score", format!("{:.1}, generation {}", e.score, e.generation));
                                 row("From", format!("{}, saved {}", e.source, ago(now.saturating_sub(e.saved_unix))));
-                            });
+                            }
                         }
                         None => {
                             ui.label("Reading its genome…");
@@ -2393,7 +2394,7 @@ fn brain_window(ctx: &mut egui::Context, c: &CreatureDetail, open: &mut bool, vi
     use crate::brain3d::count;
     use evolve_sim::wiring::Node;
     theme::window(ctx, format!("Brain of #{}", c.id), Place::Brain, egui::vec2(600.0, f32::INFINITY))
-        .id(egui::Id::new("brain_view"))
+        .id(theme::window_id(ctx, "brain_view"))
         .open(open)
         .resizable(true)
         .show(ctx, |ui| {

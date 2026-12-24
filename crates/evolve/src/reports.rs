@@ -308,7 +308,17 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
             plot.x_axis_label("world time, hours")
         };
         plot.show(ui, |p| {
-            for (x, _) in &marks {
+            // Marks a hair apart are drawn as one: a day of changes would be a grey wall.
+            let xs = || lines.iter().flat_map(|l| l.1.iter().map(|q| q.x));
+            let hair = (xs().fold(f64::MIN, f64::max) - xs().fold(f64::MAX, f64::min)).max(0.0) / 150.0;
+            let mut times: Vec<f64> = marks.iter().map(|m| m.0).collect();
+            times.sort_by(f64::total_cmp);
+            let mut last = f64::NEG_INFINITY;
+            for x in &times {
+                if x - last < hair {
+                    continue;
+                }
+                last = *x;
                 p.vline(VLine::new("", *x).color(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40)));
             }
             for (grp, points) in lines {

@@ -215,6 +215,35 @@ fn placed(full: Rect, free: Rect, place: Place, want: Vec2) -> (Pos2, Vec2) {
     (pos2(left, top).round(), vec2(width, height).round())
 }
 
+/// How many sizes the screen has settled at (after a moment without change, not at every step of
+/// a drag).
+fn screen_sizes(ctx: &egui::Context) -> u32 {
+    #[derive(Clone, Copy)]
+    struct Seen {
+        settled: Vec2,
+        latest: Vec2,
+        since: f64,
+        count: u32,
+    }
+    let (size, now) = (ctx.content_rect().size(), ctx.input(|i| i.time));
+    ctx.data_mut(|d| {
+        let seen = d.get_temp_mut_or_insert_with(egui::Id::new("screen sizes"), || Seen { settled: size, latest: size, since: now, count: 0 });
+        if seen.latest != size {
+            (seen.latest, seen.since) = (size, now);
+        } else if seen.settled != size && now - seen.since > 0.25 {
+            seen.settled = size;
+            seen.count += 1;
+        }
+        seen.count
+    })
+}
+
+/// The id of the window called `name`: a new one once the screen has changed size, so the windows
+/// open afresh where they fit now, rather than stay in a heap where they fitted before.
+pub fn window_id(ctx: &egui::Context, name: &str) -> egui::Id {
+    egui::Id::new((name, screen_sizes(ctx)))
+}
+
 /// A window that opens at `place`, with contents of `size` (height 0: as high as they are). Call
 /// it after the panels, which it goes by.
 pub fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>, place: Place, size: Vec2) -> egui::Window<'a> {
@@ -222,7 +251,10 @@ pub fn window<'a>(ctx: &egui::Context, title: impl Into<egui::WidgetText>, place
     let (pos, size) = placed(full, free, place, size);
     // Held there whatever the screen does later: egui slides a window that no longer fits up.
     let below_toolbar = Rect::from_min_max(pos2(full.left(), free.top()), full.max);
+    let title = title.into();
+    let id = window_id(ctx, title.text());
     let mut w = egui::Window::new(title)
+        .id(id)
         .default_pos(pos)
         .default_width(size.x)
         // Never bigger than the screen, also once the screen has shrunk: the title bar, and the
