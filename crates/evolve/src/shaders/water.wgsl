@@ -331,12 +331,16 @@ fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: 
     out.film = smoothstep(0.0, 0.04, high);
 
     // Its age where it is now: farther out it came by earlier.
-    let coming = turn + 0.64 * sqrt(max(depth, 0.0)) * (1.0 / (0.12 * SWASH));
+    // (Judged a little to one side or the other, or it would come in as straight as the grid the
+    // ground is made of.)
+    let aside = (vnoise(p * 1.15 + 6.2) - 0.5) * 1.1 + (vnoise(p * 3.1 + 1.4) - 0.5) * 0.35;
+    let coming = turn + 0.64 * sqrt(max(depth + aside * steep, 0.0)) * (1.0 / (0.12 * SWASH));
     let age = fract(coming) * SWASH;
     let breaks_at = (0.45 + 1.1 * sea) * (0.4 + 0.6 * facing);
     let strength = (0.5 + 0.5 * cell_rand(vec2<i32>(i32(floor(coming)), 3)).x) * (0.6 + 0.4 * facing)
         * (1.0 - smoothstep(breaks_at * 0.55, breaks_at * 1.25, depth));
-    let cover = strength * (0.6 * exp(-age * 2.6) + (0.5 + 0.1 * sea) * exp(-age * 0.42)) * (1.0 - smoothstep(0.75, 1.0, age / SWASH));
+    let cover = strength * (0.6 * exp(-age * 2.6) + (0.5 + 0.1 * sea) * exp(-age * 0.42)) * (1.0 - smoothstep(0.75, 1.0, age / SWASH))
+        * smoothstep(0.0, 0.22, age);
     // The edge of the water: white as it runs up, a thread as it draws back.
     let from_edge = max(high, 0.0) / max(steep, 0.03);
     let rushing = 1.0 - smoothstep(RUN_UP * 0.8, RUN_UP * 1.7, since);
