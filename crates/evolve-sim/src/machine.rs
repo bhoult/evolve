@@ -40,6 +40,13 @@ pub fn history() -> Vec<Sample> {
     HISTORY.lock().map(|h| h.iter().copied().collect()).unwrap_or_default()
 }
 
+/// The latest look, if one was taken within `age` (the sampler runs only once something has asked
+/// for it: low priority mode, the Load window).
+pub fn last(age: Duration) -> Option<Sample> {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs_f64();
+    HISTORY.lock().ok()?.back().copied().filter(|s| now - s.at <= age.as_secs_f64())
+}
+
 /// One look at the machine: shares of all its CPU and of the GPU's time (0..1), busy in all and
 /// busy with this process, and RAM and GPU memory in MB. The GPU's figures are `None` without
 /// nvidia-smi.

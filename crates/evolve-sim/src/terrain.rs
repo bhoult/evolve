@@ -314,6 +314,12 @@ impl Terrain {
         }
     }
 
+    /// Memory its layers take, in bytes (not counting what the screen's copy holds besides).
+    pub fn bytes(&self) -> usize {
+        let layers = [&self.heights, &self.fertility, &self.ground, &self.eroded, &self.wear, &self.water, &self.pooled, &self.moisture];
+        layers.iter().map(|l| l.len() * std::mem::size_of::<f32>()).sum()
+    }
+
     /// Fills in layers missing from saves made before they existed.
     pub fn ensure_layers(&mut self) {
         let n = self.heights.len();

@@ -191,9 +191,6 @@ impl Caches {
     }
 }
 
-/// A pass of the runner's loop longer than this is logged with what it was spent on.
-const SLOW_PASS_MS: u64 = 120;
-
 /// How full GPU brain memory may get before it holds the brain price up like a busy GPU does (the
 /// price rises while memory is fuller than this, and falls more slowly as memory nears it).
 pub const MEMORY_TARGET: f32 = 0.9;
@@ -206,7 +203,11 @@ fn start_save(sim: &mut Sim, shared: &Shared, saving: &mut Option<(save::Saving,
         finish_save(sim, s);
     }
     match save::begin(sim, path) {
-        Ok(s) => *saving = Some((s, reply)),
+        Ok(s) => {
+            let who = if reply.is_some() { "the MCP server" } else { "the app" };
+            crate::journal::tell(&format!("evolve: the world waited {:.1} s to be saved, asked for by {who}, to {}", s.held.as_secs_f32(), path.display()));
+            *saving = Some((s, reply));
+        }
         Err(e) => {
             sim.log(format!("Save failed: {e}"));
             if let Some(r) = reply {
@@ -256,8 +257,6 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
     let mut last_publish = Instant::now() - Duration::from_secs(1);
     let mut rate_window = (Instant::now(), 0u64);
     let mut steps_per_sec = 0.0f32;
-    // Time spent on the screen's copy of the terrain this pass.
-    let mut copying = Duration::ZERO;
     let mut cpu_percent = 0.0f32;
     let mut cpu_mark = (Instant::now(), crate::process_cpu_seconds().unwrap_or(0.0));
     let mut events: Vec<String> = Vec::new();
@@ -294,8 +293,10 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
 
     // Background worlds whose thread stopped, already reported.
     let mut reported_stopped: Vec<usize> = Vec::new();
+    // Slow passes, how the time goes, and memory, for the journal.
+    let mut journal = crate::journal::Journal::default();
     loop {
-        let pass = Instant::now();
+        journal.begin();
         if saving.as_ref().is_some_and(|(s, _)| s.is_finished()) {
             finish_save(&mut sim, saving.take().expect("just looked"));
         }
@@ -638,6 +639,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             }
         }
 
+        journal.mark("messages, loading and saving");
         if step_once {
             sim.step();
             rate_window.1 += 1;
@@ -652,6 +654,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
         rate_window.1 += pacer.run(&mut sim, speed, paused, Duration::from_millis(30), Some(&pool));
         let stepping = before_steps.elapsed();
         let stepped = before_tick..sim.tick;
+        journal.stepped();
         if reset_islands {
             next_zoo = sim.time + sim.params.zoo_interval as f64;
         }
@@ -662,10 +665,12 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             }
             next_zoo = sim.time + sim.params.zoo_interval as f64;
         }
+        journal.mark("offering the zoo the best");
         if sim.time >= next_log {
             eprintln!("evolve world 0: {}", sim.summary_line(LOG_EVERY));
             next_log = sim.time + LOG_EVERY;
         }
+        journal.mark("summing up");
         if sim.time >= next_migration {
             let interval = sim.params.migration_interval;
             migrate(&mut sim.pool, &board, interval, false);
@@ -681,6 +686,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
         {
             (sim.zoo_sample_version, sim.zoo_sample) = drawn;
         }
+        journal.mark("trading genomes");
 
         let window = rate_window.0.elapsed().as_secs_f32();
         if window >= 0.5 {
@@ -761,7 +767,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             if let Some(ms) = caches.refresh(&sim) {
                 sim.perf.terrain_copy_ms += (ms - sim.perf.terrain_copy_ms) * 0.2;
             }
-            copying = publish.elapsed();
+            journal.mark("copying the ground for the screen");
             let mut snap = sim.snapshot(caches.terrain.clone(), caches.history.clone());
             let ms = publish.elapsed().as_secs_f32() * 1000.0;
             sim.perf.publish_ms += (ms - sim.perf.publish_ms) * 0.05;
@@ -815,26 +821,8 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                 *s = Arc::new(snap);
             }
         }
-        // A pass this slow shows as a pause on screen: say what it was spent on.
-        let took = pass.elapsed();
-        if took > Duration::from_millis(SLOW_PASS_MS) {
-            let ms = |d: Duration| d.as_secs_f32() * 1000.0;
-            let hydro = stepped.clone().any(|t| t % (crate::sim::TICKS_PER_SECOND * 2) == 0);
-            // The costliest phases of a step lately (see `PHASE_NAMES`).
-            let mut phases: Vec<(f32, &str)> = sim.perf.phases.iter().copied().zip(crate::sim::PHASE_NAMES).collect();
-            phases.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let top: Vec<String> = phases.iter().take(4).map(|(t, n)| format!("{n} {t:.1}")).collect();
-            eprintln!(
-                "evolve: slow pass {:.0} ms: stepping {:.0} ms ({} steps{}), copying the terrain {:.0} ms; per step lately {}",
-                ms(took),
-                ms(stepping),
-                stepped.end - stepped.start,
-                if hydro { ", with water" } else { "" },
-                ms(copying),
-                top.join(", ")
-            );
-        }
-        copying = Duration::ZERO;
+        journal.mark("the screen");
+        journal.end(&mut sim, stepped.end - stepped.start, stepping, share);
 
         if paused || speed > 0.0 || share < 1.0 {
             std::thread::sleep(Duration::from_millis(2));

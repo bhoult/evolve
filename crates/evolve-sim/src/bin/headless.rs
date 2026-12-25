@@ -163,6 +163,7 @@ fn main() {
             );
         }
     }
+    println!("# world: {}", fingerprint(&mut sim));
     let s = &sim.stats;
     println!("# step: {}", sim.perf.phases_line());
     println!(
@@ -214,6 +215,39 @@ fn main() {
             Err(e) => die(&e),
         }
     }
+}
+
+/// The world boiled down to a few numbers, for telling whether two builds make the same world of
+/// the same save: they match to the bit or they don't.
+fn fingerprint(sim: &mut Sim) -> String {
+    let mix = |h: u64, x: u64| (h ^ x).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
+    let of = |v: &[f32]| v.iter().fold(0xcbf2_9ce4_8422_2325, |h, x| mix(h, x.to_bits() as u64));
+    sim.sync_brains();
+    let (mut bodies, mut minds) = (0xcbf2_9ce4_8422_2325u64, 0xcbf2_9ce4_8422_2325u64);
+    for c in &sim.creatures {
+        bodies = mix(mix(mix(bodies, c.id), c.energy.to_bits() as u64), c.health.to_bits() as u64);
+        for p in &c.parts {
+            let t = sim.shards[c.shard].world.bodies[p.body].translation();
+            bodies = [t.x, t.y, t.z].iter().fold(bodies, |h, x| mix(h, x.to_bits() as u64));
+        }
+        minds = [&c.brain.hidden, &c.brain.plastic, &c.brain.outputs].iter().fold(minds, |h, v| mix(h, of(v.as_slice())));
+    }
+    let pool = sim.pool.entries.iter().fold(0xcbf2_9ce4_8422_2325, |h, e| {
+        let w = e.genome.brain.w_out.0.iter().fold(h, |h, x| mix(h, x.to_bits() as u64));
+        mix(mix(w, e.score.to_bits() as u64), e.generation as u64)
+    });
+    let t = &sim.terrain;
+    format!(
+        "tick {}, {} creatures {bodies:016x}, brains {minds:016x}, pool {pool:016x}, heights {:016x}, eroded {:016x}, water {:016x}, moisture {:016x}, wear {:016x}, next random {:016x}",
+        sim.tick,
+        sim.creatures.len(),
+        of(&t.heights),
+        of(&t.eroded),
+        of(&t.water),
+        of(&t.moisture),
+        of(&t.wear),
+        sim.rng.clone().next_u64()
+    )
 }
 
 /// Where the sampled time went: by kind of thread, then the functions most often on the CPU

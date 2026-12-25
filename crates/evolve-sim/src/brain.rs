@@ -317,6 +317,11 @@ impl BrainGenes {
         synapses(self.h)
     }
 
+    /// Memory its weights take, in bytes.
+    pub fn weight_bytes(&self) -> usize {
+        self.synapses() * std::mem::size_of::<f16>()
+    }
+
     pub fn random(rng: &mut Rng, h: usize) -> Self {
         let h = h.max(1);
         let sigma_in = 1.5 / TYPICAL_INPUTS.sqrt();
@@ -673,6 +678,11 @@ pub struct BrainState {
 }
 
 impl BrainState {
+    /// Memory this copy takes, in bytes.
+    pub fn bytes(&self) -> usize {
+        [&self.inputs, &self.hidden, &self.outputs, &self.plastic, &self.traces, &self.noise].iter().map(|v| v.len() * std::mem::size_of::<f32>()).sum()
+    }
+
     pub fn new(genes: &BrainGenes) -> Self {
         Self {
             memory: [0.0; N_MEMORY],
