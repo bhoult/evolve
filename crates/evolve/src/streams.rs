@@ -52,27 +52,29 @@ const BEHIND_A_NECK: f32 = 0.2;
 /// The depth standing for dry ground with no pond about, m.
 pub const DRY: f32 = -0.25;
 
-/// What the network is drawn from, on the GPU and here.
-#[derive(Resource)]
+/// The network as it's drawn, and the ponds.
+#[derive(Resource, Default)]
 pub struct Streams {
-    /// A header and the words of `net` (streams.wgsl). Another one when the grid changes size.
-    pub buffer: Buffer,
-    /// What the buffer holds.
+    /// What `NetBuffer` holds.
     pub net: Arc<Net>,
     pub ponds: Arc<Ponds>,
     /// Env clock when it was last sent.
     since: f32,
 }
 
+/// The network on the GPU: a header and its words (streams.wgsl). Another buffer when the grid
+/// changes size.
+#[derive(Resource)]
+pub struct NetBuffer(pub Buffer);
+
 impl Plugin for StreamsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreStartup, create);
+        app.init_resource::<Streams>().add_systems(PreStartup, create);
     }
 }
 
 fn create(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueue>) {
-    let net = Net::default();
-    commands.insert_resource(Streams { buffer: buffer(&device, &queue, &net, 0.0), net: Arc::new(net), ponds: default(), since: 0.0 });
+    commands.insert_resource(NetBuffer(buffer(&device, &queue, &Net::default(), 0.0)));
 }
 
 /// The header, and all the words.
@@ -97,25 +99,27 @@ fn header(net: &Net, since: f32) -> [u8; 16] {
 }
 
 impl Streams {
-    /// Another world: its streams at once.
-    pub fn start_over(&mut self, (net, ponds): (Net, Ponds), device: &RenderDevice, queue: &RenderQueue) {
-        // (Long since eased.)
-        self.since = -EASE;
-        self.buffer = buffer(device, queue, &net, self.since);
-        (self.net, self.ponds) = (Arc::new(net), Arc::new(ponds));
+    /// Those of a world as it is, long since settled.
+    pub fn of(t: &Terrain, water_level: f32) -> Self {
+        Self { net: Arc::new(Net::new(t, water_level, None)), ponds: Arc::new(Ponds::new(t, water_level)), since: -EASE }
+    }
+
+    /// A buffer that holds them, for another world.
+    pub fn buffer(&self, device: &RenderDevice, queue: &RenderQueue) -> NetBuffer {
+        NetBuffer(buffer(device, queue, &self.net, self.since))
     }
 
     /// Takes over a newer network, `changed` being the words that did; how many bytes went out. In
     /// one frame, all of it: the words and the clock they go by belong together.
-    pub fn show(&mut self, net: Arc<Net>, changed: &[Piece], now: f32, queue: &RenderQueue) -> usize {
+    pub fn show(&mut self, net: Arc<Net>, changed: &[Piece], now: f32, NetBuffer(buffer): &NetBuffer, queue: &RenderQueue) -> usize {
         self.net = net;
         if changed.is_empty() {
             return 0;
         }
         self.since = now;
-        queue.write_buffer(&self.buffer, 0, &header(&self.net, now));
+        queue.write_buffer(buffer, 0, &header(&self.net, now));
         for p in changed {
-            queue.write_buffer(&self.buffer, 16 + p.at as u64 * 4, bytemuck::cast_slice(&p.values));
+            queue.write_buffer(buffer, 16 + p.at as u64 * 4, bytemuck::cast_slice(&p.values));
         }
         changed.iter().map(|p| p.values.len() * 4).sum::<usize>() + 16
     }

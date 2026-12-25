@@ -20,7 +20,7 @@ use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
 use crate::env::{EnvGpu, EnvSystems, GraphicsSettings, shader};
-use crate::streams::{Ponds, Streams};
+use crate::streams::{NetBuffer, Ponds, Streams};
 use crate::{Args, Snap};
 
 pub struct GrassPlugin;
@@ -119,7 +119,7 @@ fn spawn_grass(
     args: Res<Args>,
     device: Res<RenderDevice>,
     gpu: Res<EnvGpu>,
-    streams: Res<Streams>,
+    streams: Res<NetBuffer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<GrassMaterial>>,
 ) {
@@ -140,7 +140,7 @@ fn spawn_grass(
             cull_mode: None,
             ..default()
         },
-        extension: GrassExt { env: gpu.buffer.clone(), ground: buffer.clone(), streams: streams.buffer.clone() },
+        extension: GrassExt { env: gpu.buffer.clone(), ground: buffer.clone(), streams: streams.0.clone() },
     });
     let meshes: Vec<_> = LEVELS.iter().map(|&(share, joints)| meshes.add(blades(share, joints))).collect();
     for i in 0..TILES * TILES {
@@ -291,7 +291,7 @@ fn update_grass(
     time: Res<Time<Real>>,
     snap: Res<Snap>,
     settings: Res<GraphicsSettings>,
-    streams: Res<Streams>,
+    (streams, net): (Res<Streams>, Res<NetBuffer>),
     queue: Res<RenderQueue>,
     mut materials: ResMut<Assets<GrassMaterial>>,
     grass: Option<ResMut<Grass>>,
@@ -302,10 +302,10 @@ fn update_grass(
     let Some(mut grass) = grass else {
         return;
     };
-    if materials.get(&grass.material).is_some_and(|m| m.extension.streams.id() != streams.buffer.id())
+    if materials.get(&grass.material).is_some_and(|m| m.extension.streams.id() != net.0.id())
         && let Some(m) = materials.get_mut(&grass.material)
     {
-        m.extension.streams = streams.buffer.clone();
+        m.extension.streams = net.0.clone();
     }
     let t = &snap.0.terrain;
     let eye = camera.translation;

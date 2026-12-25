@@ -313,7 +313,6 @@ fn main() -> AppExit {
         .add_plugins((
             env::EnvPlugin,
             sky::SkyPlugin,
-            streams::StreamsPlugin,
             water::WaterPlugin,
             splash::SplashPlugin,
             weather_fx::WeatherFxPlugin,
@@ -329,6 +328,7 @@ fn main() -> AppExit {
             recording::RecordingPlugin,
         ))
         .add_plugins((
+            streams::StreamsPlugin,
             miracles::MiraclesPlugin,
             observatory::ObservatoryPlugin,
             flow::FlowPlugin,

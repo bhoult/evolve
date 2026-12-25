@@ -54,6 +54,7 @@ impl Stage {
         app.insert_resource(SoundSettings { volume: 1.0, ..default() });
         app.init_resource::<Time>();
         app.init_resource::<Snap>();
+        app.insert_resource(crate::streams::Streams::of(&snap.terrain, snap.params.water_level));
         app.init_resource::<Tape>();
         app.init_resource::<Messages<PlaySound>>();
         app.init_resource::<Messages<LightningStrike>>();

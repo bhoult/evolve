@@ -23,7 +23,7 @@ use evolve_sim::terrain::{Layer, Terrain};
 
 use crate::camera::MainCamera;
 use crate::env::{Env, EnvGpu, GraphicsSettings, shader};
-use crate::streams::{Net, Ponds, Streams};
+use crate::streams::{Net, NetBuffer, Ponds, Streams};
 use crate::upload::{self, Piece, Uploads, let_go};
 use crate::water::{Heights, WaterSystems};
 use crate::{Shown, Snap};
@@ -241,7 +241,7 @@ fn update_terrain(
     queue: Res<RenderQueue>,
     settings: Res<GraphicsSettings>,
     (time, shown, env): (Res<Time<Real>>, Res<Shown>, Res<Env>),
-    mut streams: ResMut<Streams>,
+    (mut streams, mut net_buffer): (ResMut<Streams>, ResMut<NetBuffer>),
     mut state: ResMut<TerrainState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -257,7 +257,7 @@ fn update_terrain(
     if let Some((ponds, net)) = state.finish_scan() {
         streams.ponds = ponds;
         if let Some((net, changed)) = net {
-            let bytes = streams.show(net, &changed, env.time, &queue);
+            let bytes = streams.show(net, &changed, env.time, &net_buffer, &queue);
             crate::tally(|t| t.ground_bytes += bytes);
         }
     }
@@ -267,10 +267,11 @@ fn update_terrain(
     // (Another network waits till the last one has settled, though no newer terrain comes.)
     let settled = streams.settled(env.time);
     if state.new_world(t, snap.0.world_epoch) {
-        streams.start_over((Net::new(t, level, None), Ponds::new(t, level)), &device, &queue);
+        *streams = Streams::of(t, level);
+        *net_buffer = streams.buffer(&device, &queue);
         state.start_over(&mut commands, t, &streams.ponds, &device, &queue, &heights);
         state.epoch = snap.0.world_epoch;
-        state.dress(&gpu, &ripples.0, &streams.buffer, &mut materials);
+        state.dress(&gpu, &ripples.0, &net_buffer.0, &mut materials);
     } else if (news || settled && streams.net.outdated(t, level))
         && state.scan.is_none()
         && state.sent()
