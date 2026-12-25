@@ -345,9 +345,30 @@ says yes, once the question has been in view for a second and a half. However el
 (the drawing crashes, you log out or shut down, the desktop or the terminal goes, `kill`), the
 world is saved first, as `rescued.evo`, `rescued-2.evo` or `rescued-3.evo`, and offered at the next
 start. The last three are kept, and they never replace a save of yours. A world started, loaded
-or saved less than a minute ago isn't rescued, unless you changed something in it. What can't be
-helped: a power cut or `kill -9`; and at log-out the desktop gives an app about 5 seconds, which
-isn't enough for a 5000-a-side island (3.5 GB) on a busy PC. Save those before you log out.
+or saved less than a minute ago isn't rescued, unless you changed something in it.
+
+**The world also saves itself**, for what no rescue can help: a power cut, `kill -9`, or a log-out,
+which gives an app about 5 seconds (a 5000-a-side island, 3.6 GB, takes longer on a busy PC).
+- *How often:* every 10 minutes for a small world, up to an hour for a big one (its size over a
+  megabyte a second, so at most 86 GB a day are written). While you watch, it waits up to 10
+  minutes longer for you to look away. A world that has stood still isn't saved again.
+- *Where:* in turns to `saves/autosaves/autosave-1.evo` and `autosave-2.evo`, never over a save of
+  yours. Save / Load lists them.
+- *What it costs:* the 5000-a-side island stood still for 2 s, and two threads at low priority
+  wrote it in 13 to 15 s more (both on two cores of a busy PC). Meanwhile it takes 6.6 GB of memory.
+- *After evolve was cut off,* the next start asks whether to go on with the last world: the rescued
+  one or the last autosave, whichever is newer. An autosave is first moved among the rescued
+  worlds, so that the new ones don't replace it (with three rescued already, the oldest goes).
+- *When it can't:* it stops, and says why, rather than leave the disk with less than 20 GB free or
+  take more memory than there is. Of two evolves running, only the first saves by itself.
+- Settings has the switch. `EVOLVE_AUTOSAVE_EVERY=120` saves every 120 s, to try it out.
+
+**While you were away.** Come back to the window after half an hour or more, with at least 5
+minutes gone by in the world, and a card says what became of it: how many are alive and how few or
+many there were at worst and best, who was born and what they died of, species that rose, came or
+died out, records well beaten, and settings somebody else changed (an assistant, say). A line is a
+way in: click it for the creature, or for its graph in Reports. While the window is being recorded
+it waits. `EVOLVE_AWAY=190` shows it at the start, as if you had left 190 minutes ago.
 
 ## How it works
 
@@ -589,6 +610,13 @@ muscle, healing, digging, calls and attacks), muscle energy per 100 kg per 100 m
 far the starved were from the nearest plant, what the scores of the lives let into the gene
 pool were made of (food, kills, children or travel), and the best creatures alive.
 
+The world on screen also says there what holds it up: each pause over 120 ms with what it was spent
+on (six a minute at most, the rest are counted), and every 10 minutes one line on how the time
+went and one on memory: what brains, the ground and the rest take. `EVOLVE_JOURNAL_SECONDS=60` has
+those two lines every minute. `evolve-headless` ends with the world's fingerprint (`# world`), the
+same to the bit for the same save, build and time, and with how the loose ground stands
+(`# ground`).
+
 **MCP server.** The app (and `evolve-headless --islands N --mcp PORT`) serves the
 [Model Context Protocol](https://modelcontextprotocol.io) on `http://127.0.0.1:7311/mcp`
 (`--mcp-port N` to move it, 0 to turn it off), so an AI assistant can look into the running
@@ -688,7 +716,12 @@ tool `stats_history` reads the same record. Headless runs and tests don't record
   down until it holds, so holes become bowls and heaps become mounds, and the land stays
   walkable. Ground left alone for `earth_rest` (10 minutes without being dug, piled or raised, in
   blocks of 16 grid points a side; earth sliding on its own doesn't count) weathers back toward the land as it was made, halfway in
-  `earth_recovery` (2 hours); disturbing it starts the wait over.
+  `earth_recovery` (2 hours); disturbing it starts the wait over. Slopes settle twice a simulated
+  second in blocks of 64 grid points a side, only those where something changed or still slides, and
+  on a big world 64 more in turn, so all of a 5000-a-side island is looked over in under a minute.
+  (Until 2026-12-25 one box was swept around everything that slid. On that island it grew to 10
+  million points and took 55 ms each time; now it's 13, with a tenth as many slopes left too steep.
+  The same save goes on a little differently than in builds from before.)
 - *What it can build:* pits, ponds where a hole goes below sea level, mounds, walls, ramps and
   dams. There are no tunnels or overhangs: the ground stays a smooth surface, reshaped in place.
 - *What follows:* the physics ground, plants, water and rendering follow the new shape. Freshly
@@ -802,7 +835,8 @@ the panel on the left and saved with it.
 The **Computer** button (or *Graphs over time* under Performance, folded at first, in the right panel) graphs, over the last 2 minutes to 2 hours, how much of the CPU, the GPU, RAM
 and GPU memory evolve uses against other programs (stacked: evolve in blue, everything else in
 orange on top), with the world's speed and low priority's pace below. It's read every second or two
-from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gives the same as CSV.
+from `/proc` and `nvidia-smi` while the app runs (the GPU's part every 10 s, unless this window is
+open or low priority is on: each look starts `nvidia-smi` three times); the MCP tool `machine_load` gives the same as CSV.
 
 - **GPU, brains:** every creature's brain runs on the GPU (`gpu.rs`, `brain.wgsl`). All brains of
   a world are evaluated in two batched compute dispatches per brain tick: one for every hidden
@@ -812,6 +846,10 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
   proportion to their populations; a brain that doesn't fit is trimmed. The kernels match the CPU reference (`brain::step_cpu`) to within
   5×10⁻⁶. 50 brains of 2048 neurons take 0.52 ms per tick, about 830 GB/s, close to the RTX
   5080's memory bandwidth. Without a GPU, or with `EVOLVE_CPU_BRAINS=1`, brains run on the CPU.
+  If the GPU is lost while a world runs (its driver crashes or restarts, or it hangs for a minute),
+  the brains go on on the CPU and the log says so. Every other brain tick one creature's learned
+  weights are copied back, in turns, so each loses what it learned since its turn: about the last
+  20 s with 300 creatures.
 - **GPU, drawing:** Bevy on wgpu/Vulkan, in HDR with bloom and filmic tonemapping, with custom
   shaders in `crates/evolve/src/shaders`:
   - *Sky:* a sky dome with sunrise and sunset colors, a sun and moon, stars, and clouds with some
@@ -862,7 +900,8 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
   0.2 s every second. The log (standard error) has a line on every frame over 100 ms with what took
   the time, one on the slowest frame of the start, and one every 10 minutes on how smooth the frames
   were. A window nobody sees draws
-  about once a second, and says so there.
+  about once a second, and says so there. The simulation then tells it how things stand twice a
+  second, and gives it the ground every 10 s.
 - **CPU:** one world's physics stops getting faster at about 8 threads (rapier: 4.3 ms per step
   on 1 thread, 1.2 ms on 8, still 1.2 ms on 24). So the rest of the cores run **background worlds**
   (`parallel_worlds`, default about one per 4 cores): independent copies of the simulation on
