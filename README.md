@@ -64,16 +64,17 @@ cargo run --release -p evolve-sim --bin evolve-headless -- --minutes 120 --repor
 | | |
 |---|---|
 | Right-drag / middle-drag / scroll | orbit / pan / zoom toward the cursor |
-| WASD, Q/E | move, turn |
+| WASD or the arrow keys, Q/E | move, turn; with Shift, faster (and the farther out the camera is, the faster it goes) |
+| Home | back to a view of the whole island |
 | F | follow the selected creature (opens its brain view); from farther out than 60 m, with it well off the middle of the view, the camera closes in to 25 m |
 | C | director: the camera runs itself (any camera input takes over again) |
 | M | mute; the volume slider is in the toolbar |
-| 1-8 | tools: select and drag, plant food, meat, rock, boulder, drop creature, remove, stones (the powers are in the Powers menu) |
-| Left click | use the tool. With Select, click a creature to inspect it, or hold and drag to carry it (scroll lifts it). A click within about 9 pixels of one (on a screen 900 high) takes it |
+| 1-8 | tools: select and drag, plant food, meat, rock, boulder, drop creature, remove, stones (the powers are in the Powers menu). A ring on the ground shows how far the one in hand reaches |
+| Left click | use the tool. With Select, click a creature to inspect it, or hold and drag to carry it, or a boulder (scroll lifts it). What a click would take is ringed and named under the cursor; within about 9 pixels of a creature (on a screen 900 high) is close enough |
 | Space twice, Space, `.` | pause (one press only asks: Space is easy to hit by mistake), run again, single step |
 | + / - | speed (¼× up to Max) |
-| F5 / F9 | quick save / quick load |
-| F12 | screenshot |
+| F5 / F9 | quick save / quick load (it asks first, and says how old the save is; F9 again says yes) |
+| F12 | save a picture of the window |
 | R or F10 | start / stop recording a video (also the Record button, in the toolbar and in the director's bar) |
 | H | help: a guide to the controls and to every dynamic of the world |
 | Delete, Esc | remove the selected creature; let it go (so does closing its inspector) |
@@ -119,14 +120,15 @@ places, laid out for the new size.
 - *Ambience:* wind that rises with the weather and the camera's height, in gusts, with leaves
   rustling when trees are near, and quieter at night; rain, with single drops over the wash; surf
   where the view takes in the shoreline, wave by wave, from the side the water is on; and streams
-  near the camera. Under water it's all muffled. There are no birds or insects here; the only
+  near the camera. What happens under water sounds muffled. There are no birds or insects here; the only
   voices are the creatures' own.
 - *Thunder:* follows each lightning flash after the time sound takes to travel from it, with a
   crack when close, plus distant rumbles in storms.
-- *Calls:* each creature's calls in its genetic voice: FM tones that can be pure, metallic or
-  bubbling, wavering or steady, clean or rasping, gliding up or down with the pitch its brain
-  picks.
-- *Events:* thuds when bodies hit the ground (louder for harder falls, deeper for heavier parts),
+- *Calls:* each creature's calls in its genetic voice, cried through a throat and a mouth: deep
+  from a big body and high from a small one, wavering or steady, clean or rasping, gliding up or
+  down with the pitch its brain picks.
+- *Events:* thuds when bodies hit the ground (louder for harder falls, deeper for heavier parts;
+  one fall is one thud, however many limbs land, and many at once count for less),
   bites, kills, birth chimes, a rising arpeggio for a new generation (in the chimes' own
   scale), splashes and drowning bubbles.
 - *Powers:* a great wave roars from wherever its crest is, a totem goes in with a deep drum and a
@@ -136,7 +138,7 @@ places, laid out for the new size.
   right). With distance they also lose their highs and echo more.
 - *Balance:* every sound has a target loudness, measured by a test with the broadcast loudness
   standard (ITU BS.1770, LUFS) and kept within 1.5 dB. Explosions are loudest (−10), then
-  close thunder (−12), hard landings, kills and bites (about −16), splashes (−20), and a gale (−22).
+  close thunder (−12), kills and bites (about −16), hard landings (−19), splashes (−20), and a gale (−22).
   Heavy rain sits under them at −27, and streams under everything at −30. When too much sounds at once the quietest gives way,
   and a limiter keeps the sum from clipping.
 - *Device:* plays through PipeWire or PulseAudio when available, so it follows the desktop's
@@ -241,7 +243,8 @@ panels are hidden) records the window to
 `~/Videos/evolve-<date>-<time>.mp4`, with whatever panels and overlays are showing, at 30 frames
 a second in real time. It encodes on the GPU (NVENC) through `ffmpeg`, falling back to x264, and
 drops frames rather than slowing the app if encoding falls behind. A window resize starts a new
-file. `--record FILE` records from launch. There is no sound in the video.
+file. `--record FILE` records from launch. The video has the sound too, even when the app is
+muted or there's no sound device: it's worked out a second time, for the video.
 
 **The brain view** opens when you follow a creature (F, or Follow in its inspector), or with the
 inspector's Brain view button.
@@ -333,6 +336,9 @@ complete state, physics included, so a world resumes mid-stride exactly where it
 stops only while it is turned into bytes (a third of a second for a 2.6 GB save of a 5000-a-side
 island), each part on its own core; it is compressed (zstd) and written on other threads while
 the world runs on. Loading unpacks the parts in parallel too: 2 s for that save.
+Closing the window asks first if the world hasn't been saved for over 2 minutes. If the drawing
+crashes, the world is saved before the app closes, as `rescued.evo` (then `rescued-2`, `rescued-3`,
+and no more: they never replace a save), and offered at the next start.
 
 ## How it works
 
@@ -803,9 +809,10 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
     height to them, bright on top, that drift with the wind and darken in storms. Dawn and dusk
     glow toward the sun and light the land, and the moon has a halo.
   - *Ocean:* Gerstner waves that grow with the wind, depth-tinted from turquoise shallows to deep
-    blue, with whitecaps and rain ripples, reaching the horizon. Surf runs in thin lines along the shore
-    (placed by the water's depth over the slope of its bed), and a low sun leaves a glittering
-    path. Where land runs off the edge of the map, its cut side shows layers of earth.
+    blue, reaching the horizon. Crests break into whitecaps that are carried along and left behind
+    as thinning lace. Waves break again on the way in to the beach, run up the sand and draw back,
+    leaving froth and a wet shine (placed by the water's depth over the slope of its bed). Rain
+    makes rings on the water, and a low sun leaves a glittering path. Where land runs off the edge of the map, its cut side shows layers of earth.
   - *Splashes:* creatures moving through the sea leave spreading rings; hitting the water fast
     throws spray and white water, and parts bursting out drip (splash.rs).
   - *Land:* patchy meadows, layered rock, rippled and wet sand, and cloud shadows. Near the camera
@@ -814,8 +821,10 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
     what creatures eat are the plants.
   - *Creatures:* rounded bodies, drawn within their physics shapes, with pale bellies and markings
     of their own: hunters are striped and grazers spotted, and relatives are marked alike (fainter
-    when creatures are colored by a number). Their eyes blink, and their mouths show teeth if they
-    hunt. Wounds show, and skin shines when wet. A glow along the edges tells their state, pulsing
+    when creatures are colored by a number). Their eyes look where they're going, blink, and droop
+    when they're worn out; their jaws open to eat, bite and call, and show teeth if they hunt. A
+    hard landing presses a body together and raises dust from dry ground. The dead go limp, grey and
+    sink away. Wounds show, and skin shines when wet. A glow along the edges tells their state, pulsing
     for mating and drowning. A thin rim shows the selected one. (Ray-traced, they go without
     markings.)
   - *Meat:* haunches, rib cages and steaks.
@@ -833,6 +842,15 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
   `--time-of-day F` and `--weather clear|cloudy|rain|storm` override what's shown, for
   screenshots. A frame takes 1 to 2 ms of GPU time at 1600×831 on an RTX 5080, so the
   frame rate is just the monitor's refresh rate and the GPU stays free for brains.
+
+  The world reaches the screen as snapshots, drawn a little in the past at an even pace
+  (playback.rs), so creatures move evenly when the simulation doesn't. A 5000-a-side world gives
+  the screen a new copy of its ground once a second: 100 MB for the heights alone. Threads of
+  their own find what changed in it, pack it and build the meshes, and the graphics card gets it
+  a few MB a frame (upload.rs). Done in the frame, as until 2026-12-24, it was a jerk of 0.1 to
+  0.2 s every second. The log (standard error) has a line on every frame over 100 ms with what took
+  the time, and one every 10 minutes on how smooth the frames were. A window nobody sees draws
+  about once a second, and says so there.
 - **CPU:** one world's physics stops getting faster at about 8 threads (rapier: 4.3 ms per step
   on 1 thread, 1.2 ms on 8, still 1.2 ms on 24). So the rest of the cores run **background worlds**
   (`parallel_worlds`, default about one per 4 cores): independent copies of the simulation on
