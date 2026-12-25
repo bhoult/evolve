@@ -312,6 +312,7 @@ pub fn draw(
     snap: Res<Snap>,
     args: Res<Args>,
     aim: Res<Aim>,
+    playback: Res<crate::playback::Playback>,
 ) -> Result {
     let _cost = crate::FrameCost::start("the tool's marker");
     // Nothing over a picture that's only being watched.
@@ -347,7 +348,14 @@ pub fn draw(
     if buttons.pressed(MouseButton::Right) {
         return Ok(());
     }
-    if let Some((mid, r, name)) = aim.over.and_then(|h| describe(&snap.0, h)) {
+    if let Some((mut mid, r, name)) = aim.over.and_then(|h| describe(&snap.0, h)) {
+        // Round it as it's drawn, which is a little behind where the world has it by now.
+        if let Some(Hit::Creature { id, .. }) = aim.over
+            && let Some(c) = snap.0.creatures.iter().find(|c| c.id == id)
+            && let Some(torso) = playback.torso(id)
+        {
+            mid += torso - Vec3::from_array(c.parts[0].pos);
+        }
         if tools.tool == Tool::Remove {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
             pen.mark(mid, r, &format!("Remove {name}"), "", theme::CORAL);

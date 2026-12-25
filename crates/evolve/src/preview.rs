@@ -231,6 +231,7 @@ fn rebuild_preview(
     let head = meshes.add(skin::head_mesh());
     let paddle = meshes.add(skin::paddle_mesh());
     let eye = meshes.add(skin::eye_meshes().swap_remove(skin::pick(id, 4)));
+    let lid = meshes.add(skin::lid_mesh());
     let ball = meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap());
     // Stand the body on the floor.
     let lift = Vec3::Y * sk.depth;
@@ -249,9 +250,10 @@ fn rebuild_preview(
                                 b.spawn((
                                     Mesh3d(eye.clone()),
                                     MeshMaterial3d(eye_mat.clone()),
-                                    skin::eye_transform(half, side, 1.0),
+                                    skin::eye_transform(half, side, Vec2::ZERO),
                                     layer.clone(),
                                 ));
+                                body_mat.dress(&mut b.spawn((Mesh3d(lid.clone()), skin::lid_transform(half, side, 1.0), layer.clone())));
                             }
                         }
                     }

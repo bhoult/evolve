@@ -12,6 +12,7 @@ use evolve_sim::sim::ObstacleShape;
 use evolve_sim::snapshot::CreatureView;
 
 use crate::camera::MainCamera;
+use crate::playback::Playback;
 use crate::sync::{MeatOf, ObstacleOf, PartOf, PlantOf};
 use crate::{SimLink, Snap};
 
@@ -267,12 +268,14 @@ const NEAR_MISS: f32 = 0.01;
 /// no farther off than `reach` m, where the ray strikes something. A creature seen from afar is a
 /// few pixels wide and on the move, too small to have to hit exactly. Gives its id, the part, and
 /// that part's middle.
-fn near_miss(ray: Ray3d, creatures: &[CreatureView], reach: f32) -> Option<(u64, u16, Vec3)> {
+fn near_miss(ray: Ray3d, creatures: &[CreatureView], reach: f32, playback: &Playback) -> Option<(u64, u16, Vec3)> {
     let mut best = None;
     let mut least = NEAR_MISS;
     for c in creatures {
+        // Where it's drawn, which is a little behind where the world has it by now.
+        let drawn = playback.creature(c.id, c.parts.len());
         for (k, p) in c.parts.iter().enumerate() {
-            let at = Vec3::from_array(p.pos);
+            let at = drawn.map_or(Vec3::from_array(p.pos), |d| d.part(k).0);
             let along = (at - ray.origin).dot(*ray.direction);
             if along < 0.5 || along > reach + 1.0 {
                 continue;
@@ -320,6 +323,7 @@ pub struct Picker<'w, 's> {
     plants: Query<'w, 's, &'static PlantOf>,
     meat: Query<'w, 's, &'static MeatOf>,
     obstacles: Query<'w, 's, &'static ObstacleOf>,
+    playback: Res<'w, Playback>,
 }
 
 impl Picker<'_, '_> {
@@ -352,7 +356,7 @@ impl Picker<'_, '_> {
         let near = match (tool, hit) {
             // Plants and meat are nothing to Select, so a creature beside them counts.
             (Tool::Select, None | Some(Hit::Terrain | Hit::Plant(_) | Hit::Meat(_))) | (Tool::Remove, None | Some(Hit::Terrain)) => {
-                near_miss(ray, &snap.creatures, struck.map_or(f32::MAX, |s| s.2))
+                near_miss(ray, &snap.creatures, struck.map_or(f32::MAX, |s| s.2), &self.playback)
             }
             _ => None,
         };
@@ -495,14 +499,20 @@ fn use_tool(
     match (tools.tool, kind) {
         (Tool::Select, Hit::Creature { id, part }) => {
             link.cmd(Command::Select(Some(id)));
-            let held = snap.0.creatures.iter().find(|c| c.id == id).and_then(|c| c.parts.get(part as usize));
-            let local = held.map_or(Vec3::ZERO, |p| Quat::from_array(p.rot).inverse() * (point - Vec3::from_array(p.pos)));
+            // Held by the spot that was pressed on as it's drawn.
+            let held = snap.0.creatures.iter().find(|c| c.id == id).and_then(|c| {
+                let p = c.parts.get(part as usize)?;
+                let drawn = picker.playback.creature(id, c.parts.len()).map(|d| d.part(part as usize));
+                Some(drawn.unwrap_or((Vec3::from_array(p.pos), Quat::from_array(p.rot))))
+            });
+            let local = held.map_or(Vec3::ZERO, |(pos, rot)| rot.inverse() * (point - pos));
             let target = (point + Vec3::Y * LIFT).to_array();
             grip = Some(Command::GrabCreature { creature: id, part: part as usize, local: local.to_array(), target });
         }
         (Tool::Select, Hit::Obstacle(id)) => {
             if let Some(o) = snap.0.obstacles.iter().find(|o| o.id == id && o.dynamic) {
-                let local = Quat::from_array(o.rot).inverse() * (point - Vec3::from_array(o.pos));
+                let (pos, rot) = picker.playback.stone(id).unwrap_or((Vec3::from_array(o.pos), Quat::from_array(o.rot)));
+                let local = rot.inverse() * (point - pos);
                 grip = Some(Command::GrabObstacle { obstacle: id, local: local.to_array(), target: (point + Vec3::Y * LIFT).to_array() });
             }
         }
@@ -724,6 +734,21 @@ pub mod tests {
     }
 
     #[test]
+    fn a_runner_is_picked_where_it_is_drawn() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Drawn at the start, while the world has it 5 m further on already.
+        let at = |x: f32| vec![creature(7, Vec3::new(x, 0.0, 0.0))];
+        let mut world = World::new();
+        world.insert_resource(Snap(std::sync::Arc::new(evolve_sim::Snapshot { creatures: at(0.0), ..Default::default() })));
+        world.init_resource::<Time>();
+        world.init_resource::<Playback>();
+        world.run_system_once(crate::playback::play).unwrap();
+        let down = |x: f32| Ray3d::new(Vec3::new(x, 20.0, 0.0), Dir3::NEG_Y);
+        let got = |x: f32| near_miss(down(x), &at(5.0), 40.0, world.resource::<Playback>()).map(|h| h.0);
+        assert_eq!((got(0.0), got(5.0)), (Some(7), None));
+    }
+
+    #[test]
     fn a_hill_hides_what_is_well_behind_it() {
         let at = |far: f32| Some((Some(Entity::PLACEHOLDER), Vec3::ZERO, far));
         let ground = |far: f32| Some((None, Vec3::ZERO, far));
@@ -772,7 +797,7 @@ pub mod tests {
     #[test]
     fn a_click_just_beside_a_far_creature_takes_it() {
         let ray = Ray3d::new(Vec3::ZERO, Dir3::NEG_Z);
-        let got = |c: &[CreatureView], reach: f32| near_miss(ray, c, reach).map(|h| h.0);
+        let got = |c: &[CreatureView], reach: f32| near_miss(ray, c, reach, &Playback::default()).map(|h| h.0);
         // Half a meter beside it: a few pixels from 100 m, a good way off from 5 m.
         assert_eq!(got(&[creature(1, Vec3::new(0.8, 0.0, -100.0))], 200.0), Some(1));
         assert_eq!(got(&[creature(1, Vec3::new(0.8, 0.0, -5.0))], 200.0), None);
