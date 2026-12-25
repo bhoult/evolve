@@ -18,6 +18,7 @@
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy::render::renderer::RenderQueue;
@@ -55,6 +56,11 @@ const TOO_HIGH: f32 = 130.0;
 /// Texels along a side of the far map at most, and the finest they get, m.
 const FAR_MOST: usize = 1024;
 const FAR_FINEST: f32 = 0.4;
+
+/// How often the far map is redrawn when things have only grown and bushes come and gone, s.
+const GROWN_EVERY: f64 = 20.0;
+/// The share of a core drawing it may take, whatever happens.
+const FAR_CORE: f64 = 0.2;
 
 /// How much of the far map is sent in a frame, bytes (whole pieces of it, so a little over).
 const FAR_SHARE: usize = 1 << 20;
@@ -215,6 +221,8 @@ struct Far {
     texels: Arc<Vec<u32>>,
     /// What of it is new since the one before.
     news: Vec<Piece>,
+    /// How long it took to draw, s.
+    took: f64,
 }
 
 fn far_size(size: f32) -> (usize, f32) {
@@ -224,6 +232,7 @@ fn far_size(size: f32) -> (usize, f32) {
 
 /// Draws the far map, and finds what's new in it since `was` (all of it, if that was another size).
 fn draw_far(snap: &Snapshot, light: Vec3, was: &[u32]) -> Far {
+    let began = Instant::now();
     let t = &snap.terrain;
     let (n, fine) = far_size(t.size);
     let low = Vec2::splat(-t.half());
@@ -256,7 +265,7 @@ fn draw_far(snap: &Snapshot, light: Vec3, was: &[u32]) -> Far {
         vec![(0, n * n)]
     };
     let news = upload::pieces(&runs, |k| texels[k]);
-    Far { n, texels: Arc::new(texels), news }
+    Far { n, texels: Arc::new(texels), news, took: began.elapsed().as_secs_f64() }
 }
 
 /// The shadow of a ball of leaves on the ground, by the light toward `light`: an ellipse, longer the
@@ -286,11 +295,14 @@ fn draw_shadow(map: &mut Map, b: &Ball, ground: &Terrain, light: Vec3) {
     }
 }
 
-/// What the far map shows of the world, cheaply: when it's the same there is nothing to redraw.
+/// Which trees stand and which lie, in one number: while it's the same there is no hurry to redraw
+/// the far map. (On a big world a bush comes or goes and a tree grows every moment, and each redraw is
+/// some 15 ms of a core and up to 4 MB to send: `shade_costs`.)
 fn look_of(snap: &Snapshot) -> u64 {
     let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
-    let trees = snap.trees.iter().fold(snap.world_epoch, |h, t| mix(mix(h, t.id), (t.height * 4.0) as u64 ^ (t.fallen as u64) << 32));
-    snap.plants.iter().fold(trees, |h, p| mix(h, p.id))
+    // One that has fallen lies still till it sinks away.
+    let lies = |fallen: f32| if fallen > FALLEN_FOR - 5.0 { fallen as u64 } else { fallen.min(5.0).ceil() as u64 };
+    snap.trees.iter().fold(snap.world_epoch, |h, t| mix(mix(h, t.id), lies(t.fallen)))
 }
 
 /// The same for what stands still in the near map, which shows bushes growing and meat being eaten.
@@ -324,6 +336,7 @@ struct Shade {
     look: u64,
     light: Vec3,
     drawn_at: f64,
+    took: f64,
     /// One being drawn.
     coming: Option<Mutex<Receiver<Far>>>,
     /// The near map: what stands still in it, all of it, and as sent.
@@ -353,6 +366,7 @@ impl Default for Shade {
             look: 0,
             light: Vec3::Y,
             drawn_at: 0.0,
+            took: 0.0,
             coming: None,
             still: near.clone(),
             all: near,
@@ -499,7 +513,7 @@ fn update_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64) {
             Ok(far) => {
                 shade.coming = None;
                 debug_assert!(far.n == far_size(snap.terrain.size).0);
-                shade.far = far.texels;
+                (shade.far, shade.took) = (far.texels, far.took);
                 shade.sending.queue(far.news);
             }
             Err(TryRecvError::Disconnected) => shade.coming = None,
@@ -511,13 +525,17 @@ fn update_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64) {
         return;
     }
     let since = now - shade.drawn_at;
-    let turned = light.distance(shade.light) > 0.012;
+    if since * FAR_CORE < shade.took {
+        return;
+    }
+    // (Less than a texel, for the shadow of a tall crown.)
+    let turned = light.distance(shade.light) > 0.03;
     let toppling = snap.trees.iter().any(|t| t.fallen > 0.0 && t.fallen < 5.0);
     if !(since > 0.12 && toppling || since > 0.25 && turned || since > 1.0) {
         return;
     }
-    // (A bush grows without being told apart, so now and then whatever happens.)
-    if !toppling && !turned && look_of(snap) == shade.look && since < 20.0 {
+    // Bushes far away can wait: near the camera the near map has them.
+    if !toppling && !turned && since < GROWN_EVERY && look_of(snap) == shade.look {
         return;
     }
     start_far(shade, snap, light, now);
@@ -711,6 +729,31 @@ mod tests {
             (0..NEAR * NEAR).map(|k| still.left[k] - map.left[k]).fold(0.0, f32::max)
         };
         assert!(shade_at(0.2) > 0.4 && shade_at(-1.0) < 0.01, "{} {}", shade_at(0.2), shade_at(-1.0));
+    }
+
+    /// What drawing the maps costs on a big world. Run by hand:
+    /// `cargo test --release -p evolve shade_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn shade_costs() {
+        let mut snap = world();
+        let across = 490.0;
+        snap.terrain = Arc::new(Terrain { size: across, ..(*snap.terrain).clone() });
+        let spot = |k: usize| (Vec2::new((k as f32 * 0.618_034).fract(), (k as f32 * 0.754_878).fract()) - 0.5) * across * 0.9;
+        let at = |k: usize| [spot(k).x, snap.terrain.height_at(spot(k).x, spot(k).y), spot(k).y];
+        let trees = (0..400).map(|k| TreeView { id: k as u64, pos: at(k), height: 10.0, fallen: 0.0 }).collect();
+        let plants = (0..12_000).map(|k| evolve_sim::snapshot::FoodView { id: k as u64, pos: at(k), energy: 5.0, kind: PlantKind::Grass }).collect();
+        (snap.trees, snap.plants) = (trees, plants);
+        let far = draw_far(&snap, Vec3::new(0.5, 0.7, 0.2).normalize(), &[]);
+        let again = draw_far(&snap, Vec3::new(0.5, 0.7, 0.23).normalize(), &far.texels);
+        let sent: usize = again.news.iter().map(|p| p.values.len() * 4).sum();
+        println!("far map, {} a side: {:.0} ms, {:.0} ms; {} KB of it new when the sun has moved", far.n, far.took * 1e3, again.took * 1e3, sent >> 10);
+        let mut still = Map::new(NEAR, Vec2::splat(-32.0), NEAR_FINE);
+        let began = Instant::now();
+        draw_still(&mut still, &snap);
+        println!("near map: {:.2} ms", began.elapsed().as_secs_f64() * 1e3);
+        let began = Instant::now();
+        println!("looks {} {}: {:.3} ms", look_of(&snap), near_look(&snap, still.low), began.elapsed().as_secs_f64() * 1e3);
     }
 
     #[test]
