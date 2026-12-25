@@ -192,8 +192,7 @@ fn streaks(p: vec2<f32>, way: vec2<f32>, across: f32, long: f32) -> f32 {
     return mix(v[0], v[1], smoothstep(0.25, 0.75, fract(at)));
 }
 
-/// A web of threads between round cells, a cell to the unit: 1 on the threads, 0 in the middle of
-/// a cell.
+/// A web of threads between cells, a cell to the unit: 1 on the threads, 0 in the middle of a cell.
 fn web(p: vec2<f32>) -> f32 {
     let c = vec2<i32>(floor(p));
     let f = fract(p);
@@ -211,7 +210,8 @@ fn web(p: vec2<f32>) -> f32 {
             }
         }
     }
-    return 1.0 - clamp((sqrt(next) - sqrt(near)) * 1.6, 0.0, 1.0);
+    // (Partly by how far off the middle is, which rounds the corners of the holes.)
+    return mix(1.0 - clamp((sqrt(next) - sqrt(near)) * 1.6, 0.0, 1.0), smoothstep(0.1, 0.75, sqrt(near)), 0.4);
 }
 
 /// Foam as lace: white all over where `cover` is 1, and as it thins, holes open and grow until only
@@ -233,6 +233,15 @@ fn lace(p: vec2<f32>, cover: f32, px: f32) -> f32 {
     let soft = 0.16 + 1.0 * px;
     let edge = 1.0 + soft - cover * (1.0 + 1.6 * soft);
     return mix(cover * cover * 0.9, smoothstep(edge - soft, edge + soft, last) * (0.35 + 0.65 * smoothstep(0.0, 0.6, cover)), seen);
+}
+
+/// Froth in a narrow band, as at the water's edge: small round holes, and where it thins it fades.
+/// (Eaten away like `lace`, a band narrower than the holes is cut into shards.)
+fn froth(p: vec2<f32>, cover: f32, px: f32) -> f32 {
+    if (cover <= 0.01) {
+        return 0.0;
+    }
+    return lace(p * 1.9, 0.38 + 0.47 * cover, px * 1.9) * smoothstep(0.0, 0.55, cover);
 }
 
 /// How far ahead of the top of a wave it breaks, as a part of its turn.
@@ -327,14 +336,14 @@ fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: 
     let breaks_at = (0.45 + 1.1 * sea) * (0.4 + 0.6 * facing);
     let strength = (0.5 + 0.5 * cell_rand(vec2<i32>(i32(floor(coming)), 3)).x) * (0.6 + 0.4 * facing)
         * (1.0 - smoothstep(breaks_at * 0.55, breaks_at * 1.25, depth));
-    var cover = strength * (0.6 * exp(-age * 2.6) + (0.5 + 0.1 * sea) * exp(-age * 0.42)) * (1.0 - smoothstep(0.75, 1.0, age / SWASH));
+    let cover = strength * (0.6 * exp(-age * 2.6) + (0.5 + 0.1 * sea) * exp(-age * 0.42)) * (1.0 - smoothstep(0.75, 1.0, age / SWASH));
     // The edge of the water: white as it runs up, a thread as it draws back.
     let from_edge = max(high, 0.0) / max(steep, 0.03);
     let rushing = 1.0 - smoothstep(RUN_UP * 0.8, RUN_UP * 1.7, since);
-    cover = max(cover, exp(-from_edge / (0.12 + (0.3 + 0.5 * sea) * rushing * facing + 0.4 * fw)) * mix(0.42, 0.95, rushing * facing));
+    let edge = exp(-from_edge / (0.14 + (0.3 + 0.5 * sea) * rushing * facing + 0.4 * fw)) * mix(0.32, 0.95, rushing * facing);
     // The lace rides in and out with the water.
     let ride = up * (min(tallest * run / max(steep, 0.03), 4.0) * exp(-max(depth, 0.0) * 4.0));
-    out.foam = lace(p - ride, cover, fw) * out.film;
+    out.foam = max(lace(p - ride, cover, fw), froth(p - ride, edge, fw)) * out.film;
 
     // Up the sand it left: a line of froth at the highest it got, and a shine that dries.
     if (over < 0.0 && back > 0.0) {
@@ -342,7 +351,7 @@ fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: 
         let left = 1.0 - smoothstep(0.35, 0.95, back);
         out.sheen = smoothstep(0.0, 0.25, below) * left * (1.0 - out.film);
         let x = (below - 0.12) / (0.1 + 0.12 * sea + 0.3 * fw);
-        out.foam = max(out.foam, lace(p, 0.5 * exp(-x * x) * left, fw) * smoothstep(-0.02, 0.06, below));
+        out.foam = max(out.foam, froth(p, 0.45 * exp(-x * x) * left, fw) * smoothstep(-0.02, 0.06, below));
     }
     return out;
 }
@@ -405,7 +414,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if (cut.a > 0.0) {
         return vec4<f32>(mix(cut.rgb, fog_color(-V), fog_factor(dist)), 1.0);
     }
-    let water_depth = select(bed_depth, max(bed_depth, 0.0) + 0.5 * beyond, beyond > 0.0);
+    // (Not evenly, or that would show too where the land runs up to the edge.)
+    let falls = 0.5 + 0.7 * vnoise(xz * 0.045 + 2.1);
+    let water_depth = select(bed_depth, max(bed_depth, 0.0) + falls * beyond, beyond > 0.0);
     let shore = select(shore_factor(bed_depth), 1.0, beyond > 0.0);
 
     // The beach, and the waves on it. `film` also fades the sea in over its first centimeters, so it
@@ -544,7 +555,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // Water body: turquoise over sand in the shallows, blue farther out, dark where it's deep.
-    let depth = max(water_depth, 0.0);
+    // The bed lies 10 m down or more before the map ends (terrain.rs), and past the edge there is
+    // none: by about that depth it's the open sea, or the map would show from far up as a paler
+    // square.
+    let depth = max(water_depth, 0.0) + 26.0 * smoothstep(3.0, 11.5, water_depth);
     let deep_col = vec3<f32>(0.004, 0.025, 0.055);
     let mid_col = vec3<f32>(0.006, 0.065, 0.105);
     let shallow_col = vec3<f32>(0.03, 0.26, 0.26);
