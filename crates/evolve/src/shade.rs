@@ -29,15 +29,17 @@ use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
 use crate::env::{Env, EnvGpu, EnvSystems, GraphicsSettings, ShadowQuality};
+use crate::Snap;
+use crate::playback::{Playback, Pose, play};
+use crate::sync::Lying;
 use crate::trees::tree_transform;
 use crate::upload::{self, Piece, Uploads};
-use crate::{Interp, Snap};
 
 pub struct ShadePlugin;
 
 impl Plugin for ShadePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Shade>().add_systems(Update, update_shade.after(EnvSystems));
+        app.init_resource::<Shade>().add_systems(Update, update_shade.after(EnvSystems).after(play));
     }
 }
 
@@ -335,7 +337,7 @@ struct Shade {
     near_look: u64,
     /// When, and at which moment of the world, what moves was last drawn.
     moved_at: f64,
-    moment: (u64, f32),
+    moment: (u64, f64),
     /// Where things that move were drawn into it last.
     moved: Vec<Part>,
 }
@@ -369,14 +371,14 @@ impl Default for Shade {
 fn update_shade(
     time: Res<Time<Real>>,
     snap: Res<Snap>,
-    interp: Res<Interp>,
-    clock: Res<Time>,
+    playback: Res<Playback>,
     env: Res<Env>,
     settings: Res<GraphicsSettings>,
     gpu: Res<EnvGpu>,
     queue: Res<RenderQueue>,
     mut shade: ResMut<Shade>,
     camera: Single<&Transform, With<MainCamera>>,
+    dead: Query<(&Transform, &Lying)>,
 ) {
     let _cost = crate::FrameCost::start("update_shade");
     let now = time.elapsed_secs_f64();
@@ -420,10 +422,10 @@ fn update_shade(
         shade.near_at = now;
         fresh = shade.near_look != near_look(snap, shade.still.low);
     }
-    // What moves, every other frame at most, and not while the world stands still.
-    let alpha = interp.alpha(clock.elapsed_secs_f64());
-    let moment = (snap.tick, alpha);
-    if !gone && !fresh && (moment == shade.moment || now - shade.moved_at < 0.024) {
+    // What moves, every other frame at most, and not while the world stands still (the dead sink all
+    // the same).
+    let moment = (snap.tick, playback.time());
+    if !gone && !fresh && (moment == shade.moment && dead.is_empty() || now - shade.moved_at < 0.024) {
         queue.write_buffer(&gpu.buffer, start, bytemuck::cast_slice(&head(shade.still.low)));
         return;
     }
@@ -449,7 +451,8 @@ fn update_shade(
         }
     }
     let mut touched = std::mem::take(&mut shade.moved);
-    let drawn = draw_moving(&mut shade.all, snap, &interp, alpha);
+    let mut drawn = draw_moving(&mut shade.all, snap, &playback);
+    draw_dead(&mut shade.all, t, dead.iter(), &mut drawn);
     if gone || fresh {
         touched = vec![[0, NEAR, 0, NEAR]];
     } else {
@@ -547,13 +550,17 @@ fn draw_still(map: &mut Map, snap: &Snapshot) {
     for m in snap.meat.iter().filter(|m| near(Vec3::from_array(m.pos), 2.0)) {
         // As big as sync.rs draws it (`meat_transform`).
         let size = (0.35 + (m.energy / 40.0).sqrt() * 0.5).clamp(0.3, 1.4);
-        map.draw(&Ball::new(Vec3::from_array(m.pos) + Vec3::Y * 0.15 * size, 0.38 * size, LOW, t));
+        let mut p = Vec3::from_array(m.pos);
+        let floor = t.height_at(p.x, p.z);
+        if (p.y - floor).abs() < 0.25 {
+            p.y = floor;
+        }
+        map.draw(&Ball::new(p + Vec3::Y * 0.15 * size, 0.38 * size, LOW, t));
     }
 }
 
-/// Draws creatures and stones into the near map, creatures between their last two places as sync.rs
-/// does, and tells where.
-fn draw_moving(map: &mut Map, snap: &Snapshot, interp: &Interp, alpha: f32) -> Vec<Part> {
+/// Draws creatures and stones into the near map, where sync.rs draws them, and tells where.
+fn draw_moving(map: &mut Map, snap: &Snapshot, playback: &Playback) -> Vec<Part> {
     let t = &snap.terrain;
     let mut parts = Vec::new();
     // (Looked at before anything is worked out: most of the world is outside the map.)
@@ -565,33 +572,46 @@ fn draw_moving(map: &mut Map, snap: &Snapshot, interp: &Interp, alpha: f32) -> V
             ObstacleShape::Box { half } => half[0].max(half[2]) * 1.1,
             ObstacleShape::Ball { radius } => radius,
         };
-        draw(Vec3::from_array(o.pos), radius);
+        let drawn = o.dynamic.then(|| playback.stone(o.id)).flatten();
+        draw(drawn.map_or(Vec3::from_array(o.pos), |s| s.0), radius);
     }
     for c in snap.creatures.iter().filter(|c| c.parts.first().is_some_and(|p| near(p.pos))) {
-        let before = interp.prev_index.get(&c.id).map(|&i| &interp.prev.creatures[i].parts).filter(|p| p.len() == c.parts.len());
+        let poses = playback.creature(c.id, c.parts.len());
         for (k, p) in c.parts.iter().enumerate() {
-            let (mut pos, mut rot) = (Vec3::from_array(p.pos), Quat::from_array(p.rot));
-            if let Some(b) = before {
-                pos = Vec3::from_array(b[k].pos).lerp(pos, alpha);
-                rot = Quat::from_array(b[k].rot).slerp(rot, alpha);
-            }
-            // A long part is a row of balls.
-            let (way, half, radius) = match p.shape {
-                PartShape::Capsule { half_height, radius } => (Vec3::Y, half_height, radius),
-                PartShape::Box { half } => {
-                    let long = (0..3).max_by(|&a, &b| half[a].total_cmp(&half[b])).unwrap_or(0);
-                    let thick = (half[0] * half[1] * half[2] / half[long]).sqrt();
-                    (Vec3::AXES[long], (half[long] - thick).max(0.0), thick)
-                }
-            };
-            let count = ((half / (1.3 * radius).max(1e-3)).ceil() as usize + 1).min(4);
-            for i in 0..count {
-                let s = if count == 1 { 0.0 } else { 2.0 * i as f32 / (count - 1) as f32 - 1.0 };
-                draw(pos + rot * way * (half * s), radius * 1.1);
-            }
+            let at = poses.map_or_else(|| (Vec3::from_array(p.pos), Quat::from_array(p.rot)), |b| b.part(k));
+            part_balls(p.shape, at, &mut draw);
         }
     }
     parts
+}
+
+/// A part of a body: a long one is a row of balls. `draw` gets each one's middle and size.
+fn part_balls(shape: PartShape, (pos, rot): Pose, mut draw: impl FnMut(Vec3, f32)) {
+    let (way, half, radius) = match shape {
+        PartShape::Capsule { half_height, radius } => (Vec3::Y, half_height, radius),
+        PartShape::Box { half } => {
+            let long = (0..3).max_by(|&a, &b| half[a].total_cmp(&half[b])).unwrap_or(0);
+            let thick = (half[0] * half[1] * half[2] / half[long]).sqrt();
+            (Vec3::AXES[long], (half[long] - thick).max(0.0), thick)
+        }
+    };
+    let count = ((half / (1.3 * radius).max(1e-3)).ceil() as usize + 1).min(4);
+    for i in 0..count {
+        let s = if count == 1 { 0.0 } else { 2.0 * i as f32 / (count - 1) as f32 - 1.0 };
+        draw(pos + rot * way * (half * s), radius * 1.1);
+    }
+}
+
+/// Draws the bodies of the dead, which only sync.rs still has, and adds where to `parts`. Their
+/// shade goes as they sink into the ground.
+fn draw_dead<'a>(map: &mut Map, ground: &Terrain, dead: impl Iterator<Item = (&'a Transform, &'a Lying)>, parts: &mut Vec<Part>) {
+    for (tf, lying) in dead {
+        part_balls(lying.0, (tf.translation, tf.rotation), |p, radius| {
+            let radius = radius * tf.scale.x;
+            let out = ((p.y - ground.height_at(p.x, p.z)) / radius.max(1e-3) + 1.0).clamp(0.0, 1.0);
+            parts.extend(map.draw(&Ball::new(p, radius, LOW * out, ground)));
+        });
+    }
 }
 
 /// The runs of true, as `[start, end)`.
@@ -677,11 +697,20 @@ mod tests {
         let mut all = still.clone();
         let y = snap.terrain.height_at(0.0, 20.0);
         snap.obstacles = vec![evolve_sim::snapshot::ObstacleView { id: 1, pos: [0.0, y + 0.3, 20.0], rot: [0.0, 0.0, 0.0, 1.0], shape: ObstacleShape::Ball { radius: 0.4 }, dynamic: true }];
-        let parts = draw_moving(&mut all, &snap, &Interp::default(), 1.0);
+        let parts = draw_moving(&mut all, &snap, &Playback::default());
         let changed = |i: usize, j: usize| all.left[i * NEAR + j] != still.left[i * NEAR + j];
         let inside = |i: usize, j: usize| parts.iter().any(|p| (p[0]..p[1]).contains(&i) && (p[2]..p[3]).contains(&j));
         assert!((0..NEAR).flat_map(|i| (0..NEAR).map(move |j| (i, j))).all(|(i, j)| !changed(i, j) || inside(i, j)));
         assert!((0..NEAR * NEAR).any(|k| all.left[k] < 0.4 * still.left[k]));
+        // A body is dark underneath while it lies there, and leaves nothing once it has sunk.
+        let limb = Lying(PartShape::Capsule { half_height: 0.4, radius: 0.2 });
+        let shade_at = |up: f32| {
+            let (mut map, mut parts) = (still.clone(), Vec::new());
+            let lies = Transform::from_xyz(0.0, y + up, 20.0).with_rotation(Quat::from_rotation_x(1.57));
+            draw_dead(&mut map, &snap.terrain, [(&lies, &limb)].into_iter(), &mut parts);
+            (0..NEAR * NEAR).map(|k| still.left[k] - map.left[k]).fold(0.0, f32::max)
+        };
+        assert!(shade_at(0.2) > 0.4 && shade_at(-1.0) < 0.01, "{} {}", shade_at(0.2), shade_at(-1.0));
     }
 
     #[test]

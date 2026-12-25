@@ -4,6 +4,7 @@
 mod audio;
 mod brain3d;
 mod camera;
+mod corpse;
 mod cut;
 mod director;
 mod env;
@@ -16,6 +17,7 @@ mod load_view;
 mod miracles;
 mod neural_view;
 mod observatory;
+mod playback;
 mod preview;
 #[cfg(feature = "raytracing")]
 mod raytracing;
@@ -75,34 +77,6 @@ pub struct Snap(pub Arc<Snapshot>);
 /// `log_slow_frames`. What only the eye needs is left alone while nobody does.
 #[derive(Resource)]
 pub struct Shown(pub bool);
-
-/// The snapshot before the latest one, so moving things can be drawn between the two. Snapshots
-/// arrive at the simulation's pace, not the monitor's, so drawing them raw would stutter.
-#[derive(Resource)]
-pub struct Interp {
-    pub prev: Arc<Snapshot>,
-    pub prev_index: std::collections::HashMap<u64, usize>,
-    pub arrived: f64,
-    pub interval: f64,
-}
-
-impl Default for Interp {
-    fn default() -> Self {
-        Self {
-            prev: Arc::default(),
-            prev_index: Default::default(),
-            arrived: 0.0,
-            interval: 1.0 / 60.0,
-        }
-    }
-}
-
-impl Interp {
-    /// How far to blend from the previous snapshot to the latest, 0..1.
-    pub fn alpha(&self, now: f64) -> f32 {
-        ((now - self.arrived) / self.interval).clamp(0.0, 1.0) as f32
-    }
-}
 
 #[derive(Resource, Clone, Default)]
 pub struct Args {
@@ -328,7 +302,6 @@ fn main() -> AppExit {
         .insert_resource(SimLink(runner))
         .insert_resource(observatory::Shots::new(shot_rx))
         .init_resource::<Snap>()
-        .init_resource::<Interp>()
         .insert_resource(Shown(true))
         .insert_resource(args)
         .insert_resource(visuals)
@@ -374,29 +347,12 @@ fn main() -> AppExit {
     app.run()
 }
 
-fn refresh_snapshot(link: Res<SimLink>, time: Res<Time>, mut snap: ResMut<Snap>, mut interp: ResMut<Interp>) {
+fn refresh_snapshot(link: Res<SimLink>, mut snap: ResMut<Snap>) {
     let _cost = FrameCost::start("refresh_snapshot");
     let latest = link.0.snapshot();
-    if Arc::ptr_eq(&latest, &snap.0) {
-        return;
+    if !Arc::ptr_eq(&latest, &snap.0) {
+        upload::let_go(std::mem::replace(&mut snap.0, latest));
     }
-    let now = time.elapsed_secs_f64();
-    let gap = (now - interp.arrived).clamp(0.002, 0.25);
-    interp.interval = interp.interval * 0.8 + gap * 0.2;
-    interp.arrived = now;
-    let mut prev = std::mem::replace(&mut snap.0, latest);
-    // A new or loaded world reuses ids, so never blend a creature from one world into another.
-    if prev.world_epoch != snap.0.world_epoch {
-        upload::let_go(std::mem::replace(&mut prev, snap.0.clone()));
-    }
-    upload::let_go(std::mem::replace(&mut interp.prev, prev));
-    interp.prev_index = interp
-        .prev
-        .creatures
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id, i))
-        .collect();
 }
 
 /// Times the stages of drawing a frame, which happens on a thread of its own while the next

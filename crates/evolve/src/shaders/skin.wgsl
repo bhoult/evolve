@@ -26,8 +26,10 @@ struct Skin {
     // How strong the stripes and the spots are, how fine, and an offset of the creature's own.
     pattern: vec4<f32>,
     // How wounded it is, how wet, how strongly to draw the markings, and how often its glow
-    // beats a second (below 0: steady, and it's biting).
+    // beats a second (0: it's steady).
     state: vec4<f32>,
+    // How open its mouth is, 0 to 1, and how much its glow colours its body.
+    face: vec4<f32>,
 }
 
 #ifdef BINDLESS
@@ -196,7 +198,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // A mouth across the front of the head: a hunter's is wide and toothed.
     if head > 0.5 {
         let hunter = pattern.x / max(pattern.x + pattern.y, 0.01);
-        let m = mouth(local.yz, hunter, select(0.0, 1.0, beat < 0.0), texel / size.y);
+        let m = mouth(local.yz, hunter, me.face.x, texel / size.y);
         let front = smoothstep(0.28, 0.4, local.x);
         let teeth = abs(fract(local.z * 16.0) - 0.5) * 2.0;
         let bite = smoothstep(0.45, 0.65, m.y + 0.55 * teeth);
@@ -213,10 +215,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var glow = pbr.material.emissive.rgb;
     let strength = max(max(glow.r, glow.g), glow.b);
     if strength > 0.0 {
-        c = mix(c, glow / strength * max(light, 0.12), 0.4);
-        glow *= 0.14 + 2.0 * edge * edge;
+        c = mix(c, glow / strength * max(light, 0.12), me.face.y);
+        // The less it colours the body, the closer it keeps to the rim.
+        let rim = edge * edge;
+        glow *= 0.35 * me.face.y + 2.0 * rim * mix(rim, 1.0, min(2.5 * me.face.y, 1.0));
 #ifndef PREPASS_PIPELINE
-        glow *= 1.0 - 0.45 * (0.5 + 0.5 * cos(globals.time * max(beat, 0.0) * 6.2831853)) * step(0.01, beat);
+        glow *= 1.0 - 0.45 * (0.5 + 0.5 * cos(globals.time * beat * 6.2831853)) * step(0.01, beat);
 #endif
     }
     pbr.material.emissive = vec4<f32>(glow, pbr.material.emissive.a);
