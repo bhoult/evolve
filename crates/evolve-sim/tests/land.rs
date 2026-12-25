@@ -622,6 +622,29 @@ fn water_worked_out_on_another_thread_is_the_same_every_time() {
     assert!(a.heights.iter().zip(b.heights.iter()).all(|(x, y)| x == y), "the same erosion");
 }
 
+/// The screen's copy of a fine terrain keeps sharing the ground's shape until water has cut it:
+/// writing to a shared layer copies all of it, 100 MB on a big world, every two seconds.
+#[test]
+fn water_that_cuts_nothing_leaves_the_ground_shared() {
+    let p = SimParams { world_size: 120.0, terrain_resolution: 481, ..SimParams::default() };
+    let mut t = Terrain::generate(&p, 1);
+    let mut cut = 0;
+    for k in 0..8 {
+        let copy = t.clone();
+        // The first update has nothing worked out yet, so what one asks for lands with the next.
+        let eroded = k >= 1 && (k - 1) % 3 == 2;
+        hydro::update(&mut t, &p, 1.0, 1.0, 30.0, (k % 3 == 2).then_some(30.0));
+        assert!(k == 0 || !t.water.same(&copy.water), "the water moved on");
+        let same = t.heights.same(&copy.heights) && t.eroded.same(&copy.eroded);
+        assert!(same || eroded || k == 0, "update {k} touched the ground without wearing it");
+        if !same && k > 0 {
+            cut += 1;
+            assert!(t.heights.iter().zip(copy.heights.iter()).any(|(a, b)| a != b), "update {k} copied the ground for nothing");
+        }
+    }
+    assert!(cut > 0, "the streams never cut anything, so this shows nothing");
+}
+
 /// On a terrain finer than `ground_collision_cell`, the physics ground samples every few grid
 /// points, in pieces of the same number of samples: `collision_height_at` is exactly where a ray
 /// meets it (seams between pieces included), and it stays close to the drawn ground.
