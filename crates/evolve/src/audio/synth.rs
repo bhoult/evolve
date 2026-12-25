@@ -191,7 +191,12 @@ pub fn call_length(voice: [f32; 4]) -> f32 {
 const WIND_TRIM: f32 = 0.294;
 const RAIN_TRIM: f32 = 0.410;
 const SURF_TRIM: f32 = 1.172;
-const STREAM_TRIM: f32 = 1.338;
+const STREAM_TRIM: f32 = 2.12;
+/// How the wind's loudness, and the leaves', goes with its strength: well short of in proportion.
+/// A gale is as loud as it was made; a fair day's breeze, some 4 dB louder than in proportion, is
+/// what there is to hear between two thuds.
+const WIND_CURVE: f32 = 0.86;
+const LEAF_CURVE: f32 = 0.7;
 
 /// The air: how loud everything that goes on all the time is, 0..1.
 #[derive(Default, Clone, Copy, Debug)]
@@ -1329,8 +1334,7 @@ impl Ambience {
             let leaf_gust = &mut self.leaf_gust[side];
             *leaf_gust += (gust - *leaf_gust) * (dt / if gust > *leaf_gust { 0.25 } else { 0.9 }).min(1.0);
             let blow = wind * (0.5 + 0.9 * gust) * (1.0 - 0.3 * night);
-            // (Little more than in proportion, or a fair day's breeze would be no sound at all.)
-            let air = wind.powf(1.15) * (0.35 + 1.3 * gust * gust) * WIND_TRIM * (1.0 - 0.25 * night);
+            let air = wind.powf(WIND_CURVE) * (0.35 + 1.3 * gust * gust) * WIND_TRIM * (1.0 - 0.25 * night);
             // The hollow note in it slides about with the gusts, differently on each side.
             let tune = self.tune[side].next(&mut self.pace, dt, 1.2, 3.5);
             let flutter = self.flutter[side].next(&mut self.pace, dt, 0.03, 0.14);
@@ -1338,7 +1342,7 @@ impl Ambience {
             tunes[2 + side] = Tune::new((260.0 - 50.0 * night) * 2f32.powf(0.9 * blow + 1.0 * tune), 3.5, rate);
             loud[side] = air * 1.8;
             loud[2 + side] = air * (0.3 + 1.2 * tune) * (0.8 + 0.4 * night);
-            leaf[side] = leaves * wind * (0.1 + 1.6 * *leaf_gust * *leaf_gust) * (0.35 + 0.9 * flutter) * (1.0 - 0.5 * night) * 0.1 * WIND_TRIM;
+            leaf[side] = leaves * wind.powf(LEAF_CURVE) * (0.1 + 1.6 * *leaf_gust * *leaf_gust) * (0.35 + 0.9 * flutter) * (1.0 - 0.5 * night) * 0.1 * WIND_TRIM;
         }
         let c = FourTune::new(tunes);
         let mut g = FourRamp::to(&mut self.wind_env[0], loud);
@@ -2402,7 +2406,7 @@ mod tests {
     fn the_mix_is_balanced() {
         // (what, target LUFS, measured LUFS)
         let mut all = Vec::new();
-        for (k, (name, target)) in [("wind", -22.0), ("rain", -27.0), ("surf", -24.0), ("stream", -30.0)].into_iter().enumerate() {
+        for (k, (name, target)) in [("wind", -22.0), ("rain", -27.0), ("surf", -24.0), ("stream", -26.0)].into_iter().enumerate() {
             let mut lv = [1.0, 0.0, 0.0, 0.0, 0.0];
             lv[k + 1] = 1.0;
             let mut s = synth(48_000.0, lv).0;
