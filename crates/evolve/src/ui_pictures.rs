@@ -284,6 +284,14 @@ fn every_window_at_every_size() {
         settings: AppSettings::default(),
         rec: Default::default(),
     };
+    // Following somebody from the list of species leaves the keys to the world: Esc lets go at once.
+    sc.fresh([1600, 831], 1.0);
+    let first = format!("{}", sc.snap.species[0].count);
+    sc.click(&first);
+    sc.snap = selected.clone();
+    sc.run(6);
+    let keys = KeysInUse::of(&sc.ctx);
+    assert!(sc.cam.follow && !keys.dismissable && !keys.control && !keys.typing, "{keys:?}");
     let only = std::env::var("EVOLVE_UI_ONLY").unwrap_or_default();
     let sizes: [(&str, [usize; 2], f32); 9] = [
         ("090", [1600, 831], 0.9),

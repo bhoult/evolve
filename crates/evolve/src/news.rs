@@ -170,6 +170,11 @@ impl News {
         self.items.push_back(Item { full: text.clone(), text, kind: Kind::Hint, at: now, times: 1 });
     }
 
+    /// The first words have done their work once a creature is picked: they go.
+    pub fn greeted(&mut self) {
+        self.items.retain(|i| i.kind != Kind::Hint);
+    }
+
     /// Takes in what the world has said since the last look.
     pub fn follow(&mut self, events: &[String], now: f64) {
         let new: Vec<String> = fresh(&self.seen, events).to_vec();
@@ -415,6 +420,15 @@ mod tests {
         n.tell("A meteor strikes", 5.0);
         n.tell("creature #7's brain was trimmed to fit the GPU", 5.0);
         assert_eq!(n.items.len(), 3);
+    }
+
+    #[test]
+    fn the_greeting_goes_once_a_creature_is_picked() {
+        let mut n = News::default();
+        n.greet(1.0);
+        n.tell("A meteor strikes", 2.0);
+        n.greeted();
+        assert_eq!(n.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["A meteor strikes"]);
     }
 
     #[test]

@@ -318,7 +318,7 @@ impl Plugin for UiPlugin {
 
 /// What the interface wants the keyboard for, as of the last frame drawn: a press is meant for
 /// what was on screen then.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Debug)]
 pub struct KeysInUse {
     /// A text field, or a number being typed in: every key is its.
     pub typing: bool,
@@ -335,6 +335,16 @@ pub fn keys_free(in_use: Res<KeysInUse>, keys: Res<ButtonInput<KeyCode>>) -> boo
 }
 
 impl KeysInUse {
+    fn of(ctx: &egui::Context) -> Self {
+        let focused = ctx.memory(|m| m.focused());
+        Self {
+            // Only a text field keeps a cursor under its id.
+            typing: focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some()),
+            control: focused.is_some(),
+            dismissable: focused.is_some() || ctx.is_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some()),
+        }
+    }
+
     pub fn free(&self, keys: &ButtonInput<KeyCode>) -> bool {
         use KeyCode::*;
         !self.typing && !keys.any_pressed([ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight])
@@ -342,12 +352,7 @@ impl KeysInUse {
 }
 
 fn keys_in_use(mut contexts: EguiContexts, mut in_use: ResMut<KeysInUse>) -> Result {
-    let ctx = contexts.ctx_mut()?;
-    let focused = ctx.memory(|m| m.focused());
-    // Only a text field keeps a cursor under its id.
-    in_use.typing = focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some());
-    in_use.control = focused.is_some();
-    in_use.dismissable = focused.is_some() || ctx.is_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some());
+    *in_use = KeysInUse::of(contexts.ctx_mut()?);
     Ok(())
 }
 
@@ -723,6 +728,9 @@ fn mind_the_selected(snap: &Snapshot, st: &mut UiState, cam: &mut OrbitCam, busy
         && !snap.creatures.iter().any(|c| c.id == id)
     {
         st.news.tell(format!("#{id} is no more"), real);
+    }
+    if was.is_none() && selected.is_some() {
+        st.news.greeted();
     }
     // (While it saves or loads, the world has no time to hear who was clicked.)
     if selected.is_some() || !cam.follow || busy {
@@ -1515,7 +1523,7 @@ fn stats_panel(
                     row("Plants", format!("{}", snap.plants.len()));
                     row("Meat", format!("{}", snap.meat.len()));
                     row("Rocks and stones", format!("{}", snap.obstacles.len()));
-                    row("Land", format!("{:.0} m across, {} points a side", snap.terrain.size, snap.terrain.res));
+                    row("Land", format!("{:.0} m, {} points a side", snap.terrain.size, snap.terrain.res));
                     row("Born / from sky", format!("{} / {}", s.births, s.rained));
                     let deaths: Vec<String> = [
                         (s.deaths_starved, "starved"),
