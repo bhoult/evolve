@@ -646,6 +646,7 @@ fn pick_test(
     window: Single<&Window, With<PrimaryWindow>>,
     snap: Res<Snap>,
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
+    playback: Res<Playback>,
     mut fake: ResMut<FakePointer>,
     mut start: Local<Option<(u64, Vec3)>>,
     mut from: Local<Vec2>,
@@ -666,7 +667,8 @@ fn pick_test(
             .map(|c| Vec3::from_array(c.parts[0].pos))
     };
     if f == begin {
-        let torso = snap.0.selected.as_ref().and_then(|s| torso_of(s.id));
+        // Pressed on where it's drawn, like anybody would.
+        let torso = snap.0.selected.as_ref().and_then(|s| playback.torso(s.id).or_else(|| torso_of(s.id)));
         *from = torso.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()).unwrap_or(center);
         fake.pos = Some(*from);
         fake.just_pressed = true;
