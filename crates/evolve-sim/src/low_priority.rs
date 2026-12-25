@@ -72,6 +72,10 @@ pub fn gpu_given_back() -> bool {
     GPU_GIVEN_BACK.load(Ordering::Relaxed)
 }
 
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// What the sampler saw last, for the screen; `None` with the mode off.
 pub fn status() -> Option<Status> {
     if !ENABLED.load(Ordering::Relaxed) {

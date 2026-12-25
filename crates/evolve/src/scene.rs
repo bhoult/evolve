@@ -1,7 +1,7 @@
 //! The terrain: the ground drawn as square chunks of the heightfield, each at a level of detail
-//! for its distance from the camera, with the water on it painted from a buffer the shader
-//! samples smoothly per pixel, and a second surface over deep water. The sky, sun, ocean and
-//! weather live in their own modules.
+//! for its distance from the camera, with ponds and streams painted on it by the shader, from a
+//! buffer it samples smoothly per pixel and from the network streams.rs keeps, and a second surface
+//! over deep water. The sky, sun, ocean and weather live in their own modules.
 //!
 //! A terrain can be millions of points a side's square (25 million at 5000 a side), and a new copy
 //! of it comes several times a second (once, at that size), so nothing here walks the grid on the
@@ -22,7 +22,8 @@ use bevy::shader::ShaderRef;
 use evolve_sim::terrain::{Layer, Terrain};
 
 use crate::camera::MainCamera;
-use crate::env::{EnvGpu, GraphicsSettings, shader};
+use crate::env::{Env, EnvGpu, GraphicsSettings, shader};
+use crate::streams::{Net, NetBuffer, Ponds, Streams};
 use crate::upload::{self, Piece, Uploads, let_go};
 use crate::water::{Heights, WaterSystems};
 use crate::{Shown, Snap};
@@ -35,9 +36,9 @@ pub struct ScenePlugin;
 #[derive(Component)]
 pub struct TerrainMesh;
 
-/// Water deeper than this gets a surface of its own (the lake mesh) above the ground; shallower
-/// water is painted on the ground.
-const SURFACE_DEPTH: f32 = 0.1;
+/// The coarsest stride at which deep streams have surfaces of their own (`Net::surfaces`): farther
+/// off nobody sees that they stand over their beds.
+const STREAM_STRIDE: usize = 8;
 
 /// Cells along each side of a terrain chunk.
 const CHUNK: usize = 128;
@@ -52,10 +53,13 @@ const LOD_ANGLE: f32 = 0.012;
 /// Vertices asked of the builder and not back yet, at most: what a frame may have to take in and
 /// send to the GPU at once (four chunks at full detail, some 4 MB).
 const ASKED: usize = 70_000;
-/// Heights and depths show from a step of this many to the meter: ground that crept less than 5 mm
-/// isn't sent or rebuilt (erosion wears every stream bed by less than that every update, which kept
-/// every chunk with a stream in it building all the time).
+/// Heights show from a step of this many to the meter: ground that crept less than 5 mm isn't sent
+/// or rebuilt (erosion wears every stream bed by less than that every update, which kept every chunk
+/// with a stream in it building all the time).
 const HEIGHT_STEPS: f32 = 200.0;
+/// So do the depths of ponds, and how wet the ground is.
+const DEPTH_STEPS: f32 = 400.0;
+const WET_STEPS: f32 = 64.0;
 /// Unchanged points sent along rather than starting another write (see `upload::WRITE_COST`).
 const GAP: usize = upload::WRITE_COST / 4;
 
@@ -65,14 +69,17 @@ const GAP: usize = upload::WRITE_COST / 4;
 pub struct TerrainExt {
     #[storage(100, read_only, buffer)]
     env: Buffer,
-    /// Water depth and soil moisture at every grid point (see `pack_surface`), which the shader
-    /// interpolates smoothly per pixel: interpolated per vertex across triangles, stream banks
+    /// The depth of ponds and soil moisture at every grid point (see `pack_surface`), which the
+    /// shader interpolates smoothly per pixel: interpolated per vertex across triangles, banks
     /// zigzagged with the triangulation.
     #[storage(101, read_only, buffer)]
     surface: Buffer,
     /// Where creatures stir the water (splash.rs), for ripples on lakes, ponds and streams.
     #[storage(102, read_only, buffer)]
     ripples: Buffer,
+    /// Where streams run, and which water the sea's waves get to (streams.rs).
+    #[storage(103, read_only, buffer)]
+    streams: Buffer,
 }
 
 impl MaterialExtension for TerrainExt {
@@ -102,8 +109,8 @@ struct Chunk {
     at: Square,
     /// The stride its ground mesh was built at, 0 before it has been.
     stride: usize,
-    /// The ground (heights, dug earth, trampling) or the deep water changed since it was last
-    /// asked of the builder.
+    /// The ground (heights, dug earth, trampling) or the surface of its water changed since it was
+    /// last asked of the builder.
     stale: bool,
     lake_stale: bool,
     /// The builder is at it.
@@ -143,6 +150,9 @@ struct Scan {
     chunks: Vec<(bool, bool)>,
     surface: Vec<Piece>,
     heights: Vec<Piece>,
+    /// The ponds of the newer copy, and another network of streams with its words that changed.
+    ponds: Arc<Ponds>,
+    net: Option<(Arc<Net>, Vec<Piece>)>,
     /// How long finding it took, ms.
     took: f32,
 }
@@ -162,6 +172,8 @@ struct Ask {
     chunk: usize,
     at: Square,
     terrain: Arc<Terrain>,
+    net: Arc<Net>,
+    ponds: Arc<Ponds>,
     stride: usize,
     ground: bool,
     tint: bool,
@@ -187,10 +199,10 @@ impl Builder {
                 for a in asked {
                     let mesh = a.ground.then(|| ground_mesh(&a.terrain, a.at, a.stride, a.tint));
                     // The deep water's surface sits on the ground, so it's rebuilt with it.
-                    let lake = lake_mesh(&a.terrain, a.at, a.stride);
+                    let lake = lake_mesh(&a.terrain, &a.net, &a.ponds, a.at, a.stride);
                     let vertices = vertices(a.at, a.stride);
                     // Dropped here, not after the answer is out: this may be the last to hold it.
-                    drop(a.terrain);
+                    drop((a.terrain, a.net, a.ponds));
                     if tx.send(Built { set: a.set, chunk: a.chunk, stride: a.stride, ground: mesh, lake, vertices }).is_err() {
                         break;
                     }
@@ -228,7 +240,8 @@ fn update_terrain(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     settings: Res<GraphicsSettings>,
-    (time, shown): (Res<Time<Real>>, Res<Shown>),
+    (time, shown, env): (Res<Time<Real>>, Res<Shown>, Res<Env>),
+    (mut streams, mut net_buffer): (ResMut<Streams>, ResMut<NetBuffer>),
     mut state: ResMut<TerrainState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -241,16 +254,31 @@ fn update_terrain(
         return;
     }
     let state = &mut *state;
-    state.finish_scan();
+    if let Some((ponds, net)) = state.finish_scan() {
+        streams.ponds = ponds;
+        if let Some((net, changed)) = net {
+            let bytes = streams.show(net, &changed, env.time, &net_buffer, &queue);
+            crate::tally(|t| t.ground_bytes += bytes);
+        }
+    }
     let now = time.elapsed_secs_f64();
+    let level = snap.0.params.water_level;
     let news = !state.built_from.as_ref().is_some_and(|b| Arc::ptr_eq(b, t));
+    // (Another network waits till the last one has settled, though no newer terrain comes.)
+    let settled = streams.settled(env.time);
     if state.new_world(t, snap.0.world_epoch) {
-        state.start_over(&mut commands, t, &device, &queue, &heights);
+        *streams = Streams::of(t, level);
+        *net_buffer = streams.buffer(&device, &queue);
+        state.start_over(&mut commands, t, &streams.ponds, &device, &queue, &heights);
         state.epoch = snap.0.world_epoch;
-        state.dress(&gpu, &ripples.0, &mut materials);
-    } else if news && state.scan.is_none() && state.sent() && (shown.0 || now - *taken_in > HIDDEN_EVERY) {
+        state.dress(&gpu, &ripples.0, &net_buffer.0, &mut materials);
+    } else if (news || settled && streams.net.outdated(t, level))
+        && state.scan.is_none()
+        && state.sent()
+        && (shown.0 || now - *taken_in > HIDDEN_EVERY)
+    {
         *taken_in = now;
-        state.look_for_changes(t);
+        state.look_for_changes(t, level, (streams.net.clone(), streams.ponds.clone()), settled);
     }
     if let Some(surface) = &state.surface
         && !state.sent()
@@ -274,7 +302,7 @@ fn update_terrain(
     }
     state.take_built(&mut commands, &mut meshes);
     if let Some(cam) = camera.iter().next() {
-        state.ask_for_chunks(t, cam.translation());
+        state.ask_for_chunks(t, &streams, cam.translation());
     }
 }
 
@@ -292,8 +320,8 @@ impl TerrainState {
     }
 
     /// Looks for what changed since `built_from` (which goes along, to be dropped there), on a
-    /// thread of its own.
-    fn look_for_changes(&mut self, t: &Arc<Terrain>) {
+    /// thread of its own; in the ponds too, and in the streams if those shown have `settled`.
+    fn look_for_changes(&mut self, t: &Arc<Terrain>, water_level: f32, (net, was): (Arc<Net>, Arc<Ponds>), settled: bool) {
         let Some(old) = self.built_from.take() else {
             return;
         };
@@ -301,26 +329,39 @@ impl TerrainState {
         let (tx, rx) = channel();
         let newer = t.clone();
         std::thread::spawn(move || {
-            let found = scan(&old, &newer, &squares);
-            drop((old, newer));
+            let ponds = if was.of(&newer, water_level) { was.clone() } else { Arc::new(Ponds::new(&newer, water_level)) };
+            let mut found = scan(&old, &newer, (&was, ponds), &squares);
+            if settled && net.outdated(&newer, water_level) {
+                let mut next = Net::new(&newer, water_level, Some(&net));
+                let changed = next.changed(&net);
+                // Streams deep enough to have surfaces, higher or lower or elsewhere now.
+                for (low, high) in next.rebuilt(&net) {
+                    for (at, chunk) in squares.iter().zip(&mut found.chunks) {
+                        let (a, b) = corners(&newer, *at);
+                        chunk.1 |= low.cmple(b).all() && high.cmpge(a).all();
+                    }
+                }
+                found.net = Some((Arc::new(next), changed));
+            }
+            drop((old, newer, net, was));
             let _ = tx.send(found);
         });
         self.scan = Some((t.clone(), Mutex::new(rx)));
     }
 
     /// Takes in what a scan found, once it's done: marks the chunks that changed, and queues the
-    /// water and heights that did. The chunks now stand for the newer copy.
-    fn finish_scan(&mut self) {
-        let Some((newer, rx)) = &self.scan else {
-            return;
-        };
+    /// water and heights that did. The chunks now stand for the newer copy. Returns its ponds, and
+    /// the streams if they're others now.
+    #[allow(clippy::type_complexity)]
+    fn finish_scan(&mut self) -> Option<(Arc<Ponds>, Option<(Arc<Net>, Vec<Piece>)>)> {
+        let (newer, rx) = self.scan.as_ref()?;
         let scan = match rx.lock().map_or(Err(TryRecvError::Disconnected), |rx| rx.try_recv()) {
             Ok(scan) => scan,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return None,
             // It panicked (which is on stderr), and took the older copy with it: start over.
             Err(TryRecvError::Disconnected) => {
                 self.scan = None;
-                return;
+                return None;
             }
         };
         self.built_from = Some(newer.clone());
@@ -336,10 +377,19 @@ impl TerrainState {
         self.surface_uploads.queue(scan.surface);
         self.height_uploads.queue(scan.heights);
         self.scan = None;
+        Some((scan.ponds, scan.net))
     }
 
     /// A new world: a fresh set of chunks, and its water, wetness and heights sent whole.
-    fn start_over(&mut self, commands: &mut Commands, t: &Arc<Terrain>, device: &RenderDevice, queue: &RenderQueue, heights: &Res<Heights>) {
+    fn start_over(
+        &mut self,
+        commands: &mut Commands,
+        t: &Arc<Terrain>,
+        ponds: &Ponds,
+        device: &RenderDevice,
+        queue: &RenderQueue,
+        heights: &Res<Heights>,
+    ) {
         let_go((self.built_from.replace(t.clone()), self.scan.take()));
         for c in self.chunks.drain(..) {
             for (e, _) in c.ground.into_iter().chain(c.lake) {
@@ -352,7 +402,7 @@ impl TerrainState {
         self.height_uploads.clear();
         let packed: Vec<u32> = {
             use rayon::prelude::*;
-            (0..t.res * t.res).into_par_iter().map(|k| pack_surface(t, k)).collect()
+            (0..t.res * t.res).into_par_iter().map(|k| pack_surface(t, ponds, k)).collect()
         };
         let bytes: &[u8] = bytemuck::cast_slice(&packed);
         match &self.surface {
@@ -372,17 +422,18 @@ impl TerrainState {
         }
     }
 
-    /// Makes the materials, or hands them the surface buffer if it's another.
-    fn dress(&mut self, gpu: &EnvGpu, ripples: &Buffer, materials: &mut Assets<TerrainMaterial>) {
+    /// Makes the materials, or hands them the buffers of water and streams if they're others.
+    fn dress(&mut self, gpu: &EnvGpu, ripples: &Buffer, streams: &Buffer, materials: &mut Assets<TerrainMaterial>) {
         let surface = self.surface.clone().expect("made with the first terrain");
         for h in self.material.iter().chain(&self.lake_material) {
-            if materials.get(h).is_some_and(|m| m.extension.surface.id() != surface.id())
+            if materials.get(h).is_some_and(|m| m.extension.surface.id() != surface.id() || m.extension.streams.id() != streams.id())
                 && let Some(m) = materials.get_mut(h)
             {
                 m.extension.surface = surface.clone();
+                m.extension.streams = streams.clone();
             }
         }
-        let ext = || TerrainExt { env: gpu.buffer.clone(), surface: surface.clone(), ripples: ripples.clone() };
+        let ext = || TerrainExt { env: gpu.buffer.clone(), surface: surface.clone(), ripples: ripples.clone(), streams: streams.clone() };
         if self.material.is_none() {
             self.material = Some(materials.add(ExtendedMaterial {
                 base: StandardMaterial {
@@ -408,7 +459,7 @@ impl TerrainState {
 
     /// Asks for the chunks that changed or want another level of detail, nearest first, as far as
     /// `ASKED` goes.
-    fn ask_for_chunks(&mut self, t: &Arc<Terrain>, eye: Vec3) {
+    fn ask_for_chunks(&mut self, t: &Arc<Terrain>, streams: &Streams, eye: Vec3) {
         let builder = self.builder.get_or_insert_with(Builder::start);
         if builder.asked >= ASKED {
             return;
@@ -434,7 +485,8 @@ impl TerrainState {
                 break;
             }
             let ground = ch.stride != stride || ch.stale;
-            let ask = Ask { set: self.set, chunk: c, at: ch.at, terrain: t.clone(), stride, ground, tint: self.lod_tint };
+            let (net, ponds) = (streams.net.clone(), streams.ponds.clone());
+            let ask = Ask { set: self.set, chunk: c, at: ch.at, terrain: t.clone(), net, ponds, stride, ground, tint: self.lod_tint };
             if builder.ask.send(ask).is_err() {
                 self.builder_gone();
                 return;
@@ -542,28 +594,44 @@ fn differ(layers: &Pairs, a: usize, b: usize) -> bool {
     layers.iter().any(|&(old, new)| bits(old, a, b) != bits(new, a, b))
 }
 
-/// What changed between two copies of the same world (see `Scan`).
-fn scan(old: &Terrain, t: &Terrain, squares: &[Square]) -> Scan {
+/// The rows of a grid `n` a side that its points `a` up to `b` fall in, each with its first column
+/// among them and the one past its last.
+fn rows(n: usize, a: usize, b: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    (a / n..b.div_ceil(n)).map(move |i| (i, a.max(i * n) - i * n, b.min((i + 1) * n) - i * n))
+}
+
+/// What changed between two copies of the same world (see `Scan`), whose ponds were and are `ponds`.
+fn scan(old: &Terrain, t: &Terrain, ponds: (&Ponds, Arc<Ponds>), squares: &[Square]) -> Scan {
     let started = std::time::Instant::now();
+    let now = ponds.1;
+    let ponds = (ponds.0, &*now);
     let ground = unshared([(&old.heights, &t.heights), (&old.eroded, &t.eroded), (&old.wear, &t.wear)]);
-    let water = unshared([(&old.water, &t.water)]);
-    let surface = unshared([(&old.water, &t.water), (&old.moisture, &t.moisture)]);
+    let wetness = unshared([(&old.moisture, &t.moisture)]);
     let heights = unshared([(&old.heights, &t.heights)]);
     let n = t.res * t.res;
     // All of it if a layer has just appeared (an older save's first hydrology).
-    let grown = old.water.len() != t.water.len() || old.moisture.len() != t.moisture.len();
+    let grown = old.moisture.len() != t.moisture.len();
     let surface_runs = if grown {
         vec![(0, n)]
     } else {
-        upload::changed_runs(n, GAP, |a, b| !differ(&surface, a, b), |k| surface_changed(old, t, k))
+        let same = |a, b| !differ(&wetness, a, b) && !rows(t.res, a, b).any(|(i, j0, j1)| ponds_differ(&heights, ponds, t.res, i, j0, j1));
+        upload::changed_runs(n, GAP, same, |k| surface_changed(old, t, ponds, k))
     };
     let height_runs = upload::changed_runs(n, GAP, |a, b| !differ(&heights, a, b), |k| stepped(old.heights[k], t.heights[k], HEIGHT_STEPS));
     Scan {
-        chunks: squares.iter().map(|&r| chunk_changes(old, t, (&ground, &water), r)).collect(),
-        surface: upload::pieces(&surface_runs, |k| pack_surface(t, k)),
+        chunks: squares.iter().map(|&r| chunk_changes(old, t, (&ground, &heights), ponds, r)).collect(),
+        surface: upload::pieces(&surface_runs, |k| pack_surface(t, ponds.1, k)),
         heights: upload::pieces(&height_runs, |k| t.heights[k].to_bits()),
+        ponds: now,
+        net: None,
         took: started.elapsed().as_secs_f32() * 1000.0,
     }
+}
+
+/// Whether the depth of any pond may have changed at the points of row `i` from column `a` up to
+/// `b`: its water, or its bed.
+fn ponds_differ(heights: &Pairs, (was, now): (&Ponds, &Ponds), res: usize, i: usize, a: usize, b: usize) -> bool {
+    now.differ(was, i, a, b) || now.any(i, a, b) && differ(heights, i * res + a, i * res + b)
 }
 
 /// Whether two copies of a terrain on the same grid are the same world, judged from a few
@@ -624,32 +692,29 @@ fn ground_changed(old: &Terrain, t: &Terrain, k: usize) -> bool {
         || layer(&old.wear, k) != layer(&t.wear, k) && stepped(old.worn(k), t.worn(k), 64.0)
 }
 
-/// Whether a point's water visibly changed where it's deep enough to have a surface of its own
-/// (or nearly): what the lake mesh shows.
-fn lake_changed(old: &Terrain, t: &Terrain, k: usize) -> bool {
-    let depth = |t: &Terrain| t.water.get(k).copied().filter(|&w| w > SURFACE_DEPTH * 0.5).unwrap_or(0.0);
-    stepped(depth(old), depth(t), 200.0)
+/// Whether the depth of a pond, or how far its bank rises over it, or the soil's wetness changed
+/// visibly at a point (wetness drifts a little everywhere; a coarse step of it is what shows).
+fn surface_changed(old: &Terrain, t: &Terrain, (was, now): (&Ponds, &Ponds), k: usize) -> bool {
+    let (i, j) = (k / t.res, k % t.res);
+    let wet = |t: &Terrain| t.moisture.get(k).copied().unwrap_or(0.0);
+    stepped(was.depth(old, i, j), now.depth(t, i, j), DEPTH_STEPS) || stepped(wet(old), wet(t), WET_STEPS)
 }
 
-/// Whether a point's water or wetness visibly changed on the ground (wetness drifts a little
-/// everywhere; a coarse step of it is what shows).
-fn surface_changed(old: &Terrain, t: &Terrain, k: usize) -> bool {
-    let layer = |l: &[f32]| l.get(k).copied().unwrap_or(0.0);
-    stepped(layer(&old.water), layer(&t.water), 400.0) || stepped(layer(&old.moisture), layer(&t.moisture), 64.0)
-}
-
-/// Whether a chunk's ground (heights or look) and its deep water changed between two copies of
-/// the same world, whose `layers` of either differ. Its points and the ring around them, whose
-/// heights shape its normals.
-fn chunk_changes(old: &Terrain, t: &Terrain, layers: (&Pairs, &Pairs), Square { i0, j0, ni, nj }: Square) -> (bool, bool) {
+/// Whether a chunk's ground (heights or look) and the ponds in it changed between two copies of
+/// the same world, whose `layers` (all that shapes the ground, and the heights alone) differ. Its
+/// points and the ring around them, whose heights shape its normals.
+fn chunk_changes(old: &Terrain, t: &Terrain, layers: (&Pairs, &Pairs), ponds: (&Ponds, &Ponds), Square { i0, j0, ni, nj }: Square) -> (bool, bool) {
     let n = t.res;
     let (i_lo, i_hi) = (i0.saturating_sub(1), (i0 + ni + 1).min(n - 1));
     let (j_lo, j_hi) = (j0.saturating_sub(1), (j0 + nj + 1).min(n - 1));
+    let deep = |p: &Ponds, t: &Terrain, i, j| p.depth(t, i, j).max(0.0);
     let (mut ground, mut lake) = (false, false);
     for i in i_lo..=i_hi {
         let (a, b) = (i * n + j_lo, i * n + j_hi + 1);
         ground = ground || differ(layers.0, a, b) && (a..b).any(|k| ground_changed(old, t, k));
-        lake = lake || differ(layers.1, a, b) && (a..b).any(|k| lake_changed(old, t, k));
+        lake = lake
+            || ponds_differ(layers.1, ponds, n, i, j_lo, j_hi + 1)
+                && (j_lo..=j_hi).any(|j| stepped(deep(ponds.0, old, i, j), deep(ponds.1, t, i, j), HEIGHT_STEPS));
         if ground && lake {
             break;
         }
@@ -657,10 +722,10 @@ fn chunk_changes(old: &Terrain, t: &Terrain, layers: (&Pairs, &Pairs), Square { 
     (ground, lake)
 }
 
-/// Water depth and soil moisture of one grid point as two half floats in a u32, the layout the
-/// shader unpacks with `unpack2x16float`.
-fn pack_surface(t: &Terrain, k: usize) -> u32 {
-    let w = half::f16::from_f32(t.water.get(k).copied().unwrap_or(0.0)).to_bits() as u32;
+/// The depth of a pond (below 0 on its bank, see `Ponds::depth`) and soil moisture at one grid
+/// point as two half floats in a u32, the layout the shader unpacks with `unpack2x16float`.
+fn pack_surface(t: &Terrain, ponds: &Ponds, k: usize) -> u32 {
+    let w = half::f16::from_f32(ponds.depth(t, k / t.res, k % t.res)).to_bits() as u32;
     let m = half::f16::from_f32(t.moisture.get(k).copied().unwrap_or(0.0)).to_bits() as u32;
     w | (m << 16)
 }
@@ -810,69 +875,78 @@ fn ground_mesh(t: &Terrain, c: Square, stride: usize, tint: bool) -> Mesh {
     }
 }
 
-/// The surface of a chunk's water deeper than `SURFACE_DEPTH`, on its grid at `stride`: the
-/// ground plus the water there, or tucked just under the ground where there's none (so it meets
-/// the bank in between). Its UV is (depth, -1), the -1 telling the shader it's a water surface.
-/// Lakes and ponds lie level; deep streams follow their bed. None if the chunk has no deep water.
-fn lake_mesh(t: &Terrain, c: Square, stride: usize) -> Option<Mesh> {
-    let n = t.res;
-    let water = |k: usize| t.water.get(k).copied().unwrap_or(0.0);
-    let (i_lo, i_hi) = (c.i0.saturating_sub(1), (c.i0 + c.ni + 1).min(n - 1));
-    let (j_lo, j_hi) = (c.j0.saturating_sub(1), (c.j0 + c.nj + 1).min(n - 1));
-    let any = (i_lo..=i_hi).any(|i| (j_lo..=j_hi).any(|j| water(i * n + j) > SURFACE_DEPTH));
-    if !any {
-        return None;
-    }
-    let surface = |k: usize| (water(k) > SURFACE_DEPTH).then(|| t.heights[k] + water(k));
+/// A chunk's corners on the map, low and high.
+fn corners(t: &Terrain, c: Square) -> (Vec2, Vec2) {
+    let ((x0, z0), (x1, z1)) = (grid_point_xz(t, c.i0, c.j0), grid_point_xz(t, c.i0 + c.ni, c.j0 + c.nj));
+    (Vec2::new(x0, z0), Vec2::new(x1, z1))
+}
+
+/// The surfaces of a chunk's water that stand over the ground, None if there are none. Ponds and
+/// lakes lie level, on the chunk's grid at `stride`, in the cells with a corner under water; where
+/// the bank rises out of them the ground hides the rest. Their UV is (depth, -1). Deep streams are
+/// strips along the way they run (`Net::surfaces`), UV (0, -2).
+fn lake_mesh(t: &Terrain, net: &Net, ponds: &Ponds, c: Square, stride: usize) -> Option<Mesh> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
     let rows = lines(c.i0, c.ni, stride);
     let cols = lines(c.j0, c.nj, stride);
-    let (nr, nc) = (rows.len(), cols.len());
-    let mut positions = Vec::with_capacity(nr * nc);
-    let mut normals = Vec::with_capacity(nr * nc);
-    let mut uvs = Vec::with_capacity(nr * nc);
-    let e = t.cell() * 0.5 * stride as f32;
-    for &i in &rows {
-        for &j in &cols {
-            let k = i * n + j;
-            let (x, z) = grid_point_xz(t, i, j);
-            let w = water(k);
-            let pooled = t.pooled.get(k).copied().unwrap_or(0.0);
-            let deep = w > SURFACE_DEPTH;
-            // Next to water, a dry point whose ground rises above it keeps the water's level, so
-            // the surface meets the bank where the bank crosses it (the ground hides the rest)
-            // instead of slanting up the bank in a bright sliver. Elsewhere it sits under the
-            // ground. (Neighbours at full detail, whatever the stride.)
-            let height = if deep {
-                t.heights[k] + w
-            } else {
-                let mut level = f32::MIN;
-                for ii in i.saturating_sub(1)..(i + 2).min(n) {
-                    for jj in j.saturating_sub(1)..(j + 2).min(n) {
-                        if let Some(l) = surface(ii * n + jj) {
-                            level = level.max(l);
-                        }
-                    }
+    let dry = -1.0;
+    let depths: Vec<Vec<f32>> = rows
+        .iter()
+        .map(|&i| if ponds.any(i, c.j0, c.j0 + c.nj + 1) { cols.iter().map(|&j| ponds.depth(t, i, j)).collect() } else { vec![dry; cols.len()] })
+        .collect();
+    let mut made = vec![u32::MAX; rows.len() * cols.len()];
+    for a in 0..rows.len() - 1 {
+        for b in 0..cols.len() - 1 {
+            let cell = [(a, b), (a, b + 1), (a + 1, b), (a + 1, b + 1)];
+            if cell.iter().all(|&(a, b)| depths[a][b] <= 0.0) {
+                continue;
+            }
+            let [p00, p01, p10, p11] = cell.map(|(a, b)| {
+                let at = &mut made[a * cols.len() + b];
+                if *at == u32::MAX {
+                    *at = positions.len() as u32;
+                    let (i, j) = (rows[a], cols[b]);
+                    let (x, z) = grid_point_xz(t, i, j);
+                    let ground = t.heights[i * t.res + j];
+                    positions.push([x, ponds.level_at(i, j).unwrap_or(ground - 0.3), z]);
+                    normals.push([0.0, 1.0, 0.0]);
+                    uvs.push([depths[a][b].max(0.0), -1.0]);
                 }
-                if level > f32::MIN && t.heights[k] >= level { level } else { t.heights[k] - 0.3 }
-            };
-            positions.push([x, height, z]);
-            normals.push(if pooled >= w - 1e-3 { [0.0, 1.0, 0.0] } else { normal(t, x, z, e) });
-            uvs.push([if deep { w } else { 0.0 }, -1.0]);
+                *at
+            });
+            indices.extend_from_slice(&[p00, p10, p01, p10, p11, p01]);
         }
     }
-    let idx = |a: usize, b: usize| (a * nc + b) as u32;
-    let mut indices = Vec::with_capacity((nr - 1) * (nc - 1) * 6);
-    for a in 0..nr - 1 {
-        for b in 0..nc - 1 {
-            indices.extend_from_slice(&[idx(a, b), idx(a + 1, b), idx(a, b + 1)]);
-            indices.extend_from_slice(&[idx(a + 1, b), idx(a + 1, b + 1), idx(a, b + 1)]);
-        }
+    if stride <= STREAM_STRIDE {
+        let (low, high) = corners(t, c);
+        net.surfaces(t, low, high, |points, across| {
+            let first = positions.len() as u32;
+            for p in points {
+                positions.push(*p);
+                normals.push(normal(t, p[0], p[2], t.cell().max(0.4)));
+                uvs.push([0.0, -2.0]);
+            }
+            for row in 0..points.len() / across - 1 {
+                for k in 0..across - 1 {
+                    let a = first + (row * across + k) as u32;
+                    let next = a + across as u32;
+                    indices.extend_from_slice(&[a, a + 1, next, next, a + 1, next + 1]);
+                }
+            }
+        });
     }
+    if indices.is_empty() {
+        return None;
+    }
+    let count = positions.len();
     Some(
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0f32; 4]; nr * nc])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0f32; 4]; count])
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
             .with_inserted_indices(Indices::U32(indices)),
     )
@@ -882,6 +956,7 @@ fn lake_mesh(t: &Terrain, c: Square, stride: usize) -> Option<Mesh> {
 mod tests {
     use super::*;
     use evolve_sim::SimParams;
+    use evolve_sim::hydro::{self, Runs};
     use std::time::Instant;
 
     fn terrain(res: u32, size: f32) -> Terrain {
@@ -941,29 +1016,58 @@ mod tests {
     #[test]
     fn packed_water_unpacks_to_what_it_was() {
         let mut t = terrain(65, 100.0);
-        t.water = vec![0.0; t.res * t.res].into();
-        t.moisture = vec![0.0; t.res * t.res].into();
-        t.water[10] = 0.37;
-        t.moisture[10] = 0.8;
-        let v = pack_surface(&t, 10);
+        t.ensure_layers();
+        let k = (0..t.heights.len()).find(|&k| t.heights[k] > SEA + 1.0 && k % 65 > 2).expect("land");
+        t.moisture[k] = 0.8;
+        t.runs = pond(&t, k, 1, 0.37);
+        let v = pack_surface(&t, &Ponds::new(&t, SEA), k);
         let w = half::f16::from_bits((v & 0xffff) as u16).to_f32();
         let m = half::f16::from_bits((v >> 16) as u16).to_f32();
         assert!((w - 0.37).abs() < 1e-3 && (m - 0.8).abs() < 1e-3);
+        // Far from it there's none, and on its bank how far that rises over the water.
+        let depths: Vec<f32> = (0..65 * 65).map(|k| Ponds::new(&t, SEA).depth(&t, k / 65, k % 65)).collect();
+        assert_eq!(depths[65 * 64], crate::streams::DRY);
+        assert!(depths.iter().any(|&d| d < 0.0 && d > crate::streams::DRY));
     }
 
-    /// What a second does to a big world's ground (see `hydro::spread_back`): every stream a little
-    /// deeper or shallower and its bed worn by a hair, a stripe of rows wetter and their trampling
-    /// faded, and here and there a creature digging or treading. `k` picks which second.
+    /// The sea's level in these tests.
+    const SEA: f32 = 5.0;
+
+    /// Water `deep` m deep at the point of the coarse grid nearest to point `k` of the ground, and
+    /// standing over whatever lies lower than that within `reach` points of it; no streams.
+    fn pond(t: &Terrain, k: usize, reach: isize, deep: f32) -> Option<Arc<Runs>> {
+        let res = hydro::grid_res(t);
+        let step = t.size / (res - 1) as f32;
+        let ground = |i: usize, j: usize| t.height_at(j as f32 * step - t.half(), i as f32 * step - t.half());
+        let near = |v: usize| ((v as f32 * t.cell() / step).round() as usize).min(res - 1);
+        let (ci, cj) = (near(k / t.res), near(k % t.res));
+        let top = ground(ci, cj) + deep;
+        let mut level = t.runs.as_ref().map_or_else(|| vec![f32::MIN; res * res], |r| r.level.clone());
+        for i in ci.saturating_add_signed(-reach)..(ci + reach as usize + 1).min(res) {
+            for j in cj.saturating_add_signed(-reach)..(cj + reach as usize + 1).min(res) {
+                let h = ground(i, j);
+                level[i * res + j] = if h < top && h > SEA { top } else { f32::MIN };
+            }
+        }
+        let count = res * res;
+        Some(Arc::new(Runs { res, receiver: vec![hydro::NONE; count], order: (0..count as u32).collect(), flow: vec![0.0; count], rain: 0.0, level }))
+    }
+
+    /// What a second does to a big world's ground (see `hydro::spread_back`): every pond a little
+    /// deeper or shallower, every stream's bed worn by a hair, a stripe of rows wetter and their
+    /// trampling faded, and here and there a creature digging or treading. `k` picks which second.
     fn a_second_later(was: &Terrain, k: usize) -> Terrain {
         let mut t = was.clone();
         t.ensure_layers();
         let n = t.res;
-        let deeper = 0.02 * ((k % 5) as f32 - 2.0);
+        let land: Vec<usize> = (0..n * n).step_by(n * n / 997).filter(|&at| t.heights[at] > SEA + 0.5).step_by(7).collect();
+        for &at in &land {
+            t.runs = pond(&t, at, 4, 0.4 + 0.02 * ((k % 5) as f32 - 2.0));
+        }
         for i in 0..n {
             for stream in 0..n / 125 {
                 let j = (stream * 125 + 30 + ((i as f32 * 0.02 + stream as f32).sin() * 25.0) as usize) % n;
                 for at in i * n + j..(i * n + j + 8).min(n * n) {
-                    t.water[at] = (0.1 + deeper + 0.0005 * (at % 7) as f32).max(0.0);
                     t.heights[at] -= 0.0001;
                     t.eroded[at] += 0.0001;
                 }
@@ -990,7 +1094,8 @@ mod tests {
 
     /// The two buffers as writing them whole would leave them.
     fn whole(t: &Terrain) -> [Vec<u32>; 2] {
-        [(0..t.res * t.res).map(|k| pack_surface(t, k)).collect(), t.heights.iter().map(|h| h.to_bits()).collect()]
+        let ponds = Ponds::new(t, SEA);
+        [(0..t.res * t.res).map(|k| pack_surface(t, &ponds, k)).collect(), t.heights.iter().map(|h| h.to_bits()).collect()]
     }
 
     /// A frame's share of what waits, written to buffers that stand in for the GPU's.
@@ -1002,10 +1107,13 @@ mod tests {
 
     /// No point of the buffers is a visible step from the terrain.
     fn assert_current([surface, heights]: &[Vec<u32>; 2], t: &Terrain) {
+        let ponds = Ponds::new(t, SEA);
+        assert!(ponds.any(0, 0, t.res) || (0..t.res).any(|i| ponds.any(i, 0, t.res)), "no ponds to go by");
         for at in 0..t.res * t.res {
             let [w, m] = [surface[at] as u16, (surface[at] >> 16) as u16].map(|b| half::f16::from_bits(b).to_f32());
-            assert!((w - t.water[at]).abs() < 1.0 / 400.0 + 1e-3, "water at {at}: {w}, really {}", t.water[at]);
-            assert!((m - t.moisture[at]).abs() < 1.0 / 64.0 + 1e-3, "wetness at {at}: {m}, really {}", t.moisture[at]);
+            let deep = ponds.depth(t, at / t.res, at % t.res);
+            assert!((w - deep).abs() < 2.0 / DEPTH_STEPS + 1e-3, "water at {at}: {w}, really {deep}");
+            assert!((m - t.moisture[at]).abs() < 1.0 / WET_STEPS + 1e-3, "wetness at {at}: {m}, really {}", t.moisture[at]);
             let h = f32::from_bits(heights[at]);
             assert!((h - t.heights[at]).abs() < 2.0 / HEIGHT_STEPS, "height at {at}: {h}, really {}", t.heights[at]);
         }
@@ -1016,12 +1124,12 @@ mod tests {
     #[test]
     fn what_a_scan_sends_keeps_the_buffers_current() {
         let mut t = terrain(600, 220.0);
-        t.water = Vec::new().into();
+        t.moisture = Vec::new().into();
         let squares = squares(&t);
         let mut gpu = whole(&t);
         for k in 0..30 {
             let next = a_second_later(&t, k);
-            let found = scan(&t, &next, &squares);
+            let found = scan(&t, &next, (&Ponds::new(&t, SEA), Arc::new(Ponds::new(&next, SEA))), &squares);
             let (mut surface, mut heights) = (Uploads::default(), Uploads::default());
             surface.queue(found.surface);
             heights.queue(found.heights);
@@ -1045,19 +1153,22 @@ mod tests {
         let mut latest = Arc::new(first);
         let mut gpu = whole(&latest);
         let mut state = TerrainState { chunks: layout(latest.res), built_from: Some(latest.clone()), ..default() };
+        let mut ponds = Arc::new(Ponds::new(&latest, SEA));
         let (mut copies, mut scans, mut frame) = (0, 0, 0);
         loop {
             if copies < 25 && frame % 2 == 0 {
                 latest = Arc::new(a_second_later(&latest, copies));
                 copies += 1;
             }
-            state.finish_scan();
+            if let Some((newer, _)) = state.finish_scan() {
+                ponds = newer;
+            }
             let current = state.built_from.as_ref().is_some_and(|b| Arc::ptr_eq(b, &latest));
             if current && state.sent() && copies == 25 {
                 break;
             }
             if !current && state.scan.is_none() && state.sent() {
-                state.look_for_changes(&latest);
+                state.look_for_changes(&latest, SEA, (Arc::default(), ponds.clone()), false);
                 scans += 1;
             }
             send([&mut state.surface_uploads, &mut state.height_uploads], &mut gpu, 50_000);
@@ -1078,7 +1189,7 @@ mod tests {
         let squares = squares(&was);
         let side = (was.res - 1).div_ceil(CHUNK);
         let marks = |t: &Terrain| -> Vec<(usize, bool, bool)> {
-            let found = scan(&was, t, &squares).chunks;
+            let found = scan(&was, t, (&Ponds::new(&was, SEA), Arc::new(Ponds::new(t, SEA))), &squares).chunks;
             found.iter().enumerate().filter(|(_, c)| c.0 || c.1).map(|(k, c)| (k, c.0, c.1)).collect()
         };
         let spot = |i: usize, j: usize| i * was.res + j;
@@ -1094,11 +1205,17 @@ mod tests {
         let mut t = was.clone();
         t.heights[spot(CHUNK, CHUNK)] -= 0.1;
         assert_eq!(marks(&t).iter().map(|m| m.0).collect::<Vec<_>>(), vec![0, 1, side, side + 1]);
-        // A pond, and a film too thin for a surface.
+        // A pond, and one that's hardly any deeper than it was.
         let mut t = was.clone();
-        t.water[spot(300, 300)] = 0.4;
-        t.water[spot(10, 10)] = 0.02;
+        let dry = was.heights[spot(300, 300)] <= SEA;
+        assert!(!dry, "the spot isn't on land");
+        t.runs = pond(&t, spot(300, 300), 1, 0.4);
         assert_eq!(marks(&t), vec![(2 * side + 2, false, true)]);
+        let ponds = |t: &Terrain| Ponds::new(t, SEA);
+        let mut later = t.clone();
+        later.runs = pond(&t, spot(300, 300), 1, 0.4005);
+        let found = scan(&t, &later, (&ponds(&t), Arc::new(ponds(&later))), &squares);
+        assert!(found.chunks.iter().filter(|c| c.0 || c.1).count() <= 1);
         // Trodden bare.
         let mut t = was.clone();
         t.wear[spot(200, 50)] += 3000.0;
@@ -1110,19 +1227,23 @@ mod tests {
     fn the_builder_builds_the_same_meshes() {
         let mut t = terrain(600, 220.0);
         t.ensure_layers();
-        t.water[70 * 600 + 200] = 0.5;
+        let k = (0..600 * 600).find(|&k| k % 600 > 40 && k % 600 < 200 && t.heights[k] > SEA + 0.5).expect("land");
+        t.runs = pond(&t, k, 6, 0.5);
         let t = Arc::new(t);
+        let (net, ponds) = (Arc::new(Net::new(&t, SEA, None)), Arc::new(Ponds::new(&t, SEA)));
         let b = Builder::start();
         let chunks = layout(t.res);
         for (chunk, stride, ground) in [(0, 1, true), (1, 4, true), (1, 4, false)] {
             let at = chunks[chunk].at;
-            b.ask.send(Ask { set: 7, chunk, at, terrain: t.clone(), stride, ground, tint: false }).unwrap();
+            b.ask.send(Ask { set: 7, chunk, at, terrain: t.clone(), net: net.clone(), ponds: ponds.clone(), stride, ground, tint: false }).unwrap();
             let got = b.built.lock().unwrap().recv().unwrap();
             assert_eq!((got.set, got.chunk, got.stride), (7, chunk, stride));
             let count = |m: Option<&Mesh>| m.map(|m| m.count_vertices());
             assert_eq!(count(got.ground.as_ref()), ground.then(|| ground_mesh(&t, at, stride, false).count_vertices()));
-            assert_eq!(count(got.lake.as_ref()), count(lake_mesh(&t, at, stride).as_ref()));
+            assert_eq!(count(got.lake.as_ref()), count(lake_mesh(&t, &net, &ponds, at, stride).as_ref()));
         }
+        let lakes: Vec<Mesh> = chunks.iter().filter_map(|c| lake_mesh(&t, &net, &ponds, c.at, 1)).collect();
+        assert!(!lakes.is_empty(), "no pond in any chunk");
     }
 
     /// What a second of a big world costs, step by step, on which thread:
@@ -1136,10 +1257,18 @@ mod tests {
         let squares = squares(&was);
         let mut was = Arc::new(a_second_later(&was, 0));
         for k in 1..5 {
+            let before = Ponds::new(&was, SEA);
             let s = Instant::now();
             let t = Arc::new(a_second_later(&was, k));
             println!("-- a second on (made in {:.0} ms)", ms(s));
-            let found = scan(&was, &t, &squares);
+            let s = Instant::now();
+            let now = Arc::new(Ponds::new(&t, SEA));
+            println!("its ponds: {:.1} ms", ms(s));
+            let net = Net::new(&t, SEA, None);
+            let s = Instant::now();
+            let next = Net::new(&t, SEA, Some(&net));
+            println!("its streams: {:.1} ms, {} words to send", ms(s), next.changed(&net).iter().map(|p| p.values.len()).sum::<usize>());
+            let found = scan(&was, &t, (&before, now.clone()), &squares);
             let size = |p: &[Piece]| p.iter().map(|p| p.values.len() * 4).sum::<usize>() as f32 / 1e6;
             let changed = |f: fn(&Terrain, &Terrain, usize) -> bool| (0..t.res * t.res).filter(|&k| f(&was, &t, k)).count();
             println!(
@@ -1147,7 +1276,7 @@ mod tests {
                 found.took,
                 size(&found.surface),
                 found.surface.len(),
-                changed(surface_changed),
+                (0..t.res * t.res).filter(|&k| surface_changed(&was, &t, (&before, &now), k)).count(),
                 size(&found.heights),
                 found.heights.len(),
                 changed(|a, b, k| stepped(a.heights[k], b.heights[k], HEIGHT_STEPS)),
@@ -1157,7 +1286,7 @@ mod tests {
             );
             let s = Instant::now();
             for at in squares.iter().take(400).step_by(20) {
-                std::hint::black_box((ground_mesh(&t, *at, 1, false), lake_mesh(&t, *at, 1)));
+                std::hint::black_box((ground_mesh(&t, *at, 1, false), lake_mesh(&t, &net, &now, *at, 1)));
             }
             println!("builder thread: {:.1} ms for a chunk at full detail", ms(s) / 20.0);
             let s = Instant::now();

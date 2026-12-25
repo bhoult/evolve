@@ -967,7 +967,9 @@ fn worlds(ui: &mut egui::Ui, p: &SimParams) {
     bullet(ui, "Delete from the zoo takes the selected creature out; Compact keeps only the best few (10 unless you change it) and the pinned ones, after asking. What goes is moved to the zoo's trash folder.");
     bullet(ui, "Scores earned under older rules are marked * and go first when the zoo is full.");
     sub(ui, "Saves");
-    para(ui, "A save holds the whole world, physics included, so it resumes mid-stride. F5 and F9 quick save and load; Save / Load lists every saved world. A big world takes gigabytes, and some seconds to write: it runs on meanwhile, and a line at the bottom says when it's done. Closing the window asks before a world that isn't saved is lost.");
+    para(ui, "A save holds the whole world, physics included, so it resumes mid-stride. F5 and F9 quick save and load; Save / Load lists every saved world. A big world takes gigabytes, and some seconds to write: it runs on meanwhile, and a line at the bottom says when it's done. The world also saves itself, every 10 minutes to an hour by its size, apart from your saves; if evolve is ever cut off, it asks at the next start whether to go on from there. Closing the window asks before a world that isn't saved is lost.");
+    sub(ui, "While you were away");
+    para(ui, "Come back to the window after half an hour or more, and a card says what became of the world meanwhile: who was born and died, which species rose or died out, and what records fell. Click a line for the creature or the graph.");
     sub(ui, "Physics on many cores");
     para(
         ui,

@@ -19,6 +19,7 @@ use evolve_sim::snapshot::HighlightKind;
 use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
+use crate::streams::Streams;
 use crate::weather_fx::LightningStrike;
 use crate::{Args, Snap};
 
@@ -352,8 +353,9 @@ fn distance_gain(d: f32) -> f32 {
 
 /// Listens for running water at a few dozen spots around `around` (more of them close by): how
 /// much there is, weighted by how near `ear` it is, and which way it lies (x, z; as long as the
-/// amount if it's all on one side). Only a sample: streams are narrow, so average a few.
-fn running_water(t: &Terrain, sea: f32, around: Vec2, ear: Vec3, rng: &mut u32) -> (f32, Vec2) {
+/// amount if it's all on one side). Only a sample: streams are narrow, so average a few. Water that
+/// no stream `runs` by, a film on an even slope, isn't heard.
+fn running_water(t: &Terrain, runs: impl Fn(Vec2) -> bool, sea: f32, around: Vec2, ear: Vec3, rng: &mut u32) -> (f32, Vec2) {
     const SPOTS: usize = 60;
     /// How far around it listens, m.
     const REACH: f32 = 45.0;
@@ -370,7 +372,7 @@ fn running_water(t: &Terrain, sea: f32, around: Vec2, ear: Vec3, rng: &mut u32) 
         }
         let depth = t.water_at(p.x, p.y);
         let y = t.height_at(p.x, p.y) + depth;
-        if depth < 0.03 || y <= sea {
+        if depth < 0.03 || y <= sea || !runs(p) {
             continue;
         }
         // Still water (its surface level) makes no sound; the steeper it falls, the more.
@@ -503,7 +505,7 @@ fn feed_audio(
     sound: Option<Res<Sound>>,
     tape: Res<Tape>,
     mut settings: ResMut<SoundSettings>,
-    snap: Res<Snap>,
+    (snap, streams): (Res<Snap>, Res<Streams>),
     time: Res<Time<Real>>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
     mut strikes: MessageReader<LightningStrike>,
@@ -542,24 +544,29 @@ fn feed_audio(
     let wl = snap.params.water_level;
     let pos = cam.translation();
     let ground = t.height_at(pos.x, pos.z).max(wl);
-    // How much of what's below the camera is water, sampled around the spot it looks at.
+    // How much of what's below the camera is water, sampled around the spot it looks at, and how much
+    // of that has the open sea's waves: a pond makes no surf.
     let fwd = cam.forward().as_vec3();
     let look = if fwd.y < -0.05 { pos + fwd * ((pos.y - ground) / -fwd.y).min(400.0) } else { pos };
     let mut water = 0.0;
+    let mut waves = 0.0;
     let mut water_at = Vec2::ZERO;
     for k in 0..12 {
         let a = k as f32 * TAU / 12.0;
         for r in [8.0, 20.0] {
-            if t.height_at(look.x + a.cos() * r, look.z + a.sin() * r) < wl {
+            let (x, z) = (look.x + a.cos() * r, look.z + a.sin() * r);
+            if t.height_at(x, z) < wl {
+                let open = streams.net.open_at(x, z);
                 water += 1.0;
-                water_at += Vec2::from_angle(a);
+                waves += open;
+                water_at += Vec2::from_angle(a) * open;
             }
         }
     }
     // Which side the water lies on: none in particular when it's all around.
     let right = cam.right().as_vec3();
-    let water_side = water_at.dot(Vec2::new(right.x, right.z)) / f32::max(water, 1.0);
-    let water = water / 24.0;
+    let water_side = water_at.dot(Vec2::new(right.x, right.z)) / f32::max(waves, 1.0);
+    let (water, waves) = (water / 24.0, waves / 24.0);
     let near = 1.0 / (1.0 + ((pos.y - ground).max(0.0) / 60.0).powi(2));
     let wind = ((w.wind[0].powi(2) + w.wind[1].powi(2)).sqrt() / 18.0).min(1.2);
     // A tsunami roars from wherever its crest is.
@@ -581,7 +588,7 @@ fn feed_audio(
     air.wind = ((0.1 + 0.9 * wind) * (0.55 + 0.45 * (1.0 - near))).max(1.2 * roar).max(0.9 * wave);
     air.rain = w.rain * (0.4 + 0.6 * near);
     // Loudest at the shoreline, where land and water meet.
-    let surf = (4.0 * water * (1.0 - water) * 0.8 + water * 0.2) * near * (0.6 + 0.6 * wind.min(1.0));
+    let surf = (4.0 * waves * (1.0 - water) * 0.8 + waves * 0.2) * near * (0.6 + 0.6 * wind.min(1.0));
     air.surf = surf.max(1.8 * wave);
     air.surf_pan = if 1.8 * wave > surf { wave_side } else { water_side };
     air.night = 1.0 - w.daylight;
@@ -603,7 +610,7 @@ fn feed_audio(
         st.stream_at = now + 0.1;
         // Around the ground in view, but no farther off than sound would carry.
         let away = Vec2::new(look.x - pos.x, look.z - pos.z).clamp_length_max(40.0);
-        let (much, side) = running_water(t, wl, Vec2::new(pos.x, pos.z) + away, pos, &mut st.rng);
+        let (much, side) = running_water(t, |p| streams.net.runs_by(p.x, p.y), wl, Vec2::new(pos.x, pos.z) + away, pos, &mut st.rng);
         st.stream.0 += (much - st.stream.0) * 0.08;
         st.stream.1 = st.stream.1 + (side - st.stream.1) * 0.08;
         // A couple of meters of brook close by is already most of what there is to hear.
@@ -805,7 +812,7 @@ mod tests {
         t.water = vec![0.0; n * n].into();
         let listen = |t: &Terrain| {
             let mut rng = 0x2545_F491;
-            let all: Vec<_> = (0..100).map(|_| running_water(t, 0.0, Vec2::ZERO, Vec3::new(0.0, 55.0, 0.0), &mut rng)).collect();
+            let all: Vec<_> = (0..100).map(|_| running_water(t, |_| true, 0.0, Vec2::ZERO, Vec3::new(0.0, 55.0, 0.0), &mut rng)).collect();
             (all.iter().map(|a| a.0).sum::<f32>() / 100.0, all.iter().map(|a| a.1).sum::<Vec2>() / 100.0)
         };
         assert_eq!(listen(&t).0, 0.0, "dry land is silent");

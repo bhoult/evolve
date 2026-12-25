@@ -12,6 +12,7 @@
     mesh_view_bindings::{lights, view},
 }
 #import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
+#import evolve::streams::stream_at
 #import evolve::ground::{meadow, rock_cover, rock_edge, ROCK_EDGE, sand_cover, tussock, tussock_shade, dips, open_sky, wet_shade, wet_rough, standing_there, sky_left, sun_left, under_trees, litter}
 
 // Must match grass.rs.
@@ -19,7 +20,7 @@ struct Patch {
     // Where the first point is (x, z), meters between points, points along a side.
     grid: vec4<f32>,
     // Per point: height (f32 bits), and packed 0..1: fertility, how bare feet and digging have
-    // left it, standing water, soil moisture.
+    // left it, the depth of a pond, soil moisture.
     points: array<vec2<u32>>,
 }
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage, read> ground: Patch;
@@ -108,8 +109,13 @@ fn vertex(v: Vertex) -> VertexOutput {
     let soil = soil_at(root);
     let rock = rock_cover(slope, above / max(env.world.w, 1.0), big, rock_edge(root), n1, n2, ROCK_EDGE);
     let sand = sand_cover(above, slope, big, n1, n2);
+    // None in a stream, nor where it has worn its bank; a little ranker beyond.
+    let stream = stream_at(root, 0.0);
+    let bank = stream.edge / (0.04 + 0.22 * stream.half);
+    let beside = smoothstep(8.0, 24.0, stream.flow);
     var grows = (1.0 - smoothstep(0.1, 0.5, rock)) * (1.0 - smoothstep(0.15, 0.7, sand))
-        * (1.0 - smoothstep(0.1, 0.4, soil.y + (n1 - 0.5) * 0.15)) * (1.0 - smoothstep(0.04, 0.3, soil.z));
+        * (1.0 - smoothstep(0.1, 0.4, soil.y + (n1 - 0.5) * 0.15)) * (1.0 - smoothstep(0.04, 0.3, soil.z))
+        * mix(1.0, smoothstep(0.2, 1.1, bank + (n2 - 0.5) * 0.8), beside);
     // Thinner on poor soil, in clumps where the ground shows its tussocks.
     let tuft = tussock(root, n1, n2);
     let clump = 1.0 - smoothstep(0.3, 0.75, tuft.z);
@@ -124,6 +130,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     }
 
     var tall = (0.09 + 0.08 * clamp(soil.x + (big - 0.5) * 0.6, 0.0, 1.0)) * (0.65 + 0.7 * r.x) * (0.7 + 0.55 * clump);
+    tall *= 1.0 + 0.45 * beside * (1.0 - smoothstep(1.5, 4.0, bank));
     tall *= stands * (0.5 + 0.5 * grows) * (1.0 - smoothstep(SHRINK, REACH, d)) * smoothstep(0.4, 1.2, d);
     // As wide as makes up for the blades gone, and never much under a pixel.
     let wide = 0.0072 * (0.75 + 0.5 * r.z) * pow(kept, -0.8) * (0.6 + 0.4 * stands) + 0.0004 * d;

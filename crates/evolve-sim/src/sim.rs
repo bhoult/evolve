@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 use crate::body::{self, ContactFilter, JointRef, PartRef, PartSpec, Tag};
 use crate::brain::{BrainState, output};
 use crate::genome::Genome;
+use crate::journal::part;
 use crate::math::{Pose, Quat, Vec3};
 use crate::params::SimParams;
 use crate::rng::Rng;
 use crate::snapshot::{Highlight, HighlightKind};
-use crate::stats::{GenePool, Sample, Stats};
+pub use crate::species::SpeciesInfo;
+use crate::stats::{GenePool, Records, Sample, Stats};
 use crate::terrain::Terrain;
 
 pub const DT: f32 = 1.0 / 60.0;
@@ -524,14 +526,22 @@ pub struct Sim {
     /// (`Sim::step_spread`).
     #[serde(skip)]
     pub step_log: std::collections::VecDeque<(f32, [f32; PHASES])>,
+    /// What the steps lately were spent on, for the journal (see `journal`).
+    #[serde(skip)]
+    pub notes: crate::journal::Notes,
     /// Each physics world's time to step, ms, smoothed like `perf`.
     #[serde(skip)]
     pub shard_ms: Vec<f32>,
     #[serde(skip)]
     pub events: Vec<String>,
-    /// Refreshed with each history sample.
+    /// Refreshed with each history sample, largest first, and what knows them again by then.
     #[serde(skip)]
     pub species: Vec<SpeciesInfo>,
+    #[serde(skip)]
+    pub(crate) kinds: crate::species::Kinds,
+    /// The most any creature has reached.
+    #[serde(default)]
+    pub records: Records,
     /// Brains run here when a GPU is available; otherwise on the CPU.
     #[serde(skip)]
     pub brains: Option<crate::gpu::GpuBrains>,
@@ -578,22 +588,6 @@ pub struct Sim {
 pub const MAX_HISTORY: usize = 4000;
 /// Radius of a full-grown plant's base, as drawn.
 pub const PLANT_FOOTPRINT: f32 = 0.35;
-
-#[derive(Clone, Debug, Default)]
-pub struct SpeciesInfo {
-    /// The best-scoring member alive, used to jump to the species.
-    pub representative: u64,
-    pub best_score: f32,
-    pub color: [f32; 3],
-    pub count: u32,
-    pub max_generation: u32,
-    /// Children had by the members alive now.
-    pub births: u32,
-    pub mean_diet: f32,
-    pub mean_limbs: f32,
-    pub mean_neurons: f32,
-    pub mean_mass: f32,
-}
 
 impl Sim {
     /// A background world: its physics threads run at a lower priority.
@@ -651,9 +645,12 @@ impl Sim {
             index: HashMap::new(),
             perf: Perf::default(),
             step_log: Default::default(),
+            notes: Default::default(),
             shard_ms: Vec::new(),
             events: Vec::new(),
             species: Vec::new(),
+            kinds: Default::default(),
+            records: Records { since: Some(0.0), ..Default::default() },
             brains: None,
             brain_backend: String::new(),
             last_collect: None,
@@ -732,13 +729,16 @@ impl Sim {
             }
         }
         self.rebuild_index();
-        self.species = self.species_summary();
+        self.sort_species();
         self.perf = Perf::default();
         self.events.clear();
         self.refresh_weather();
+        self.terrain.runs = crate::hydro::runs_now(&self.terrain, &self.params, self.weather.rain, self.soak);
         self.init_brains();
         // (Also gives worlds loaded from a save their threads.)
         self.resize_shards();
+        // Trees left behind by ground that wore away under them, in saves from before they followed it.
+        self.reseat_trees(|_| true);
         // A world saved before trees grows its forest now, rather than over hours from seedlings.
         if !self.forest_planted {
             self.plant_forest();
@@ -824,12 +824,41 @@ impl Sim {
             return;
         }
         self.sync_brains();
-        self.brains = None;
-        self.last_collect = None;
-        self.perf.gpu_busy = 0.0;
+        self.close_gpu();
         self.gpu_given_back = true;
         self.brain_backend = "CPU (GPU memory handed back to other programs)".into();
         self.log("Low priority: brains moved to the CPU, handing the GPU's memory back");
+    }
+
+    fn close_gpu(&mut self) {
+        // (Letting go of a GPU that's lost may panic too.)
+        let gpu = self.brains.take();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(gpu)));
+        self.last_collect = None;
+        (self.perf.gpu_busy, self.perf.gpu_ms, self.perf.gpu_wait_ms) = (0.0, 0.0, 0.0);
+    }
+
+    /// If the GPU was lost (its driver crashed or was restarted, the card hangs), carries on with
+    /// every brain on the CPU. Their weights are there anyway; what each creature learned is as of
+    /// its last turn to be copied back (see `gpu::COPY_BACK_EVERY`), or the last save if that was
+    /// later. Lost for good are what it was feeling its way through at the time (the traces, which
+    /// fade in seconds) and what it learned since its turn.
+    pub(crate) fn check_gpu(&mut self) {
+        if !self.brains.as_ref().is_some_and(|g| g.lost()) {
+            return;
+        }
+        self.close_gpu();
+        for c in &mut self.creatures {
+            c.brain.traces = vec![0.0; c.brain.plastic.len()];
+        }
+        self.brain_backend = "CPU (the GPU stopped answering)".into();
+        let turns = (self.creatures.len() as u64 * crate::gpu::COPY_BACK_EVERY) as f32 / self.params.brain_hz.max(0.1);
+        let msg = format!(
+            "The GPU stopped answering, so the brains think on the CPU from here on, slower. What creatures learned in the last {:.0} s or so is lost. Loading the world again tries the GPU anew",
+            turns.max(1.0)
+        );
+        crate::journal::tell(&format!("evolve: {msg}"));
+        self.log(msg);
     }
 
     /// Moves the brains back to the GPU after `give_back_gpu`.
@@ -1080,7 +1109,7 @@ impl Sim {
             let p = self.plants[i].pos;
             self.plants[i].pos.y = self.ground_under(p.x, p.z, PLANT_FOOTPRINT);
         }
-        self.reseat_trees(None);
+        self.reseat_trees(|_| true);
         let terrain = &self.terrain;
         for o in &self.obstacles {
             if let Some(b) = self.shards[o.shard].world.bodies.get_mut(o.body) {
@@ -1113,6 +1142,8 @@ impl Sim {
             Self::place_ground(&tiles, self.params.ground_friction, shard);
             Self::build_walls(&self.terrain, shard);
         }
+        // (A save from before trees is loaded into a new world, whose forest grew on other ground.)
+        self.reseat_trees(|_| true);
     }
 
     pub(crate) fn translate_creature(&mut self, ci: usize, delta: Vec3) {
@@ -1448,6 +1479,7 @@ impl Sim {
     fn place_brain(&mut self, id: u64, genome: &mut Genome) {
         let (lo, hi) = self.params.neuron_range();
         genome.brain.bring_up_to_era(lo as usize, hi as usize, &mut self.rng);
+        let mut lap = Instant::now();
         if let Some(g) = self.brains.as_mut() {
             let mut result = g.register(id, &genome.brain, None);
             while result.is_err() && genome.brain.h > lo as usize {
@@ -1458,6 +1490,7 @@ impl Sim {
             if let Err(e) = result {
                 self.events.push(format!("creature #{id}: {e}"));
             }
+            self.notes.lap(part::PLACING, &mut lap);
         }
     }
 
@@ -1799,6 +1832,7 @@ impl Sim {
 
         let t0 = Instant::now();
         self.perf.this_step = [0.0; PHASES];
+        self.notes.begin();
         let mut lap = t0;
         if self.tick % 6 == 0 {
             self.acts.expire(self.time);
@@ -1874,7 +1908,8 @@ impl Sim {
             let top: Vec<String> = fast.iter().take(3).map(|(v, r, who)| format!("{who} {v:.1} m/s, {r:.1} m across")).collect();
             let widest = fast.iter().map(|f| f.1).fold(0.0f32, f32::max);
             eprintln!(
-                "evolve: physics world {i} took {ms:.0} ms: {} bodies, {} contact pairs; fastest {}; widest body {widest:.1} m",
+                "evolve: physics world {i} of {} took {ms:.0} ms: {} bodies, {} contact pairs; fastest {}; widest body {widest:.1} m",
+                if self.recording.name.is_empty() { "the world on screen" } else { &self.recording.name },
                 w.bodies.len(),
                 w.narrow_phase.contact_pairs().count(),
                 top.join("; ")
@@ -1934,7 +1969,9 @@ impl Sim {
         if self.step_log.len() >= STEP_LOG {
             self.step_log.pop_front();
         }
-        self.step_log.push_back((ms(t0, Instant::now()), self.perf.this_step));
+        let took = ms(t0, Instant::now());
+        self.step_log.push_back((took, self.perf.this_step));
+        self.notes.end(took, &self.perf.this_step);
     }
 
     /// How even the last `STEP_LOG` steps were: their wall time at the median, 90th and 99th
@@ -2487,6 +2524,7 @@ impl Sim {
                 .filter(|c| self.pool.would_take(self.life_score(c)))
                 .map(|c| c.id)
                 .collect();
+            let mut lap = Instant::now();
             learned = match self.brains.as_mut() {
                 Some(g) => g.read_plastic(&worthy),
                 None => dead
@@ -2495,6 +2533,9 @@ impl Sim {
                     .map(|c| (c.id, c.brain.plastic.clone()))
                     .collect(),
             };
+            if !worthy.is_empty() {
+                self.notes.lap(part::LEARNED, &mut lap);
+            }
         }
         for c in dead {
             let cause = c.dead.unwrap_or(DeathCause::Removed);
@@ -2509,6 +2550,7 @@ impl Sim {
             if !matches!(cause, DeathCause::Removed | DeathCause::Glitch) {
                 let at = self.torso_of(&c).map(|b| b.translation()).filter(|p| p.is_finite()).unwrap_or(c.last_pos);
                 self.record_death(&c, at);
+                self.records.note(&c, self.time);
                 let score = self.life_score(&c);
                 let retested = c.retest_of.is_some_and(|fp| self.pool.retested(fp, score));
                 if !retested && self.pool.would_take(score) {
@@ -2586,7 +2628,10 @@ impl Sim {
     }
 
     pub fn sample_history(&mut self) {
-        self.species = self.species_summary();
+        self.sort_species();
+        for c in &self.creatures {
+            self.records.note(c, self.time);
+        }
         let n = self.creatures.len().max(1) as f32;
         let mean = |f: &dyn Fn(&Creature) -> f32| self.creatures.iter().map(f).sum::<f32>() / n;
         let sample = Sample {
@@ -2616,72 +2661,9 @@ impl Sim {
         }
     }
 
-    /// A rough count of how many species exist.
+    /// How many species there are, as of the last history sample.
     pub fn count_species(&self) -> u32 {
-        self.species_summary().len() as u32
-    }
-
-    /// Greedy clustering by genetic distance (the same distance that decides who can interbreed),
-    /// largest species first.
-    pub fn species_summary(&self) -> Vec<SpeciesInfo> {
-        let threshold = self.params.species_threshold.max(0.01);
-        let mut reps: Vec<(&Genome, SpeciesInfo)> = Vec::new();
-        for c in &self.creatures {
-            let slot = reps
-                .iter()
-                .position(|(g, _)| g.distance(&c.genome) < threshold)
-                .or_else(|| {
-                    // Past 64 clusters, lump stragglers into the closest one.
-                    (reps.len() >= 64).then(|| {
-                        reps.iter()
-                            .enumerate()
-                            .min_by(|a, b| a.1.0.distance(&c.genome).total_cmp(&b.1.0.distance(&c.genome)))
-                            .map(|(i, _)| i)
-                            .unwrap_or(0)
-                    })
-                });
-            let i = match slot {
-                Some(i) => i,
-                None => {
-                    reps.push((
-                        &c.genome,
-                        SpeciesInfo {
-                            representative: c.id,
-                            color: c.genome.color(),
-                            ..SpeciesInfo::default()
-                        },
-                    ));
-                    reps.len() - 1
-                }
-            };
-            let s = &mut reps[i].1;
-            s.count += 1;
-            s.mean_diet += c.genome.traits.diet;
-            s.mean_limbs += (c.parts.len() - 1) as f32;
-            s.mean_neurons += c.genome.brain.h as f32;
-            s.mean_mass += c.mass;
-            s.births += c.life.children;
-            s.max_generation = s.max_generation.max(c.generation);
-            // Its star: the member doing best so far.
-            let score = self.life_score(c);
-            if score >= s.best_score {
-                s.best_score = score;
-                s.representative = c.id;
-            }
-        }
-        let mut out: Vec<SpeciesInfo> = reps
-            .into_iter()
-            .map(|(_, mut s)| {
-                let n = s.count.max(1) as f32;
-                s.mean_diet /= n;
-                s.mean_limbs /= n;
-                s.mean_neurons /= n;
-                s.mean_mass /= n;
-                s
-            })
-            .collect();
-        out.sort_by(|a, b| b.count.cmp(&a.count));
-        out
+        self.species.len() as u32
     }
 }
 

@@ -57,6 +57,7 @@ impl Stage {
         time.update_with_duration(Duration::ZERO);
         app.insert_resource(time);
         app.init_resource::<Snap>();
+        app.insert_resource(crate::streams::Streams::of(&snap.terrain, snap.params.water_level));
         app.init_resource::<Tape>();
         app.init_resource::<Messages<PlaySound>>();
         app.init_resource::<Messages<LightningStrike>>();

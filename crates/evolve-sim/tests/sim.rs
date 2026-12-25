@@ -3,6 +3,7 @@ use evolve_sim::genome::Genome;
 use evolve_sim::math::Vec3;
 use evolve_sim::rng::Rng;
 use evolve_sim::sim::DeathCause;
+use evolve_sim::stats::Records;
 use evolve_sim::{Sim, SimParams, save};
 
 fn quiet_params() -> SimParams {
@@ -179,6 +180,33 @@ fn population_rains_back_to_minimum() {
         sim.step();
     }
     assert!(sim.creatures.len() >= 15, "only {} creatures", sim.creatures.len());
+}
+
+/// Copies of a genome share its weights (14 MB of a big brain) until one of them changes: the zoo
+/// and the gene pool get theirs without the world stopping for it.
+#[test]
+fn copies_of_a_genome_share_its_weights_until_one_changes() {
+    use evolve_sim::brain::{HalfVec, N_OUT};
+    let p = SimParams::default();
+    let mut rng = Rng::new(5);
+    let parent = Genome::random(&mut rng, &p);
+    let mut pool = evolve_sim::stats::GenePool::default();
+    pool.consider(1.0, 0, &parent);
+    let same = |a: &Genome, b: &Genome| [a.brain.w_in.0.same(&b.brain.w_in.0), a.brain.w_rec.0.same(&b.brain.w_rec.0), a.brain.w_out.0.same(&b.brain.w_out.0)];
+    assert_eq!(same(&pool.entries[0].genome, &parent), [true; 3]);
+    // What a parent learned goes into its own output weights, and nobody else's.
+    let before = parent.brain.w_out.0.clone();
+    let mut child = parent.clone();
+    child.brain.absorb(&vec![0.5; N_OUT * child.brain.h], 0.2);
+    assert_eq!(same(&child, &parent), [true, true, false]);
+    child.mutate(&mut rng, &p);
+    assert_eq!(same(&child, &parent), [false; 3]);
+    assert!(parent.brain.w_out.0 == before && pool.entries[0].genome.brain.w_out.0 == before, "the parent's are as they were");
+    // In saves they're the bytes they always were.
+    let w = HalfVec(vec![half::f16::from_f32(1.0), half::f16::from_f32(2.0)].into());
+    let bytes = rmp_serde::to_vec(&w).unwrap();
+    assert_eq!(bytes, [0xc4, 4, 0, 0x3c, 0, 0x40]);
+    assert!(rmp_serde::from_slice::<HalfVec>(&bytes).unwrap() == w);
 }
 
 #[test]
@@ -396,6 +424,57 @@ fn brain_resize_keeps_surviving_wiring() {
     let child = BrainGenes::crossover(&b, &grown, &mut rng);
     assert!(child.h == 10 || child.h == 25);
     assert_eq!(child.w_rec.0.len(), child.h * child.h);
+}
+
+/// A GPU lost in mid-run (its driver crashed, say) doesn't take the world with it: the brains go on
+/// on the CPU, with what they had learned but for the last seconds.
+#[test]
+fn a_lost_gpu_leaves_the_world_running_on_the_cpu() {
+    if let Err(e) = evolve_sim::gpu::GpuBrains::new() {
+        println!("no GPU, skipping: {e}");
+        return;
+    }
+    let mut sim = Sim::new(SimParams { min_population: 12, rain_interval: 0.0, terrain_resolution: 65, ..SimParams::default() });
+    sim.open_gpu();
+    // What each had learned after each step, for as long as it takes everyone to have a turn.
+    let digest = |v: &[f32]| v.iter().fold(0u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23));
+    let mut lately: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+    let mut before = Default::default();
+    for _ in 0..300 {
+        sim.step();
+    }
+    // (Two steps to a brain tick, and some more creatures meanwhile.)
+    let turns = (sim.creatures.len() + 20) * evolve_sim::gpu::COPY_BACK_EVERY as usize * 2;
+    for _ in 0..turns {
+        sim.step();
+        before = sim.brains.as_mut().unwrap().read_states();
+        for (&id, s) in &before {
+            lately.entry(id).or_default().push(digest(&s.plastic));
+        }
+    }
+    let mut learned = 0;
+    for c in &sim.creatures {
+        let had = lately.get(&c.id).map_or(&[][..], |v| &v[..]);
+        if had.len() == turns {
+            assert!(had.contains(&digest(&c.brain.plastic)), "what #{} had learned was last copied back over {turns} steps ago", c.id);
+            learned += usize::from(c.brain.plastic.iter().any(|&w| w != 0.0));
+        }
+    }
+    assert!(learned > 0, "nobody learned anything to lose");
+    sim.brains.as_ref().unwrap().lose();
+    let (tick, alive) = (sim.tick, sim.creatures.len());
+    for _ in 0..60 {
+        sim.step();
+    }
+    assert!(sim.brains.is_none() && sim.brain_backend.starts_with("CPU"), "{}", sim.brain_backend);
+    assert!(sim.events.iter().any(|e| e.contains("The GPU stopped answering")), "the world's log says so");
+    assert!(sim.tick == tick + 60 && sim.creatures.len() >= alive / 2);
+    let thinks = |c: &evolve_sim::sim::Creature| before.get(&c.id).is_some_and(|s| s.outputs != c.brain.outputs);
+    assert!(sim.creatures.iter().any(thinks), "they still think");
+    // And it can still be saved.
+    let path = std::env::temp_dir().join(format!("evolve-lost-gpu-{}.evo", std::process::id()));
+    save::save(&mut sim, &path).expect("save");
+    let _ = std::fs::remove_file(&path);
 }
 
 /// Low priority mode moves a running world's brains to the CPU, to hand the GPU's memory back to
@@ -1147,6 +1226,35 @@ fn the_world_is_the_same_on_one_thread_or_many() {
     assert_eq!(one, many);
 }
 
+/// Saving takes the world apart to turn it into bytes and puts it together again; told to the
+/// screen or not, saved or not, it goes on the same to the bit.
+#[test]
+fn a_world_saved_on_the_way_goes_on_as_if_it_hadnt_been() {
+    let params = SimParams { min_population: 24, max_population: 40, rain_fill_time: 2.0, ..quiet_params() };
+    let dir = std::env::temp_dir().join(format!("evolve-on-the-way-{}", std::process::id()));
+    let run = |saved: bool| {
+        let mut sim = Sim::new(params.clone());
+        for t in 0..600 {
+            sim.step();
+            if saved && t % 150 == 100 {
+                save::begin_quietly(&mut sim, &dir.join("way.evo"), 0).unwrap().wait().unwrap();
+                sim.snapshot(Default::default(), Default::default());
+            }
+        }
+        sim.creatures
+            .iter()
+            .map(|c| {
+                let t = sim.torso_of(c).unwrap().translation();
+                (c.id, c.energy.to_bits(), c.health.to_bits(), [t.x.to_bits(), t.y.to_bits(), t.z.to_bits()])
+            })
+            .collect::<Vec<_>>()
+    };
+    let (alone, saved) = (run(false), run(true));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(alone.len() >= 20, "a world full of creatures: {}", alone.len());
+    assert_eq!(alone, saved);
+}
+
 /// A creature with the blessing of heaven can't die of hunger, changes when its hour comes (a
 /// new genome, the same creature), and dies like any other once the blessing is lifted.
 #[test]
@@ -1227,4 +1335,74 @@ fn coarser_physics_ground_while_running_keeps_going_with_rebuilds_owed() {
     for _ in 0..90 {
         sim.step();
     }
+}
+
+/// Species and records only look on: a world looked at far more often goes the same way.
+#[test]
+fn telling_species_apart_changes_nothing_in_the_world() {
+    let params = SimParams { min_population: 24, max_population: 40, rain_fill_time: 2.0, ..quiet_params() };
+    let run = |looks: u64| {
+        let mut sim = Sim::new(params.clone());
+        for k in 0..900 {
+            sim.step();
+            if looks > 0 && k % (60 / looks) == 0 {
+                sim.sample_history();
+            }
+        }
+        let creatures: Vec<_> = sim
+            .creatures
+            .iter()
+            .map(|c| {
+                let t = sim.torso_of(c).unwrap().translation();
+                (c.id, c.energy.to_bits(), [t.x.to_bits(), t.y.to_bits(), t.z.to_bits()])
+            })
+            .collect();
+        (creatures, sim.rng.next_u64())
+    };
+    let (seldom, often) = (run(0), run(6));
+    assert!(seldom.0.len() >= 20, "a world full of creatures: {}", seldom.0.len());
+    assert_eq!(seldom, often);
+}
+
+/// The records against what each creature had reached at every step, the dead with the living; and
+/// they go with the world into its save.
+#[test]
+fn records_are_the_most_any_creature_has_reached() {
+    let mut sim = Sim::new(SimParams { min_population: 24, max_population: 40, rain_fill_time: 2.0, lifespan: 20.0, ..quiet_params() });
+    let at = sim.random_land_point(10.0);
+    let blessed = sim.rain_creature(Some(at));
+    sim.creature_mut(blessed).unwrap().heaven = Some(f64::MAX);
+    let mut most = [0.0f32; 5];
+    let mut alive = 0;
+    while sim.time < 60.0 {
+        sim.step();
+        alive = alive.max(sim.creatures.len());
+        for c in sim.creatures.iter().filter(|c| c.id != blessed) {
+            for (m, v) in most.iter_mut().zip([c.age, c.life.children as f32, c.life.distance, c.genome.brain.h as f32, c.mass]) {
+                *m = m.max(v);
+            }
+        }
+    }
+    sim.sample_history();
+    let r = sim.records;
+    assert_eq!(r.since, Some(0.0));
+    assert!(sim.stats.deaths_old > 0 && alive >= 20);
+    // (The last step of a life isn't seen from here.)
+    assert!((r.age.value - most[0]).abs() < 0.1, "{} against {}", r.age.value, most[0]);
+    assert!(r.age.value < 21.0 && sim.creature(blessed).unwrap().age > 50.0, "the blessed don't count");
+    assert_eq!([r.children.value, r.neurons.value, r.mass.value], [most[1], most[3], most[4]]);
+    assert!(r.distance.value >= most[2] && r.distance.value < most[2] + 20.0, "{} against {}", r.distance.value, most[2]);
+    assert!(r.mass.id != 0 && r.age.time <= sim.time);
+
+    let dir = std::env::temp_dir().join(format!("evolve-records-{}", std::process::id()));
+    let path = dir.join("records.evo");
+    save::save(&mut sim, &path).expect("save");
+    let mut loaded = save::load(&path).expect("load");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(loaded.records, r);
+    assert!(!loaded.species.is_empty());
+    // As a save from before there were records loads: they begin then.
+    loaded.records = Records::default();
+    loaded.sample_history();
+    assert_eq!(loaded.records.since, Some(loaded.time));
 }

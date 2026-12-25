@@ -6,7 +6,7 @@ use crate::body::PartShape;
 use crate::genome::Traits;
 use crate::params::SimParams;
 use crate::sim::{LifeStats, ObstacleShape, Perf, Sim, SpeciesInfo};
-use crate::stats::{Sample, Stats};
+use crate::stats::{Records, Sample, Stats};
 use crate::terrain::Terrain;
 
 #[derive(Clone, Debug)]
@@ -198,6 +198,8 @@ pub struct Snapshot {
     pub stats: Stats,
     pub history: Arc<Vec<Sample>>,
     pub species: Vec<SpeciesInfo>,
+    /// The most any creature of this world has reached.
+    pub records: Records,
     pub perf: Perf,
     pub brain_backend: String,
     /// The going energy price of brains (1 is the `brain_energy_cost` param as set).
@@ -230,6 +232,8 @@ pub struct Snapshot {
     pub cpu_percent: f32,
     /// Low priority mode's share of the pace and its last look at the machine; `None` when off.
     pub low_priority: Option<crate::low_priority::Status>,
+    /// How the world is kept without anybody saving it.
+    pub autosave: crate::autosave::Status,
     pub events: Vec<String>,
     /// The latest highlights, oldest first.
     pub highlights: Arc<Vec<Highlight>>,
@@ -416,6 +420,7 @@ impl Sim {
             stats: self.stats.clone(),
             history,
             species: self.species.clone(),
+            records: self.records,
             perf: self.perf,
             brain_backend: self.brain_backend.clone(),
             brain_price: self.brain_price,
@@ -441,6 +446,7 @@ impl Sim {
             steps_per_sec: 0.0,
             cpu_percent: 0.0,
             low_priority: None,
+            autosave: Default::default(),
             events: Vec::new(),
             highlights: Arc::default(),
             worlds: Vec::new(),

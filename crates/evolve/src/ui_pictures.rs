@@ -116,6 +116,7 @@ struct Screen {
     gfx: GraphicsSettings,
     settings: AppSettings,
     rec: crate::recording::Recorder,
+    away: crate::away::Away,
 }
 
 impl Screen {
@@ -179,6 +180,20 @@ impl Screen {
         self.run(1);
         self.events = vec![button(false)];
         self.run(6);
+    }
+
+    /// As if the world saved itself, a big one.
+    fn autosave(&mut self, trouble: Option<&str>) {
+        let mut snap = (*self.snap).clone();
+        snap.autosave = autosave::Status {
+            on: true,
+            last: Some(SystemTime::now() - std::time::Duration::from_secs(725)),
+            next_in: Some(2770.0),
+            every: 3570.0,
+            bytes: Some(3_570_000_000),
+            trouble: trouble.map(str::to_string),
+        };
+        self.snap = Arc::new(snap);
     }
 
     fn rest_pointer(&mut self) {
@@ -256,8 +271,37 @@ fn every_window_at_every_size() {
     link.cmd(Command::Select(Some(best)));
     link.0.send(Control::BrainView(Some(Default::default())));
     wait("zoo", &|s| s.zoo.len() > 4 && s.selected.is_some() && s.events.iter().any(|e| e.starts_with("Saved") && e.contains("world")));
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    // Left alone at full speed for as long as EVOLVE_UI_AWAY says (s), for the card that tells of it.
+    let alone: u64 = std::env::var("EVOLVE_UI_AWAY").map_or(5, |s| s.parse().unwrap());
+    let mut away = crate::away::Away::trying();
+    let mut look = |shown: bool, wall: i64| {
+        let (snap, frame) = (link.0.snapshot(), if shown { 0.01 } else { 1.0 });
+        away.look(crate::away::Look { snap: &snap, wall, shown, frame, touched: false, directed: false });
+        snap
+    };
+    let before = look(true, 0);
+    if alone > 5 {
+        link.0.send(Control::Speed(0.0));
+    }
+    for _ in 0..alone * 10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        look(false, 1);
+    }
+    link.0.send(Control::Speed(1.0));
     link.0.send(Control::Pause(true));
+    while !link.0.snapshot().paused {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let after = (0..3).map(|_| look(true, 4 * 3600)).last().unwrap();
+    println!("the card says {:#?}", away.said());
+    for s in [&before, &after] {
+        let kinds: Vec<_> = s.species.iter().map(|k| (k.id, k.count, k.limbs, k.mean_diet, k.since, k.took_in.to_vec())).collect();
+        println!("at {:.0} s, day {}: {} alive, {:?}\n{:?}\n{kinds:?}", s.time, s.day, s.creatures.len(), s.stats, s.records);
+    }
+    if alone > 5 {
+        // Whoever was selected may be long dead.
+        link.cmd(Command::Select(after.creatures.iter().max_by_key(|c| c.neurons).map(|c| c.id)));
+    }
     let selected = wait("pause", &|s| s.paused && s.selected.is_some());
     link.cmd(Command::Select(None));
     let nobody = wait("nobody", &|s| s.selected.is_none());
@@ -283,6 +327,7 @@ fn every_window_at_every_size() {
         gfx: GraphicsSettings::default(),
         settings: AppSettings::default(),
         rec: Default::default(),
+        away,
     };
     // Following somebody from the list of species leaves the keys to the world: Esc lets go at once.
     sc.fresh([1600, 831], 1.0);
@@ -292,6 +337,24 @@ fn every_window_at_every_size() {
     sc.run(6);
     let keys = KeysInUse::of(&sc.ctx);
     assert!(sc.cam.follow && !keys.dismissable && !keys.control && !keys.typing, "{keys:?}");
+    // A line of the card of what happened while nobody was here leads there, and folds the card.
+    for (line, creature) in [("Died", false), ("Oldest", true)] {
+        sc.fresh([1600, 831], 1.0);
+        sc.st.away = crate::away::Away::eventful(&sc.snap);
+        sc.run(2);
+        assert!(!sc.st.reports.open && !sc.cam.follow && sc.texts.iter().any(|t| t.0.starts_with("3 h 12 min")));
+        sc.click(line);
+        assert_eq!((sc.st.reports.open, sc.cam.follow), (!creature, creature), "{line}");
+        assert!(!sc.texts.iter().any(|t| t.0.starts_with("3 h 12 min")) && sc.texts.iter().any(|t| t.0 == "While you were away"));
+        let first = sc.snap.creatures[0].id;
+        if creature {
+            let followed = |s: &Snapshot| s.selected.as_ref().is_some_and(|d| d.id == first);
+            assert!((0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                followed(&sc.link.0.snapshot())
+            }));
+        }
+    }
     let only = std::env::var("EVOLVE_UI_ONLY").unwrap_or_default();
     let sizes: [(&str, [usize; 2], f32); 9] = [
         ("090", [1600, 831], 0.9),
@@ -305,7 +368,7 @@ fn every_window_at_every_size() {
         ("tall", [1600, 2600], 1.0),
     ];
     type Act = fn(&mut Screen);
-    let scenes: [(&str, bool, Act); 18] = [
+    let scenes: [(&str, bool, Act); 25] = [
         ("start", false, |s| s.run(4)),
         ("creature", true, |s| s.cam.follow = true),
         ("genome", true, |s| s.st.show_genome = true),
@@ -319,13 +382,34 @@ fn every_window_at_every_size() {
             let now = s.time;
             s.st.news.rescued("rescued-3", "3 min ago", now);
         }),
+        ("autosaves", false, |s| {
+            let ago = |secs| SystemTime::now() - std::time::Duration::from_secs(secs);
+            let save = |name: &str, secs| (save::default_dir().join(format!("{name}.evo")), ago(secs), 3_570_000_000);
+            s.st.saves = vec![save("autosaves/autosave-2", 725), save("autosaves/autosave-1", 4200), save("quicksave", 9000), save("rescued", 400_000)];
+            s.st.saves_refreshed = f64::MAX;
+            s.st.show_saves = true;
+            s.autosave(None);
+        }),
+        ("autosave-trouble", false, |s| {
+            s.click("Save / Load");
+            s.autosave(Some("Not autosaving: the disk has only 22 GB free. This world takes 3.6 GB, and evolve leaves 20 GB free"));
+            let (now, why) = (s.time, s.snap.autosave.trouble.clone().unwrap());
+            s.st.news.tell(why, now);
+        }),
+        ("last-asked", false, |s| {
+            let at = SystemTime::now() - std::time::Duration::from_secs(1510);
+            s.st.offer(crate::session::LastWorld { path: "/s/rescued-2.evo".into(), at, bytes: 3_600_000_000 }, true, 0.0);
+        }),
         ("load-asked", false, |s| s.st.confirm_load = Some(quicksave_path())),
         ("new-asked", false, |s| s.st.confirm_new_world = true),
         ("quit-asked", false, |s| s.st.quitting = Some(Quitting::Asked)),
         ("zoo", false, |s| s.st.show_zoo = true),
         ("reports", false, |s| s.click("Reports")),
         ("computer", false, |s| s.click("Computer")),
-        ("settings", false, |s| s.click("Settings")),
+        ("settings", false, |s| {
+            s.autosave(None);
+            s.click("Settings")
+        }),
         ("help", false, |s| s.click("Help")),
         ("powers", false, |s| s.click("Powers ⏷")),
         ("greeting", false, |s| {
@@ -333,6 +417,13 @@ fn every_window_at_every_size() {
             s.st.news.greet(now)
         }),
         ("director", false, |s| s.director.toggle()),
+        ("away", false, |s| s.st.away = crate::away::Away::eventful(&s.snap)),
+        ("away-little", false, |s| s.st.away = crate::away::Away::uneventful(&s.snap)),
+        ("away-truly", false, |s| s.st.away = s.away.clone()),
+        ("away-director", false, |s| {
+            s.director.toggle();
+            s.st.away = crate::away::Away::eventful(&s.snap)
+        }),
         ("tool", false, |s| {
             s.tools.tool = Tool::Creature;
             s.tools.zoo_place = Some((1, "Nagato g44".into(), 10));

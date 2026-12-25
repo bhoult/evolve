@@ -2,6 +2,7 @@
 //! fast and can run (and be tested) without a window.
 
 pub mod acts;
+pub mod autosave;
 pub mod body;
 pub mod carry;
 pub mod brain;
@@ -10,6 +11,7 @@ pub mod forest;
 pub mod genome;
 pub mod grid;
 pub mod islands;
+pub mod journal;
 pub mod knock;
 pub mod low_priority;
 pub mod machine;
@@ -27,6 +29,7 @@ pub mod runner;
 pub mod save;
 pub mod sim;
 pub mod snapshot;
+pub mod species;
 pub mod stats;
 pub mod terrain;
 pub mod weather;

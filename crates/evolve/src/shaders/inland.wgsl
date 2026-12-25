@@ -1,5 +1,5 @@
 // Water small and large: the short waves and the glitter that the sea (water.wgsl) shares with the
-// lakes, ponds and streams on the land (terrain.wgsl), and how those are shaded.
+// lakes and ponds on the land (terrain.wgsl), and how those are shaded. (For streams: streams.wgsl.)
 #define_import_path evolve::inland
 
 #import evolve::env::{env, sky_clear, sky_over, vnoise, vnoise_d, hash3i, TAU}
@@ -158,16 +158,10 @@ fn water_light() -> vec3<f32> {
         + env.moon_color.rgb * max(env.moon.y, 0.0) * 0.35;
 }
 
-/// How fast water runs down ground with this normal, m/s.
-fn running_flow(n: vec3<f32>) -> vec2<f32> {
-    let fall = length(n.xz);
-    return n.xz / max(fall, 1e-4) * min(3.0 * sqrt(fall), 2.2) * smoothstep(0.01, 0.05, fall);
-}
-
-/// The surface of water deep enough to have one of its own: color and opacity. `n` is its normal
-/// (straight up on a lake), `depth` how deep it is, `stirred` the rings creatures make in it and
-/// `open` how much of the sun or moon the clouds let through.
-fn lake_surface(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, depth: f32, stirred: vec3<f32>, open: f32,
+/// The surface of a pond or lake deep enough to have one of its own: color and opacity. `depth` is
+/// how deep it is, `stirred` the rings creatures make in it and `open` how much of the sun or moon
+/// the clouds let through.
+fn lake_surface(p: vec3<f32>, v: vec3<f32>, depth: f32, stirred: vec3<f32>, open: f32,
     px_x: vec2<f32>, px_y: vec2<f32>) -> vec4<f32> {
     let t = env.misc.w;
     let px = length(abs(px_x) + abs(px_y));
@@ -178,12 +172,10 @@ fn lake_surface(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, depth: f32, stirred: v
     let gusts = smoothstep(0.25, 0.8, vnoise(p.xz * 0.09 + env.wind.zw * 0.004));
     let detail = (0.008 + 0.05 * smoothstep(0.0, 16.0, blow)) * (0.25 + 1.1 * gusts) * (0.35 + 0.65 * smoothstep(0.2, 1.5, depth));
     let waves = short_waves(p.xz, way, t, px_x, px_y, detail, 3);
-    let flow = running_flow(n);
-    let ripple = carried(p.xz, flow, t, px).xy * smoothstep(0.0, 0.5, length(flow));
     let rain = rain_rings(p.xz, t, px);
-    let g = n.xz / max(n.y, 0.1) * vec2<f32>(-1.0) + waves.xy + ripple + stirred.xy + rain.xy;
+    let g = waves.xy + stirred.xy + rain.xy;
     let N = normalize(vec3<f32>(-g.x, 1.0, -g.y));
-    let rough = 0.0012 + waves.z + 0.004 * smoothstep(0.0, 1.0, length(flow));
+    let rough = 0.0012 + waves.z;
 
     let ndv = clamp(dot(N, v), 0.0, 1.0);
     let F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0 * exp(-2.69 * sqrt(rough)));
@@ -201,7 +193,7 @@ fn lake_surface(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, depth: f32, stirred: v
     return vec4<f32>(mix(seen, light * 0.8, foam * 0.8), alpha);
 }
 
-/// Water lying on the ground or running over it, as the lit ground is to show it.
+/// Water standing on the ground, as the lit ground is to show it.
 struct Shallows {
     color: vec3<f32>,
     // How far its ripples tilt the surface.
@@ -210,43 +202,41 @@ struct Shallows {
     cover: f32,
 }
 
-/// `ground` is the color of the ground under it, `n` its normal, `running` 0 for a pond to 1 for a
-/// stream, `lumps` a noise that makes its edge uneven, `px` meters per pixel.
-fn shallows(xz: vec2<f32>, ground: vec3<f32>, n: vec3<f32>, depth: f32, running: f32, lumps: f32, px: f32) -> Shallows {
+/// The edge of a pond, clear over a bed of silt and stones. `ground` is the color of the ground,
+/// `depth` how deep it stands there (m), or below 0 how far the bank rises over it, `steep` how
+/// steeply the view goes down (1 straight down), `n1` and `n2` the ground's noise, `px` meters per
+/// pixel.
+fn shallows(xz: vec2<f32>, ground: vec3<f32>, depth: f32, steep: f32, n1: f32, n2: f32, px: f32) -> Shallows {
     var out: Shallows;
-    // The depth fades out over a metre or two of bank. Shown like that it was a smear on the grass:
-    // instead the water ends where it's a finger deep, at a line a pixel or so soft.
-    let edge = 0.015 + 0.012 * (lumps - 0.5);
-    let soft = clamp(0.004 + 0.03 * px, 0.004, 0.014);
-    out.cover = smoothstep(edge - soft, edge + soft, depth);
-    // Past it, a rim of soaked earth.
-    let rim = smoothstep(0.006, 0.016, depth);
-    out.color = ground * (1.0 - 0.5 * rim);
+    let d = depth + 0.008 * (n2 - 0.5);
+    let soft = clamp(0.003 + 0.02 * px, 0.003, 0.02);
+    out.cover = smoothstep(0.006 - soft, 0.006 + soft, d);
+    // Mud along it where the bank is worn, up to a hand above the water.
+    let worn = smoothstep(0.32, 0.72, vnoise(xz * 1.3 + 7.7) * 0.65 + n2 * 0.35);
+    let damp = smoothstep(-0.09 * (0.15 + 1.1 * worn), 0.0, d);
+    let mud = vec3<f32>(0.095, 0.072, 0.046) * (0.65 + 0.7 * n2);
+    out.color = mix(ground, mud, damp * (0.2 + 0.6 * worn));
     if (out.cover <= 0.0) {
         return out;
     }
-    let flow = running_flow(n) * running;
-    let c = carried(xz, flow, env.misc.w, px);
-    let rain = rain_rings(xz, env.misc.w, px) * smoothstep(0.02, 0.05, depth);
-    out.slope = c.xy * (0.35 + 0.65 * running) + rain.xy;
-    // Washed gravel on a stream's bed, silt in a pond, sinking into green dark as it deepens.
-    var bed = mix(vec3<f32>(0.05, 0.055, 0.03), vec3<f32>(0.085, 0.08, 0.05), running) * (0.75 + 0.5 * lumps);
-    let seen = 1.0 - smoothstep(0.03, 0.1, px);
-    if (seen > 0.0) {
-        // Looked at through ripples, the stones waver. Pushed about so they aren't round, a few of them big, the rest lost in the gravel.
-        let q = (xz + c.xy * depth * 0.6) * 5.5;
+    let ripple = carried(xz, vec2<f32>(0.15, 0.05), env.misc.w, px).xy * 0.35;
+    let rain = rain_rings(xz, env.misc.w, px) * smoothstep(0.01, 0.05, d);
+    out.slope = ripple + rain.xy;
+    var bed = mix(ground * 0.6, vec3<f32>(0.070, 0.066, 0.042), 0.6) * (0.75 + 0.5 * n1);
+    let near = 1.0 - smoothstep(0.03, 0.1, px);
+    if (near > 0.0) {
+        // Looked at through ripples, the stones waver. Pushed about so they aren't round, a few of
+        // them big, the rest lost in the silt.
+        let q = (xz + ripple * d * 1.5) * 5.5;
         let stone = nearest_point(q + (vec2<f32>(vnoise(q * 1.7), vnoise(q * 1.7 + 8.3)) - 0.5) * 0.55);
         let size = 0.16 + 0.42 * stone.w * stone.w;
         let pebble = 1.0 - smoothstep(size * 0.7, size, stone.z);
-        let tone = 0.72 + 0.5 * fract(stone.w * 7.3) * pebble - 0.14 * (1.0 - pebble);
-        bed *= mix(1.0, tone + 0.25, seen * mix(0.4, 1.0, running));
+        bed *= mix(1.0, 0.92 + 0.45 * fract(stone.w * 7.3) * pebble, near);
     }
-    // (Bluer than so little water is: gravel alone under a grey sky passed for a road.)
-    let water = mix(bed, mix(vec3<f32>(0.02, 0.105, 0.125), vec3<f32>(0.01, 0.05, 0.06), smoothstep(0.2, 1.0, depth)), 1.0 - 0.7 * exp(-depth * 9.0));
-    out.color = mix(out.color, water, out.cover);
-    // White water where it tumbles down steeply, in threads that ride along with it.
-    let steep = smoothstep(0.2, 0.5, length(n.xz)) * running * smoothstep(0.03, 0.08, depth);
-    let threads = mix(0.35, smoothstep(0.5, 0.64, c.z), 1.0 - smoothstep(0.04, 0.3, px));
-    out.color = mix(out.color, vec3<f32>(0.75, 0.8, 0.8), max(steep * threads * 0.75, rain.z * 0.7));
+    // It turns green and dark as it deepens, the more of it is looked through.
+    // (From the start, or a puddle was a grey stain on the grass.)
+    let through = exp(-(max(d, 0.0) + 0.05) / max(steep, 0.35) * vec3<f32>(7.0, 2.6, 2.6));
+    let water = bed * through + vec3<f32>(0.010, 0.075, 0.085) * (1.0 - through);
+    out.color = mix(out.color, mix(water, vec3<f32>(0.75, 0.8, 0.8), rain.z * 0.7), out.cover);
     return out;
 }

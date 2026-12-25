@@ -20,6 +20,7 @@ use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
 use crate::env::{EnvGpu, EnvSystems, GraphicsSettings, shader};
+use crate::streams::{NetBuffer, Ponds, Streams};
 use crate::{Args, Snap};
 
 pub struct GrassPlugin;
@@ -50,6 +51,9 @@ pub struct GrassExt {
     /// The terrain around the camera (see `window`).
     #[storage(101, read_only, buffer)]
     ground: Buffer,
+    /// Where streams run (streams.rs): none grows in them.
+    #[storage(103, read_only, buffer)]
+    streams: Buffer,
 }
 
 impl MaterialExtension for GrassExt {
@@ -76,6 +80,7 @@ type GrassMaterial = ExtendedMaterial<StandardMaterial, GrassExt>;
 struct Grass {
     /// One per entry of `LEVELS`.
     meshes: Vec<Handle<Mesh>>,
+    material: Handle<GrassMaterial>,
     buffer: Buffer,
     /// What the buffer holds: the terrain (only to know it by: kept, an old copy of a big one is
     /// 100s of MB) and its points a side, the spot it's centered on, and when it was filled.
@@ -114,6 +119,7 @@ fn spawn_grass(
     args: Res<Args>,
     device: Res<RenderDevice>,
     gpu: Res<EnvGpu>,
+    streams: Res<NetBuffer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<GrassMaterial>>,
 ) {
@@ -134,7 +140,7 @@ fn spawn_grass(
             cull_mode: None,
             ..default()
         },
-        extension: GrassExt { env: gpu.buffer.clone(), ground: buffer.clone() },
+        extension: GrassExt { env: gpu.buffer.clone(), ground: buffer.clone(), streams: streams.0.clone() },
     });
     let meshes: Vec<_> = LEVELS.iter().map(|&(share, joints)| meshes.add(blades(share, joints))).collect();
     for i in 0..TILES * TILES {
@@ -149,7 +155,7 @@ fn spawn_grass(
             Tile { slot: IVec2::new(i % TILES, i / TILES), square: None, level: 0 },
         ));
     }
-    commands.insert_resource(Grass { meshes, buffer, from: None, window: Window::default() });
+    commands.insert_resource(Grass { meshes, material, buffer, from: None, window: Window::default() });
 }
 
 /// Scattered numbers for the blades, the same every run.
@@ -220,8 +226,8 @@ fn square_for(slot: IVec2, at: IVec2) -> IVec2 {
 }
 
 /// The terrain within reach of `at`: height, fertility, how bare feet and digging have left it,
-/// water and moisture.
-fn window(t: &Terrain, at: Vec2) -> Window {
+/// the depth of its ponds and moisture.
+fn window(t: &Terrain, ponds: &Ponds, at: Vec2) -> Window {
     let cell = t.cell();
     let across = 2.0 * (REACH + MARGIN);
     let stride = (across / cell / (WINDOW - 2) as f32).ceil().max(1.0) as usize;
@@ -238,12 +244,13 @@ fn window(t: &Terrain, at: Vec2) -> Window {
     let mut points = Vec::with_capacity(n * n);
     for i in 0..n {
         for j in 0..n {
-            let k = (i0 + i * stride) * t.res + j0 + j * stride;
+            let (ti, tj) = (i0 + i * stride, j0 + j * stride);
+            let k = ti * t.res + tj;
             // Dug or piled earth shows as bare soil sooner than wear does.
             let bare = t.worn(k).max(t.disturbance(k).abs() * 4.0);
             let look = byte(t.fertility[k])
                 | byte(bare) << 8
-                | byte(layer(&t.water, k) * 20.0) << 16
+                | byte(ponds.depth(t, ti, tj) * 20.0) << 16
                 | byte(layer(&t.moisture, k)) << 24;
             points.push([t.heights[k].to_bits(), look]);
         }
@@ -284,7 +291,9 @@ fn update_grass(
     time: Res<Time<Real>>,
     snap: Res<Snap>,
     settings: Res<GraphicsSettings>,
+    (streams, net): (Res<Streams>, Res<NetBuffer>),
     queue: Res<RenderQueue>,
+    mut materials: ResMut<Assets<GrassMaterial>>,
     grass: Option<ResMut<Grass>>,
     camera: Single<&Transform, (With<MainCamera>, Without<Tile>)>,
     mut tiles: Query<(&mut Tile, &mut Transform, &mut Visibility, &mut Mesh3d, &mut Aabb)>,
@@ -293,6 +302,11 @@ fn update_grass(
     let Some(mut grass) = grass else {
         return;
     };
+    if materials.get(&grass.material).is_some_and(|m| m.extension.streams.id() != net.0.id())
+        && let Some(m) = materials.get_mut(&grass.material)
+    {
+        m.extension.streams = net.0.clone();
+    }
     let t = &snap.0.terrain;
     let eye = camera.translation;
     let flat = eye.xz();
@@ -310,7 +324,7 @@ fn update_grass(
         at.distance(flat) > MARGIN * 0.7 || from.as_ptr() != Arc::as_ptr(t) && (now - when > REFRESH || *res != t.res)
     });
     if stale {
-        grass.window = window(t, flat);
+        grass.window = window(t, &streams.ponds, flat);
         queue.write_buffer(&grass.buffer, 0, &grass.window.bytes());
         grass.from = Some((Arc::downgrade(t), t.res, flat, now));
     }
@@ -382,7 +396,7 @@ mod tests {
             let t = Terrain::generate(&p, 1);
             for k in 0..40 {
                 let at = Vec2::new(k as f32 * 1.3 - 26.0, 26.0 - k as f32 * 0.9);
-                let w = window(&t, at);
+                let w = window(&t, &Ponds::default(), at);
                 let end = w.origin + (w.n - 1) as f32 * w.step;
                 let (low, high) = (at - (REACH + MARGIN), at + (REACH + MARGIN));
                 assert!(w.origin.cmple(low + 1e-2).all() && end.cmpge(high - 1e-2).all(), "{terrain_resolution} {at}: {} to {end}", w.origin);
@@ -396,7 +410,7 @@ mod tests {
             let p = evolve_sim::params::SimParams { terrain_resolution, ..default() };
             let t = Terrain::generate(&p, 1);
             for at in [Vec2::ZERO, Vec2::new(-t.half(), t.half()), Vec2::splat(500.0)] {
-                let w = window(&t, at);
+                let w = window(&t, &Ponds::default(), at);
                 assert!(w.n <= WINDOW && w.n >= 2 && w.points.len() == w.n * w.n);
                 for (i, j) in [(0, 0), (w.n / 2, 1), (w.n - 1, w.n - 1)] {
                     let (x, z) = (w.origin.x + j as f32 * w.step, w.origin.y + i as f32 * w.step);

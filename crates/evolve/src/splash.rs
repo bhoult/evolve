@@ -18,6 +18,7 @@ use evolve_sim::body::PartShape;
 use crate::Snap;
 use crate::camera::MainCamera;
 use crate::env::{Env, EnvSystems};
+use crate::streams::Streams;
 use crate::water::RippleBuffer;
 
 pub struct SplashPlugin;
@@ -248,6 +249,7 @@ fn track(
     time: Res<Time>,
     queue: Res<RenderQueue>,
     ripple_buf: Res<RippleBuffer>,
+    streams: Res<Streams>,
     cam: Single<&Transform, With<MainCamera>>,
     mut st: ResMut<Splashes>,
 ) {
@@ -304,7 +306,11 @@ fn track(
                 let ground = t.height_at(pos.x, pos.z);
                 let still = t.water_surface(pos.x, pos.z, wl);
                 let depth = still - ground;
-                let surface = if still <= wl && depth > 0.05 { wl + env.wave_height(Vec2::new(pos.x, pos.z), depth) } else { still };
+                let surface = if still <= wl && depth > 0.05 {
+                    wl + env.wave_height(Vec2::new(pos.x, pos.z), depth, streams.net.open_at(pos.x, pos.z))
+                } else {
+                    still
+                };
                 let wet = if depth <= 0.05 {
                     Wet::Land
                 } else if pos.y - vertical > surface {

@@ -70,7 +70,7 @@ impl Ord for Entry {
     }
 }
 
-const NONE: u32 = u32::MAX;
+pub const NONE: u32 = u32::MAX;
 
 /// How the island drains: for every grid point the neighbour its water goes to (NONE for the
 /// sea and the edge of the world), the order points were reached from the sea (each after its
@@ -117,6 +117,39 @@ pub fn drainage(t: &Terrain, water_level: f32) -> Drainage {
         }
     }
     Drainage { receiver, order, filled }
+}
+
+/// How water ran over the land at the last update, on the grid it's worked out on, for whoever draws
+/// it: a stream is far narrower than that grid's cells, so its depths alone show where it is only to
+/// a metre or two. Nothing in the world goes by this, and it isn't saved (`runs_now` makes it again).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Runs {
+    /// Points along a side.
+    pub res: usize,
+    /// The neighbour each point's water goes to (`NONE` for the sea and the edge of the world), and
+    /// the points in the order water is reached from the sea: each after its receiver.
+    pub receiver: Vec<u32>,
+    pub order: Vec<u32>,
+    /// What flows through each point, in m² of hillside in steady rain.
+    pub flow: Vec<f32>,
+    /// What each m² of land adds to that just now, by the rain. Flow beyond what the land uphill
+    /// adds comes from a spring.
+    pub rain: f32,
+    /// How high the water of a pond or lake stands at each point, m; `f32::MIN` where there's none.
+    pub level: Vec<f32>,
+}
+
+/// How water runs over the land as it is, without moving anything on: for a world just loaded, whose
+/// next update may be long in coming (it may be paused).
+pub fn runs_now(t: &Terrain, p: &SimParams, rain: f32, soak: f32) -> Option<Arc<Runs>> {
+    if !p.hydrology || t.water.len() != t.heights.len() {
+        return None;
+    }
+    let res = grid_res(t);
+    // On a copy, and no time passes, so nothing rains, dries up, fills or wears.
+    let mut c = if res == t.res { t.clone() } else { t.resampled(res) };
+    update_grid(&mut c, p, rain, soak, 0.0, None);
+    c.runs
 }
 
 const NEIGHBOURS: [(isize, isize); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)];
@@ -169,6 +202,7 @@ pub fn update(t: &mut Terrain, p: &SimParams, rain: f32, soak: f32, dt: f32, ero
     let (budget, mut c) = match done {
         Some(Coarse { grid, budget, heights, eroded }) if grid.res == res && grid.size == t.size => {
             spread_back(t, &grid, &heights, &eroded, budget.reshaped, p, dt);
+            t.runs = grid.runs.clone();
             t.version += 1;
             (budget, grid)
         }
@@ -274,44 +308,61 @@ fn spread_back(t: &mut Terrain, c: &Terrain, heights: &Layer, eroded: &Layer, re
     for cj in (0..cells).rev() {
         cols[cj] = cols[cj].min(cols[cj + 1]);
     }
-    let Terrain { heights: th, eroded: te, water: tw, pooled: tp, moisture: tm, wear: twr, .. } = t;
-    th.par_chunks_mut(n)
-        .zip(te.par_chunks_mut(n))
-        .zip(tw.par_chunks_mut(n))
+    // Each fine point in a coarse cell is interpolated from that cell's corners.
+    let corner = |l: &[f32], k: usize| [l[k], l[k + 1], l[k + cres], l[k + cres + 1]];
+    let lerp = |v: [f32; 4], fx: f32, fz: f32| (v[0] + (v[1] - v[0]) * fx) * (1.0 - fz) + (v[2] + (v[3] - v[2]) * fx) * fz;
+    let row_of = |i: usize| {
+        let ci = coarse_of(i as f32 * cell - half);
+        (ci, (i as f32 * cell / cc - ci as f32).clamp(0.0, 1.0))
+    };
+    let across = |j: usize, cj: usize| (j as f32 * cell / cc - cj as f32).clamp(0.0, 1.0);
+    // The ground first, and only if something was cut: a layer the screen has a copy of is copied
+    // whole as soon as it's opened for writing, 100 MB each on a big terrain, and the water runs
+    // fifteen times for each time it cuts.
+    if cut.iter().any(|&q| q) {
+        let Terrain { heights: th, eroded: te, .. } = &mut *t;
+        th.par_chunks_mut(n).zip(te.par_chunks_mut(n)).enumerate().for_each(|(i, (h, e))| {
+            let (ci, fz) = row_of(i);
+            for cj in (0..cells).filter(|cj| cut[ci * cells + cj]) {
+                let k = ci * cres + cj;
+                let (dhc, dec) = (corner(&dh, k), corner(&de, k));
+                for j in cols[cj]..cols[cj + 1] {
+                    let fx = across(j, cj);
+                    h[j] += lerp(dhc, fx, fz);
+                    e[j] += lerp(dec, fx, fz);
+                }
+            }
+        });
+    }
+    let Terrain { heights: th, water: tw, pooled: tp, moisture: tm, wear: twr, .. } = t;
+    let th: &[f32] = th;
+    tw.par_chunks_mut(n)
         .zip(tp.par_chunks_mut(n))
         .zip(tm.par_chunks_mut(n))
         .zip(twr.par_chunks_mut(n))
         .enumerate()
-        .for_each(|(i, (((((h, e), w), pl), m), wr))| {
-            let ci = coarse_of(i as f32 * cell - half);
-            let fz = (i as f32 * cell / cc - ci as f32).clamp(0.0, 1.0);
+        .for_each(|(i, (((w, pl), m), wr))| {
+            let (ci, fz) = row_of(i);
+            let h = &th[i * n..(i + 1) * n];
             let in_stripe = rows.contains(&i);
             for cj in 0..cells {
                 let q = ci * cells + cj;
-                let (wq, cq) = (write[q], cut[q]);
-                if !(wq || cq || in_stripe) {
+                let wq = write[q];
+                if !(wq || in_stripe) {
                     continue;
                 }
-                // Each fine point in a coarse cell is interpolated from that cell's corners.
                 let k = ci * cres + cj;
-                let corner = |l: &[f32]| [l[k], l[k + 1], l[k + cres], l[k + cres + 1]];
-                let lerp = |v: [f32; 4], fx: f32| (v[0] + (v[1] - v[0]) * fx) * (1.0 - fz) + (v[2] + (v[3] - v[2]) * fx) * fz;
                 let top = |v: [f32; 4]| v[0].max(v[1]).max(v[2]).max(v[3]);
-                let (dhc, dec) = if cq { (corner(&dh), corner(&de)) } else { ([0.0; 4], [0.0; 4]) };
-                let (wc, sc, pc, psc, mc) = (corner(&cr.water), corner(&surface), corner(&cr.pooled), corner(&pool_surface), corner(&cr.moisture));
+                let (wc, sc, pc, psc, mc) = (corner(&cr.water, k), corner(&surface, k), corner(&cr.pooled, k), corner(&pool_surface, k), corner(&cr.moisture, k));
                 let (wet, deepest, pond) = (wet_now[q], top(wc), top(pc));
                 for j in cols[cj]..cols[cj + 1] {
-                    let fx = (j as f32 * cell / cc - cj as f32).clamp(0.0, 1.0);
-                    if cq {
-                        h[j] += lerp(dhc, fx);
-                        e[j] += lerp(dec, fx);
-                    }
+                    let fx = across(j, cj);
                     if wq {
-                        w[j] = if wet { (lerp(sc, fx) - h[j]).max(0.0).min(deepest) } else { 0.0 };
-                        pl[j] = if pond > 0.0 { (lerp(psc, fx) - h[j]).max(0.0) } else { 0.0 };
+                        w[j] = if wet { (lerp(sc, fx, fz) - h[j]).max(0.0).min(deepest) } else { 0.0 };
+                        pl[j] = if pond > 0.0 { (lerp(psc, fx, fz) - h[j]).max(0.0) } else { 0.0 };
                     }
                     if in_stripe {
-                        m[j] = lerp(mc, fx);
+                        m[j] = lerp(mc, fx, fz);
                         wr[j] *= recover;
                     }
                 }
@@ -390,6 +441,9 @@ fn update_grid(t: &mut Terrain, p: &SimParams, rain: f32, soak: f32, dt: f32, er
     {
         budget.reshaped = erode_channels(t, p, &d, &flow, edt);
     }
+    let level = (0..count).map(|k| if t.pooled[k] > FILM { t.heights[k] + t.pooled[k] } else { f32::MIN }).collect();
+    let rain = rain.max(BASE_FLOW * soak) * p.runoff;
+    t.runs = Some(Arc::new(Runs { res: n, receiver: d.receiver, order: d.order, flow, rain, level }));
     t.version += 1;
     budget
 }

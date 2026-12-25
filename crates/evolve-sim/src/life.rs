@@ -12,6 +12,7 @@ use crate::brain::{self, Learning, N_IN, N_MEMORY, input, output};
 use crate::gpu::BatchItem;
 use crate::genome::Genome;
 use crate::grid::Grid;
+use crate::journal::part;
 use crate::params::SimParams;
 use crate::math::{Quat, Vec3, heading_frame};
 use crate::forest::Fruit;
@@ -165,16 +166,17 @@ impl Sim {
     /// so the GPU thinks while the CPU runs the physics steps in between.
     pub(crate) fn think(&mut self, bdt: f32) {
         let mut lap = Instant::now();
-        if let Some(gpu) = self.brains.as_mut() {
-            let wait = Instant::now();
-            let collected = gpu.collect();
-            let waited = wait.elapsed().as_secs_f32() * 1000.0;
+        let collected = self.brains.as_mut().and_then(|gpu| gpu.collect());
+        self.check_gpu();
+        if self.brains.is_some() {
+            let waited = lap.elapsed().as_secs_f32() * 1000.0;
             if let Some(col) = collected {
                 let now = Instant::now();
                 let perf = &mut self.perf;
                 perf.gpu_wait_ms += (waited - perf.gpu_wait_ms) * 0.05;
                 if let Some(ms) = col.gpu_ms {
                     perf.gpu_ms += (ms - perf.gpu_ms) * 0.05;
+                    self.notes.now.gpu_ms = Some(ms);
                     if let Some(prev) = self.last_collect {
                         let wall = (now - prev).as_secs_f32() * 1000.0;
                         let busy = (ms / wall.max(1e-3)).min(1.0);
@@ -191,12 +193,13 @@ impl Sim {
                             .copy_from_slice(&out[output::MEMORY..output::MEMORY + N_MEMORY]);
                     }
                 }
-                if let Some(sel) = col.selected
-                    && let Some(&i) = self.index.get(&sel.id)
-                {
-                    let b = &mut self.creatures[i].brain;
-                    b.hidden = sel.hidden;
-                    b.plastic = sel.plastic;
+                for s in [col.selected, col.kept].into_iter().flatten() {
+                    if let Some(&i) = self.index.get(&s.id)
+                        && self.creatures[i].genome.brain.h == s.hidden.len()
+                    {
+                        let b = &mut self.creatures[i].brain;
+                        (b.hidden, b.plastic) = (s.hidden, s.plastic);
+                    }
                 }
             }
             // New exploration on the outputs just arrived; it rides along with this tick's batch
@@ -389,37 +392,25 @@ impl Sim {
     }
 
     pub(crate) fn interact(&mut self, bdt: f32) {
-        // Each part timed; one that takes over a tenth of a second is logged by name (a slow one
-        // shows as a pause on screen).
-        let mut lap = std::time::Instant::now();
-        let mut slow: Vec<(&str, f32)> = Vec::new();
-        let mut time = |name: &'static str, lap: &mut std::time::Instant| {
-            let ms = lap.elapsed().as_secs_f32() * 1000.0;
-            if ms > 100.0 {
-                slow.push((name, ms));
-            }
-            *lap = std::time::Instant::now();
-        };
+        // Each part timed, for the journal to name in a slow step.
+        let mut lap = Instant::now();
         self.grip();
-        time("gripping", &mut lap);
+        self.notes.lap(part::GRIPPING, &mut lap);
         self.trample(bdt);
-        time("trampling", &mut lap);
+        self.notes.lap(part::TRAMPLING, &mut lap);
         self.eat(bdt);
-        time("eating", &mut lap);
+        self.notes.lap(part::EATING, &mut lap);
         self.knock(bdt);
-        time("knocking", &mut lap);
+        self.notes.lap(part::KNOCKING, &mut lap);
         self.fight();
-        time("fighting", &mut lap);
+        self.notes.lap(part::FIGHTING, &mut lap);
         self.breed();
-        time("breeding", &mut lap);
-        let patches = self.terrain.dirty.len();
+        self.notes.lap(part::BREEDING, &mut lap);
+        // (Settling the ground times itself.)
         self.earthworks(bdt);
-        time("digging and settling", &mut lap);
+        lap = Instant::now();
         self.unbury();
-        time("unburying", &mut lap);
-        for (name, ms) in slow {
-            eprintln!("evolve: {name} took {ms:.0} ms ({patches} patches of changed ground, {} still sliding)", self.terrain.sliding.len());
-        }
+        self.notes.lap(part::UNBURYING, &mut lap);
     }
 
     /// Creatures digging earth out at their mouth (carrying it, up to a load set by their size)
@@ -432,6 +423,7 @@ impl Sim {
         if dig_rate <= 0.0 {
             return;
         }
+        let mut lap = Instant::now();
         for ci in 0..self.creatures.len() {
             let c = &self.creatures[ci];
             let (dig, pile) = (c.output(output::DIG), c.output(output::PILE));
@@ -464,6 +456,7 @@ impl Sim {
             c.energy -= dig_cost * moved.abs();
             c.life.spent.digging += dig_cost * moved.abs();
         }
+        self.notes.lap(part::DIGGING, &mut lap);
         self.settle_terrain();
     }
 
@@ -514,26 +507,21 @@ impl Sim {
         // Swapping in a new ground shape costs a full heightfield rebuild and drops the cached
         // contacts of everything touching the ground, so it's done twice a simulated second at
         // most; earth moves only centimeters in that time.
-        if (self.terrain.dirty.is_empty() && self.terrain.worn_tiles.is_empty()) || self.time - self.settled_at < 0.5 {
+        let t = &self.terrain;
+        if (t.dirty.is_empty() && t.sliding.is_empty() && t.worn_tiles.is_empty()) || self.time - self.settled_at < 0.5 {
             return;
         }
         self.settled_at = self.time;
-        // Timed, and a settling over a tenth of a second says where it went (it showed as pauses).
-        let started = std::time::Instant::now();
-        let area: usize = self.terrain.dirty.iter().map(|&(i0, i1, j0, j1)| (i1 + 1 - i0) * (j1 + 1 - j0)).sum();
-        let widest = self.terrain.dirty.iter().map(|&(i0, i1, j0, j1)| (i1 + 1 - i0).max(j1 + 1 - j0)).max().unwrap_or(0);
-        let ms = |t: std::time::Instant| t.elapsed().as_secs_f32() * 1000.0;
+        // Timed, for the journal (settling showed as pauses).
+        let mut lap = Instant::now();
+        let area: usize = t.dirty.iter().chain(&t.sliding).map(|&(i0, i1, j0, j1)| (i1 + 1 - i0) * (j1 + 1 - j0)).sum();
         // Steep loose earth slides first; what's still sliding goes on next time.
         let p = &self.params;
         self.terrain.slump(p.slump_angle, p.dig_depth, p.pile_height, 24);
-        let slumped = ms(started);
+        self.notes.lap(part::SLUMPING, &mut lap);
+        let sliding = self.terrain.sliding.len() as u32;
         let patches = self.terrain.take_dirty();
         let worn = std::mem::take(&mut self.terrain.worn_tiles);
-        // Only where earth is still sliding goes on next time (carrying every patch over while
-        // any slid had them pile up into the hundreds).
-        for (i0, i1, j0, j1) in std::mem::take(&mut self.terrain.sliding) {
-            self.terrain.mark_reshaped(i0, i1, j0, j1);
-        }
         // The same ground in every physics world: the pieces of it that changed.
         let n = self.terrain.tiles();
         let mut tiles: Vec<(usize, usize)> = patches
@@ -550,36 +538,39 @@ impl Sim {
             let n = self.terrain.tiles();
             self.terrain.worn_tiles.extend(tiles.drain(TILES_PER_SETTLE..).map(|(ti, tj)| ti * n + tj));
         }
-        let rebuilding = std::time::Instant::now();
-        for (ti, tj) in tiles {
-            let (_, shape) = self.terrain.tile_shape(ti, tj);
+        // What stands on worn or healed ground must follow it too, piece by piece as it's rebuilt.
+        let cells = self.terrain.tile_cells();
+        let sunk: Vec<_> = tiles
+            .iter()
+            .filter(|&&(ti, tj)| worn.contains(&(ti * n + tj)))
+            .map(|&(ti, tj)| (ti * cells, (ti + 1) * cells, tj * cells, (tj + 1) * cells))
+            .collect();
+        self.notes.lap(part::RESEATING, &mut lap);
+        // (Worked out on every core: up to 32 of them, each of thousands of points.)
+        let shapes: Vec<SharedShape> = tiles.par_iter().map(|&(ti, tj)| self.terrain.tile_shape(ti, tj).1).collect();
+        for ((ti, tj), shape) in tiles.into_iter().zip(shapes) {
             for shard in &mut self.shards {
                 if let Some(col) = shard.ground.get(ti * n + tj).and_then(|&h| shard.world.colliders.get_mut(h)) {
                     col.set_shape(shape.clone());
                 }
             }
         }
-        let rebuilt = ms(rebuilding);
+        self.notes.lap(part::PIECES, &mut lap);
         let (n, size) = ((self.terrain.res - 1) as f32, self.terrain.size);
         let at = |k: usize| (k as f32 / n - 0.5) * size;
-        let areas: Vec<(f32, f32, f32, f32)> =
-            patches.iter().map(|&(i0, i1, j0, j1)| (at(j0) - 1.0, at(j1) + 1.0, at(i0) - 1.0, at(i1) + 1.0)).collect();
-        // The changed areas on a map of 2 m squares, so checking a spot costs the same however
-        // many patches there are (with hundreds of creatures digging, testing every plant and
-        // body part against every patch was most of the work).
+        // The changed areas (and a meter around them) on a map of 2 m squares, so checking a spot
+        // costs the same however many patches there are: with hundreds of creatures digging,
+        // testing every plant, tree and body part against every patch was most of the work.
         const SQUARE: f32 = 2.0;
         let squares = (size / SQUARE).ceil() as usize + 1;
         let to_square = |v: f32| (((v + size * 0.5) / SQUARE).floor().max(0.0) as usize).min(squares - 1);
         let mut changed = vec![false; squares * squares];
-        for &(x0, x1, z0, z1) in &areas {
-            for i in to_square(z0)..=to_square(z1) {
-                changed[i * squares + to_square(x0)..=i * squares + to_square(x1)].fill(true);
+        for &(i0, i1, j0, j1) in patches.iter().chain(&sunk) {
+            for i in to_square(at(i0) - 1.0)..=to_square(at(i1) + 1.0) {
+                changed[i * squares + to_square(at(j0) - 1.0)..=i * squares + to_square(at(j1) + 1.0)].fill(true);
             }
         }
-        let inside = |pos: Vec3| {
-            changed[to_square(pos.z) * squares + to_square(pos.x)]
-                && areas.iter().any(|&(x0, x1, z0, z1)| pos.x >= x0 && pos.x <= x1 && pos.z >= z0 && pos.z <= z1)
-        };
+        let inside = |pos: Vec3| changed[to_square(pos.z) * squares + to_square(pos.x)];
         for k in 0..self.plants.len() {
             let pos = self.plants[k].pos;
             if inside(pos) {
@@ -591,9 +582,7 @@ impl Sim {
                 f.pos.y = self.terrain.height_at(f.pos.x, f.pos.z);
             }
         }
-        for &area in &areas {
-            self.reseat_trees(Some(area));
-        }
+        self.reseat_trees(inside);
         // Loose stones resting on changed ground wake, to fall or roll (what the ground rose over
         // is set back on top by `unbury`, right after).
         for o in self.obstacles.iter().filter(|o| o.dynamic) {
@@ -604,17 +593,14 @@ impl Sim {
             }
         }
         self.unburied_at = f64::MIN;
-        let took = ms(started);
-        if took > 100.0 {
-            eprintln!(
-                "evolve: settling took {took:.0} ms: slumping {slumped:.0} ms over {} patches ({:.1}M points, the widest \
-                 {widest} across), ground tiles {rebuilt:.0} ms ({} of {wanted} wanted), the rest {:.0} ms",
-                patches.len(),
-                area as f32 / 1e6,
-                wanted.min(TILES_PER_SETTLE),
-                took - slumped - rebuilt
-            );
-        }
+        self.notes.lap(part::RESEATING, &mut lap);
+        self.notes.now.settled = Some(crate::journal::Settled {
+            patches: patches.len() as u32,
+            points: area as u64,
+            sliding,
+            pieces: wanted.min(TILES_PER_SETTLE) as u32,
+            wanted: wanted as u32,
+        });
     }
 
     fn eat(&mut self, bdt: f32) {
@@ -840,13 +826,18 @@ impl Sim {
     /// back from the GPU in one round trip when brains live there.
     pub(crate) fn learned(&mut self, idx: &[usize]) -> HashMap<u64, Vec<f32>> {
         let ids: Vec<u64> = idx.iter().map(|&i| self.creatures[i].id).collect();
-        match self.brains.as_mut() {
-            Some(g) => g.read_plastic(&ids),
+        let mut lap = Instant::now();
+        let read = self.brains.as_mut().map(|g| g.read_plastic(&ids));
+        self.check_gpu();
+        let learned = match read.filter(|_| self.brains.is_some()) {
+            Some(read) => read,
             None => idx
                 .iter()
                 .map(|&i| (self.creatures[i].id, self.creatures[i].brain.plastic.clone()))
                 .collect(),
-        }
+        };
+        self.notes.lap(part::LEARNED, &mut lap);
+        learned
     }
 
     /// A parent's genome with part of what it learned folded in.
@@ -990,6 +981,7 @@ impl Sim {
             self.terrain.heal(EROSION_EVERY, self.params.earth_recovery * 60.0, self.params.earth_rest * 60.0);
         }
         if !self.params.hydrology {
+            self.terrain.runs = None;
             if self.terrain.water.iter().chain(&self.terrain.pooled).any(|&w| w > 0.0) {
                 self.terrain.water.fill(0.0);
                 self.terrain.pooled.fill(0.0);

@@ -1,6 +1,7 @@
 //! Rain running off into streams and filling lakes, wearing channels, and feet wearing paths.
 
 use evolve_sim::hydro;
+use evolve_sim::rng::Rng;
 use evolve_sim::terrain::Terrain;
 use evolve_sim::{Command, Sim, SimParams};
 
@@ -431,6 +432,91 @@ fn dug_holes_and_heaps_slump_to_slopes_that_can_be_climbed() {
     }
 }
 
+/// Many holes and heaps, and one too wide to settle in one go: every loose slope comes to hold,
+/// no earth is lost, whatever moved is marked for the physics ground to follow, and it comes out
+/// the same every time.
+#[test]
+fn slopes_settle_wherever_the_ground_was_torn_up() {
+    let p = SimParams { world_size: 200.0, terrain_resolution: 2049, ..SimParams::default() };
+    let start = {
+        let mut t = Terrain::generate(&p, 1);
+        t.ensure_layers();
+        // Level but for a cliff the world made, which stands (down a hillside, loose earth goes
+        // on sliding for hours).
+        for k in 0..t.res * t.res {
+            let h = if k % t.res > 1700 { 14.0 } else { 10.0 };
+            (t.heights[k], t.ground[k], t.eroded[k]) = (h, h, 0.0);
+        }
+        t.take_dirty();
+        let mut rng = Rng::new(9);
+        t.lift(-20.0, 10.0, 55.0, false, |_, _| 2.0);
+        for k in 0..300 {
+            let (x, z) = (rng.range(-90.0, 90.0), rng.range(-90.0, 90.0));
+            let deep = rng.range(0.3, 0.9) * if k % 2 == 0 { 1.0 } else { -1.0 };
+            t.lift(x, z, 1.2, false, |_, _| deep);
+        }
+        t
+    };
+    // Settled and taken note of again and again, as the world does it.
+    let settle = || {
+        let (mut t, mut marked) = (start.clone(), vec![false; start.res * start.res]);
+        let goes = (1..1000).find(|_| {
+            let rests = t.slump(p.slump_angle, p.dig_depth, p.pile_height, 24);
+            for (i0, i1, j0, j1) in t.take_dirty() {
+                (i0..=i1).for_each(|i| marked[i * start.res + j0..=i * start.res + j1].fill(true));
+            }
+            rests
+        });
+        (t, marked, goes.expect("the earth should come to rest"))
+    };
+    let (t, marked, goes) = settle();
+    assert!(goes > 1, "too small a slide to have to wait for the next go");
+    let (n, lim) = (t.res, p.slump_angle.to_radians().tan() * t.cell());
+    for k in 0..n * n {
+        for k2 in [(k % n + 1 < n).then(|| k + 1), (k / n + 1 < n).then(|| k + n)].into_iter().flatten() {
+            let (hi, lo) = if t.heights[k] > t.heights[k2] { (k, k2) } else { (k2, k) };
+            let loose = t.disturbance(hi).max(0.0) + (-t.disturbance(lo)).max(0.0);
+            let room = (t.disturbance(hi) + p.dig_depth).min(p.pile_height - t.disturbance(lo));
+            let fall = ((t.heights[hi] - t.heights[lo] - lim) * 0.5).min(loose).min(room);
+            assert!(fall < 3e-4, "{fall} m of earth still to slide at {:?}", t.point(k));
+        }
+    }
+    let sum = |t: &Terrain| t.heights.iter().map(|&h| h as f64).sum::<f64>();
+    let moved: f64 = t.heights.iter().zip(start.heights.iter()).map(|(a, b)| (a - b).abs() as f64).sum();
+    assert!(moved > 1000.0 && (sum(&t) - sum(&start)).abs() < 1e-4 * moved, "earth is conserved");
+    assert!((0..n * n).all(|k| marked[k] || t.heights[k] == start.heights[k]), "moved ground nobody was told of");
+    assert!(settle().0.heights == t.heights, "the same every time");
+}
+
+/// Healing and wear change a big terrain without a word to the settling: what they leave too steep
+/// is found all the same, as every block gets looked over in turn.
+#[test]
+fn slopes_nobody_marked_settle_in_their_turn() {
+    let p = SimParams { world_size: 100.0, terrain_resolution: 1025, ..SimParams::default() };
+    let mut t = Terrain::generate(&p, 1);
+    t.ensure_layers();
+    for k in 0..t.res * t.res {
+        (t.heights[k], t.ground[k], t.eroded[k]) = (10.0, 10.0, 0.0);
+    }
+    let n = t.res;
+    // A block of earth with upright sides near each corner, and one across the middle.
+    for (i, j) in [(8, 8), (8, n - 24), (n - 24, 8), (n - 24, n - 24), (n / 2, n / 2)] {
+        (0..256).for_each(|k| t.heights[(i + k / 16) * n + j + k % 16] = 11.0);
+    }
+    t.take_dirty();
+    let lim = p.slump_angle.to_radians().tan() * t.cell();
+    let steep = |t: &Terrain| {
+        let over = |a: usize, b: usize| (t.heights[a] - t.heights[b]).abs() > lim + 1e-3;
+        (0..n * n).filter(|&k| (k % n + 1 < n && over(k, k + 1)) || (k / n + 1 < n && over(k, k + n))).count()
+    };
+    assert!(steep(&t) > 100);
+    for _ in 0..60 {
+        t.slump(p.slump_angle, p.dig_depth, p.pile_height, 24);
+        t.take_dirty();
+    }
+    assert_eq!(steep(&t), 0, "slopes left standing");
+}
+
 /// Dug ground weathers back toward the land as it was made: halfway in `earth_recovery`, and in
 /// the end all the way, so it stops counting as dug.
 #[test]
@@ -620,6 +706,75 @@ fn water_worked_out_on_another_thread_is_the_same_every_time() {
     assert!(a.water.iter().any(|&w| w > 0.05), "streams formed");
     assert!(a.water.iter().zip(b.water.iter()).all(|(x, y)| x == y), "the same water");
     assert!(a.heights.iter().zip(b.heights.iter()).all(|(x, y)| x == y), "the same erosion");
+    assert!(a.runs.is_some() && a.runs == b.runs, "and the same course for it");
+}
+
+/// How the water runs, handed to the screen, is what the depths come from: a stream where enough
+/// flows, a pond's level where it stands. Worked out afresh for a loaded world it's the same, and
+/// leaves the world as it was.
+#[test]
+fn how_the_water_runs_matches_the_water() {
+    for terrain_resolution in [121, 481] {
+        let p = SimParams { world_size: 120.0, terrain_resolution, ..SimParams::default() };
+        let mut t = Terrain::generate(&p, 1);
+        for _ in 0..12 {
+            hydro::update(&mut t, &p, 1.0, 1.0, 30.0, None);
+        }
+        let runs = t.runs.clone().expect("how it runs");
+        assert_eq!((runs.res, runs.flow.len(), runs.order.len()), (121, 121 * 121, 121 * 121));
+        let (mut streams, mut ponds) = (0, 0);
+        for k in 0..runs.flow.len() {
+            let r = runs.receiver[k];
+            if r != hydro::NONE {
+                assert!(runs.flow[r as usize] >= runs.flow[k], "what runs in runs on");
+            }
+            if terrain_resolution == 121 {
+                let (h, w) = (t.heights[k], t.water[k]);
+                if runs.level[k] > f32::MIN {
+                    ponds += 1;
+                    assert!((runs.level[k] - h - t.pooled[k]).abs() < 1e-4);
+                } else if h > p.water_level {
+                    streams += (w > 0.0) as usize;
+                    assert!((w - (0.01 * runs.flow[k].sqrt() - 0.02).clamp(0.0, 0.8)).abs() < 1e-4, "{w} m from {}", runs.flow[k]);
+                }
+            }
+        }
+        assert!(terrain_resolution != 121 || streams > 50 && ponds > 0, "{streams} points of stream, {ponds} of pond");
+
+        let (before, as_it_was) = (t.version, [&t.heights, &t.water, &t.pooled, &t.moisture].map(|l| l.clone()));
+        let again = hydro::runs_now(&t, &p, 1.0, 1.0).expect("how it runs");
+        assert!(t.version == before && [&t.heights, &t.water, &t.pooled, &t.moisture].iter().zip(&as_it_was).all(|(a, b)| a.same(b)));
+        assert_eq!((again.res, again.rain), (runs.res, runs.rain));
+        // (Sampled off the fine ground its water differs by millimetres, which moves a stream here and there.)
+        let alike = (0..runs.flow.len()).filter(|&k| (again.flow[k] - runs.flow[k]).abs() <= 0.01 * runs.flow[k]).count();
+        let share = alike as f32 / runs.flow.len() as f32;
+        assert!(share > if terrain_resolution == 121 { 0.9999 } else { 0.95 }, "{share} of the points alike");
+        // Switched off, there's nothing to hand over.
+        assert!(hydro::runs_now(&t, &SimParams { hydrology: false, ..p }, 1.0, 1.0).is_none());
+    }
+}
+
+/// The screen's copy of a fine terrain keeps sharing the ground's shape until water has cut it:
+/// writing to a shared layer copies all of it, 100 MB on a big world, every two seconds.
+#[test]
+fn water_that_cuts_nothing_leaves_the_ground_shared() {
+    let p = SimParams { world_size: 120.0, terrain_resolution: 481, ..SimParams::default() };
+    let mut t = Terrain::generate(&p, 1);
+    let mut cut = 0;
+    for k in 0..8 {
+        let copy = t.clone();
+        // The first update has nothing worked out yet, so what one asks for lands with the next.
+        let eroded = k >= 1 && (k - 1) % 3 == 2;
+        hydro::update(&mut t, &p, 1.0, 1.0, 30.0, (k % 3 == 2).then_some(30.0));
+        assert!(k == 0 || !t.water.same(&copy.water), "the water moved on");
+        let same = t.heights.same(&copy.heights) && t.eroded.same(&copy.eroded);
+        assert!(same || eroded || k == 0, "update {k} touched the ground without wearing it");
+        if !same && k > 0 {
+            cut += 1;
+            assert!(t.heights.iter().zip(copy.heights.iter()).any(|(a, b)| a != b), "update {k} copied the ground for nothing");
+        }
+    }
+    assert!(cut > 0, "the streams never cut anything, so this shows nothing");
 }
 
 /// On a terrain finer than `ground_collision_cell`, the physics ground samples every few grid
