@@ -326,7 +326,7 @@ fn near_look(snap: &Snapshot, low: Vec2) -> u64 {
 
 #[derive(Resource)]
 struct Shade {
-    epoch: Option<u64>,
+    epoch: Option<(u64, f32)>,
     /// The far map as last drawn, what of it is still to be sent, and how many texels it has along a
     /// side: none until all of a new world's is there.
     far: Arc<Vec<u32>>,
@@ -350,7 +350,7 @@ struct Shade {
     near_look: u64,
     /// When, and at which moment of the world, what moves was last drawn.
     moved_at: f64,
-    moment: (u64, f64),
+    moment: (u64, f64, usize),
     /// Where things that move were drawn into it last.
     moved: Vec<Part>,
 }
@@ -375,7 +375,7 @@ impl Default for Shade {
             near_at: 0.0,
             near_look: 0,
             moved_at: 0.0,
-            moment: (0, 0.0),
+            moment: (0, 0.0, 0),
             moved: Vec::new(),
         }
     }
@@ -438,8 +438,9 @@ fn update_shade(
     }
     // What moves, every other frame at most, and not while the world stands still (the dead sink all
     // the same).
-    let moment = (snap.tick, playback.time());
-    if !gone && !fresh && (moment == shade.moment && dead.is_empty() || now - shade.moved_at < 0.024) {
+    let moment = (snap.tick, playback.time(), snap.obstacles.len());
+    let still = moment == shade.moment && !playback.moved && dead.is_empty();
+    if !gone && !fresh && (still || now - shade.moved_at < 0.024) {
         queue.write_buffer(&gpu.buffer, start, bytemuck::cast_slice(&head(shade.still.low)));
         return;
     }
@@ -499,9 +500,11 @@ fn update_shade(
 
 /// Redraws the far map when it would show, on a thread of its own, and queues what's new in it.
 fn update_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64) {
-    if shade.epoch != Some(snap.world_epoch) {
+    // (The land can be made anew at another size in the same world.)
+    let which = Some((snap.world_epoch, snap.terrain.size));
+    if shade.epoch != which {
         // Another world: nothing is shaded until its map is there.
-        shade.epoch = Some(snap.world_epoch);
+        shade.epoch = which;
         (shade.far, shade.far_n) = (Arc::default(), 0);
         shade.sending.clear();
         start_far(shade, snap, light, now);

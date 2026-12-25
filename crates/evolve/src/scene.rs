@@ -436,9 +436,7 @@ impl TerrainState {
             let ground = ch.stride != stride || ch.stale;
             let ask = Ask { set: self.set, chunk: c, at: ch.at, terrain: t.clone(), stride, ground, tint: self.lod_tint };
             if builder.ask.send(ask).is_err() {
-                // The thread is gone (it panicked, which is on stderr): another next frame.
-                self.builder = None;
-                self.chunks.iter_mut().for_each(|c| c.asked = false);
+                self.builder_gone();
                 return;
             }
             builder.asked += vertices;
@@ -451,7 +449,19 @@ impl TerrainState {
         let Some(builder) = &mut self.builder else {
             return;
         };
-        let done: Vec<Built> = builder.built.lock().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let (mut done, mut gone) = (Vec::new(), false);
+        if let Ok(rx) = builder.built.lock() {
+            loop {
+                match rx.try_recv() {
+                    Ok(b) => done.push(b),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+        }
         let (Some(material), Some(lake_material)) = (&self.material, &self.lake_material) else {
             return;
         };
@@ -501,6 +511,18 @@ impl TerrainState {
                 (None, None) => {}
             }
         }
+        if gone {
+            self.builder_gone();
+        }
+    }
+
+    /// The thread that builds has ended (it panicked, which is on stderr): another is started for the
+    /// next chunk, and what this one had been asked for is wanted again.
+    fn builder_gone(&mut self) {
+        self.builder = None;
+        for c in self.chunks.iter_mut().filter(|c| c.asked) {
+            (c.asked, c.stale, c.lake_stale) = (false, true, true);
+        }
     }
 }
 
@@ -545,7 +567,9 @@ fn scan(old: &Terrain, t: &Terrain, squares: &[Square]) -> Scan {
 }
 
 /// Whether two copies of a terrain on the same grid are the same world, judged from a few
-/// thousand points of the untouched ground (a regenerated terrain differs nearly everywhere).
+/// thousand points of the ground as the world made it. A regenerated terrain differs nearly
+/// everywhere; land raised by hand, split by an earthquake or fallen from the sky is a patch of it,
+/// which the scan finds (taken for another world, the whole ground vanished for some frames).
 fn same_ground(a: &Terrain, b: &Terrain) -> bool {
     let n = a.ground.len().min(b.ground.len());
     if a.ground.len() != b.ground.len() {
@@ -555,7 +579,12 @@ fn same_ground(a: &Terrain, b: &Terrain) -> bool {
         return true;
     }
     let step = (n / 4096).max(1);
-    (0..n).step_by(step).all(|k| a.ground[k] == b.ground[k] && a.fertility[k] == b.fertility[k])
+    let (mut looked, mut apart) = (0, 0);
+    for k in (0..n).step_by(step) {
+        looked += 1;
+        apart += (a.ground[k] != b.ground[k] || a.fertility[k] != b.fertility[k]) as usize;
+    }
+    apart * 4 < looked
 }
 
 /// The chunks covering a grid of `res` points a side, row by row.
@@ -858,6 +887,21 @@ mod tests {
     fn terrain(res: u32, size: f32) -> Terrain {
         let p = SimParams { terrain_resolution: res, world_size: size, ..SimParams::default() };
         Terrain::generate(&p, 1)
+    }
+
+    /// Land raised by hand, split or fallen from the sky is the same world with a patch changed;
+    /// a regenerated one isn't.
+    #[test]
+    fn a_landfall_is_no_new_world() {
+        for (res, size) in [(177, 220.0), (1201, 600.0)] {
+            let t = terrain(res, size);
+            let mut fell = t.clone();
+            fell.lift(3.0, -5.0, 15.0, true, |d, _| 3.0 * (1.0 - d / 15.0).max(0.0));
+            assert!(fell.ground[..] != t.ground[..]);
+            assert!(same_ground(&t, &fell) && same_ground(&t, &t.clone()));
+            let p = SimParams { terrain_resolution: res, world_size: size, seed: 99, ..SimParams::default() };
+            assert!(!same_ground(&t, &Terrain::generate(&p, 2)));
+        }
     }
 
     /// The chunks tile the grid exactly, and at full detail a chunk's triangles are the physics

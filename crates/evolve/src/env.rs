@@ -115,8 +115,7 @@ impl Default for GraphicsSettings {
     }
 }
 
-/// Seconds between gradual changes to the sun or moon (brightness, colour, direction; see
-/// `update_env`).
+/// Seconds between gradual changes to the sun's or moon's brightness and colour (see `update_env`).
 const LIGHT_EVERY: f64 = 3.0;
 
 /// How far the sun or moon goes before their shadows follow, rad: a few centimeters at the tip of a
@@ -378,21 +377,12 @@ fn init_settings(mut commands: Commands, args: Res<Args>, existing: Option<Res<G
     commands.insert_resource(s);
 }
 
-/// A terrain's heights as the bytes of the shaders' heights buffer.
-pub fn heights_bytes(t: &Terrain) -> Vec<u8> {
-    if t.heights.is_empty() {
-        vec![0; 16]
-    } else {
-        t.heights.iter().flat_map(|h| h.to_le_bytes()).collect()
-    }
-}
-
 /// A storage buffer holding a terrain's heights, for the water and rain shaders. Rewritten in
 /// place while the terrain keeps its size.
 pub fn heights_buffer(device: &RenderDevice, t: &Terrain) -> Buffer {
     device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("evolve heights"),
-        contents: &heights_bytes(t),
+        contents: if t.heights.is_empty() { &[0; 16] } else { bytemuck::cast_slice(&t.heights) },
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
     })
 }
@@ -566,10 +556,10 @@ fn update_env(
     let (ldir, lcolor, lux) = if use_sun { (sun, tint, sun_lux) } else { (moon, moon_tint, moon_lux) };
     env.light_dir = ldir;
     let (mut dl, mut tf, mut casc) = light.into_inner();
-    // Touch the light only when it really changes, and gradual changes at most every
-    // `LIGHT_EVERY` seconds: a changed light makes Bevy redo its shadow cascades' visibility for
-    // every caster, and with twenty thousand plants and bodies that's a hitch you can see (with
-    // drifting clouds it came every couple of seconds).
+    // Touch the light only when it really changes, and gradual changes of its brightness and colour
+    // at most every `LIGHT_EVERY` seconds: a changed light was once a hitch you could see, with
+    // twenty thousand plants and bodies casting shadows (under drifting clouds, every couple of
+    // seconds).
     let since = time.elapsed_secs_f64() - *last_light;
     let old = dl.color.to_linear();
     let color_moved = (Vec3::new(old.red, old.green, old.blue) - lcolor).abs().max_element();

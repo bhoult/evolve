@@ -452,8 +452,9 @@ fn sync_creatures(
             facing: at(0).1,
             prey: None,
         };
+        // (A blessed creature is remade now and then: the same one in another body.)
         if let Some(ent) = mirror.creatures.get_mut(&c.id)
-            && ent.parts.len() == c.parts.len()
+            && ent.shapes.iter().eq(c.parts.iter().map(|p| &p.shape))
         {
             let (torso, _) = at(0);
             let away = eye.distance(torso);

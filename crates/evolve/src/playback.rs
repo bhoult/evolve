@@ -22,7 +22,7 @@ pub type Pose = (Vec3, Quat);
 const MOMENTS: usize = 24;
 
 /// Where everything that moves was, at one time of the world.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Moment {
     time: f64,
     poses: Vec<Pose>,
@@ -84,7 +84,13 @@ impl Clock {
     fn arrive(&mut self, now: f64, time: f64) {
         if let Some(&(before, _)) = self.came.back() {
             let gap = (now - before).max(0.0);
-            self.wait = (self.wait * (-gap / Self::FORGET).exp()).max(gap.min(Self::MOST));
+            if gap > Self::WINDOW && gap > 4.0 * self.wait.max(0.05) {
+                // The world stood still a while (a big one does while it's saved): what came before
+                // says nothing about the pace. (Counted in, creatures crawled, then leapt.)
+                self.came.clear();
+            } else {
+                self.wait = (self.wait * (-gap / Self::FORGET).exp()).max(gap.min(Self::MOST));
+            }
         }
         self.came.push_back((now, time));
         while self.came.len() > 3 && now - self.came[1].0 > Self::WINDOW {
@@ -219,13 +225,14 @@ impl Playback {
             self.spare.extend(self.moments.drain(..));
         }
         if self.moments.back().is_some_and(|m| m.time == snap.time) {
-            // The same moment again, but for what was put in by hand while it's paused.
-            if let Some(m) = self.moments.back_mut()
-                && (m.creatures.len() != snap.creatures.len() || m.stones.len() != snap.obstacles.iter().filter(|o| o.dynamic).count())
-            {
-                m.fill(snap);
-                self.moved = true;
+            // The same moment again, but for what was put in, taken out or moved while it's paused.
+            let mut m = self.spare.pop().unwrap_or_default();
+            m.fill(snap);
+            if let Some(last) = self.moments.back_mut() {
+                std::mem::swap(last, &mut m);
+                self.moved |= *last != m;
             }
+            self.spare.push(m);
             return;
         }
         let mut m = self.spare.pop().unwrap_or_default();
@@ -369,6 +376,38 @@ mod tests {
         assert!((x[119] - 1.0).abs() < 1e-3, "{}", x[119]);
         assert!(x.windows(2).all(|w| w[1] >= w[0]));
         assert!(x[179] > 1.8, "{}", x[179]);
+    }
+
+    /// A big world stops for a couple of seconds while it's saved.
+    #[test]
+    fn after_a_standstill_it_walks_on_at_its_own_pace() {
+        for stop in [2.1, 5.0] {
+            let came: Vec<(f64, f64)> = (0..400).map(|k| k as f64 / 60.0).map(|t| (if t < 2.0 { t } else { t + stop }, t)).collect();
+            let back = ((2.0 + stop) * 60.0) as usize;
+            let x = film(back + 120, &came);
+            let (least, most) = strides(&x, back + 8);
+            let even = 1.0 / 60.0;
+            assert!(least > 0.7 * even && most < 1.5 * even, "{stop}: {least} {most}");
+        }
+    }
+
+    /// The land can be made anew, and things moved by hand, while the world stands still.
+    #[test]
+    fn what_moves_while_its_paused_is_drawn_where_it_is() {
+        let mut p = Playback::default();
+        let mut s = walker(1.0);
+        s.paused = true;
+        for k in 0..20 {
+            if k == 10 {
+                s.creatures[0].parts[0].pos[1] = 5.0;
+            }
+            let now = k as f64 / 60.0;
+            p.moved = false;
+            p.take(&s, now);
+            p.step(now, 1.0 / 60.0, true);
+            assert_eq!(p.moved, k == 0 || k == 10, "frame {k}");
+        }
+        assert_eq!(p.creature(7, 1).unwrap().part(0).0.y, 5.0);
     }
 
     #[test]
