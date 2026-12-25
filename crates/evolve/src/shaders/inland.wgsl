@@ -2,7 +2,7 @@
 // lakes, ponds and streams on the land (terrain.wgsl), and how those are shaded.
 #define_import_path evolve::inland
 
-#import evolve::env::{env, sky_clear, sky_over, vnoise, vnoise_d, TAU}
+#import evolve::env::{env, sky_clear, sky_over, vnoise, vnoise_d, hash3i, TAU}
 #import evolve::ground::nearest_point
 
 // The short waves: direction from the wind's (cos, sin), wavenumber, and how fast the phase runs.
@@ -78,6 +78,35 @@ fn glitter(L: vec3<f32>, light: vec3<f32>, V: vec3<f32>, g: vec2<f32>, var_: f32
     return light * (s / (1.0 + s / 14.0)) * smoothstep(-0.02, 0.03, L.y);
 }
 
+/// Rain on water: the slope of the rings its drops make (xy), and the white of a drop just struck
+/// (z, 0 to 1). `px` is meters per pixel.
+fn rain_rings(p: vec2<f32>, t: f32, px: f32) -> vec3<f32> {
+    let seen = env.weather.y * (1.0 - smoothstep(0.03, 0.16, px));
+    if (seen <= 0.004) {
+        return vec3<f32>(0.0);
+    }
+    var g = vec2<f32>(0.0);
+    var struck = 0.0;
+    for (var layer = 0; layer < 2; layer++) {
+        let q = p * (1.9 + 1.1 * f32(layer)) + vec2<f32>(3.7, 1.3) * f32(layer);
+        let cell = floor(q);
+        // Each cell is struck at a time of its own, and each time somewhere else in it.
+        let clock = t * 0.9 + hash3i(vec3<i32>(i32(cell.x), i32(cell.y), layer)).z;
+        let r = hash3i(vec3<i32>(i32(cell.x), i32(cell.y), layer + 2 * i32(floor(clock)) + 2));
+        // In a light rain many aren't.
+        if (r.z > 0.25 + 0.75 * env.weather.y) {
+            continue;
+        }
+        let u = fract(clock);
+        let to = q - (cell + 0.3 + 0.4 * r.xy);
+        let d = length(to);
+        let x = d - u * 0.42;
+        g += to / max(d, 1e-3) * (sin(x * 34.0) * exp(-x * x * 150.0) * (1.0 - u) * (1.0 - u));
+        struck = max(struck, (1.0 - smoothstep(0.015, 0.05, d)) * (1.0 - smoothstep(0.04, 0.12, u)));
+    }
+    return vec3<f32>(g * 1.2 * seen, struck * 0.45 * seen);
+}
+
 /// Ripples carried along by water running at `flow` m/s: their slope (xy), and a pattern for foam
 /// to break up by (z, about 0 to 1). The pattern rides with the water for a couple of seconds and
 /// starts over, two of them taking turns: carried on forever, the different speeds from place to
@@ -151,7 +180,8 @@ fn lake_surface(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, depth: f32, stirred: v
     let waves = short_waves(p.xz, way, t, px_x, px_y, detail, 3);
     let flow = running_flow(n);
     let ripple = carried(p.xz, flow, t, px).xy * smoothstep(0.0, 0.5, length(flow));
-    let g = n.xz / max(n.y, 0.1) * vec2<f32>(-1.0) + waves.xy + ripple + stirred.xy;
+    let rain = rain_rings(p.xz, t, px);
+    let g = n.xz / max(n.y, 0.1) * vec2<f32>(-1.0) + waves.xy + ripple + stirred.xy + rain.xy;
     let N = normalize(vec3<f32>(-g.x, 1.0, -g.y));
     let rough = 0.0012 + waves.z + 0.004 * smoothstep(0.0, 1.0, length(flow));
 
@@ -164,7 +194,7 @@ fn lake_surface(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, depth: f32, stirred: v
     let glint = (glitter(env.sun.xyz, env.sun_color.rgb, v, g, rough) + glitter(env.moon.xyz, env.moon_color.rgb, v, g, rough)) * open;
     // The deeper the water looked through, the less of its bed shows.
     let trans = exp(-depth / max(v.y, 0.15) * 0.7);
-    let foam = clamp(stirred.z, 0.0, 1.0);
+    let foam = clamp(max(stirred.z, rain.z), 0.0, 1.0);
     let through = max(1.0 - trans * (1.0 - F), 0.05);
     let seen = (body * (1.0 - trans) * (1.0 - F) + inland_mirror(p, r, light, true) * F + glint) / through;
     let alpha = max(smoothstep(0.1, 0.35, depth) * min(through, 0.98), foam * 0.9);
@@ -197,7 +227,8 @@ fn shallows(xz: vec2<f32>, ground: vec3<f32>, n: vec3<f32>, depth: f32, running:
     }
     let flow = running_flow(n) * running;
     let c = carried(xz, flow, env.misc.w, px);
-    out.slope = c.xy * (0.35 + 0.65 * running);
+    let rain = rain_rings(xz, env.misc.w, px) * smoothstep(0.02, 0.05, depth);
+    out.slope = c.xy * (0.35 + 0.65 * running) + rain.xy;
     // Washed gravel on a stream's bed, silt in a pond, sinking into green dark as it deepens.
     var bed = mix(vec3<f32>(0.05, 0.055, 0.03), vec3<f32>(0.085, 0.08, 0.05), running) * (0.75 + 0.5 * lumps);
     let seen = 1.0 - smoothstep(0.03, 0.1, px);
@@ -216,6 +247,6 @@ fn shallows(xz: vec2<f32>, ground: vec3<f32>, n: vec3<f32>, depth: f32, running:
     // White water where it tumbles down steeply, in threads that ride along with it.
     let steep = smoothstep(0.2, 0.5, length(n.xz)) * running * smoothstep(0.03, 0.08, depth);
     let threads = mix(0.35, smoothstep(0.5, 0.64, c.z), 1.0 - smoothstep(0.04, 0.3, px));
-    out.color = mix(out.color, vec3<f32>(0.75, 0.8, 0.8), steep * threads * 0.75);
+    out.color = mix(out.color, vec3<f32>(0.75, 0.8, 0.8), max(steep * threads * 0.75, rain.z * 0.7));
     return out;
 }
