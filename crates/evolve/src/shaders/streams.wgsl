@@ -1,5 +1,5 @@
 // Where water runs over the land and which water joins the open sea, from the network that streams.rs
-// keeps on the GPU: a word or two for each point of the grid the simulation works water out on.
+// keeps on the GPU: a few words for each point of the grid the simulation works water out on.
 #define_import_path evolve::streams
 
 #import evolve::env::{env, vnoise, vnoise_d}
@@ -12,13 +12,13 @@ struct Net {
     // Env clock when it was sent.
     since: f32,
     spare: vec2<u32>,
-    // Per point, as `Net::pack` has them. x: which neighbour its water runs to (3 bits), whether a
-    // stream begins there, whether a stream or its bank comes into the cell it's the first corner
-    // of, how open to the sea it is to be (4 bits), where it lay and is to lie off its grid point
-    // (10 bits each), whether that cell's streams come from farther off, and whether its stream soaks
-    // away in the ground ahead. y: the flow it had and is to
-    // have (8 bits each), how steeply it fell and is to (6 bits each), and how open it was.
-    points: array<vec2<u32>>,
+    // Three to a point, as `Net::pack` has them. First: which neighbour its water runs to (3 bits),
+    // whether a stream begins there and whether it soaks away in the ground ahead, how open to the sea
+    // it is to be (4 bits), and where it lay and is to lie off its grid point (10 bits each). Then the
+    // flow it had and is to have (8 bits each), how steeply it fell and is to (6 bits each), and how
+    // open it was. Then for the cell it's the first corner of: which of the points around begin
+    // stretches of stream that come into it (`around` in streams.rs).
+    points: array<u32>,
 }
 @group(#{MATERIAL_BIND_GROUP}) @binding(103) var<storage, read> net: Net;
 
@@ -38,8 +38,12 @@ fn eased() -> f32 {
     return select(smoothstep(0.0, EASE, gone), 1.0, gone < 0.0);
 }
 
+fn point(k: i32) -> vec2<u32> {
+    return vec2<u32>(net.points[3 * k], net.points[3 * k + 1]);
+}
+
 fn open_point(k: i32, done: f32) -> f32 {
-    let w = net.points[k];
+    let w = point(k);
     return mix(f32(w.y >> 28u), f32((w.x >> 5u) & 15u), done) / 15.0;
 }
 
@@ -108,7 +112,8 @@ fn point_fall(w: vec2<u32>, done: f32) -> f32 {
 /// The stream at a spot. Each point's water runs along a curve from halfway to the next point to
 /// halfway to the one after, bent toward the one between, so the curves join without a kink. The one
 /// whose edge is nearest wins; the way it runs is blended, or it would jump where two streams meet.
-fn stream_at(xz: vec2<f32>) -> Stream {
+/// `px` is meters per pixel.
+fn stream_at(xz: vec2<f32>, px: f32) -> Stream {
     var s: Stream;
     s.edge = 9.0;
     s.half = 0.05;
@@ -120,73 +125,75 @@ fn stream_at(xz: vec2<f32>) -> Stream {
         return s;
     }
     let here = min(vec2<i32>(g), vec2<i32>(n - 2));
-    let flags = net.points[here.y * n + here.x].x;
-    if ((flags & 16u) == 0u) {
+    var left = net.points[3 * (here.y * n + here.x) + 2];
+    if (left == 0u) {
         return s;
     }
-    let far = i32((flags >> 29u) & 1u);
     let done = eased();
     let cell = env.world.y / f32(n - 1);
     // It wanders, or it would show the eight ways the grid has. Must match `bend` in streams.rs.
-    let bent = xz + vnoise_d(xz * 0.75).yz * 0.1 + vnoise_d(xz * 2.3 + 3.0).yz * 0.035;
+    var bent = xz + vnoise_d(xz * 0.75).yz * 0.1;
+    if (px < 0.1) {
+        bent += vnoise_d(xz * 2.3 + 3.0).yz * 0.035;
+    }
     let p = (bent / env.world.y + 0.5) * f32(n - 1);
     var way = vec2<f32>(0.0);
     var fall = 0.0;
     var flow = 0.0;
     var sum = 1e-9;
-    for (var i = max(here.y - 1 - far, 0); i <= min(here.y + 2 + far, n - 1); i++) {
-        for (var j = max(here.x - 1 - far, 0); j <= min(here.x + 2 + far, n - 1); j++) {
-            let a = net.points[i * n + j];
-            if ((a.y & 0xffffu) == 0u) {
-                continue;
-            }
-            let b_at = vec2<i32>(j, i) + TO[a.x & 7u];
-            let b = net.points[b_at.y * n + b_at.x];
-            let on = (b.y & 0xffffu) != 0u;
-            let pa = place(vec2<i32>(j, i), a, done);
-            let pb = place(b_at, b, done);
-            var pd = pb;
-            if (on) {
-                let d_at = b_at + TO[b.x & 7u];
-                pd = place(d_at, net.points[d_at.y * n + d_at.x], done);
-            }
-            let springs = (a.x & 8u) != 0u;
-            let begin = select((pa + pb) * 0.5, pa, springs);
-            let end = (pb + pd) * 0.5;
-            let middle = 0.25 * begin + 0.5 * pb + 0.25 * end;
-            let flow_a = point_flow(a, done);
-            let flow_b = select(flow_a, max(point_flow(b, done), flow_a), on);
-            let fall_a = point_fall(a, done);
-            let fall_b = select(fall_a, point_fall(b, done), on);
-            var half_a = half_width(flow_a);
-            var half_b = half_width(flow_b);
-            if (springs) {
-                half_a = tip(half_a);
-            }
-            if ((a.x & 0x40000000u) != 0u) {
-                half_b = tip(half_b);
-            }
-            for (var part = 0; part < 2; part++) {
-                let u = select(begin, middle, part == 1);
-                let v = select(middle, end, part == 1);
-                let along = v - u;
-                let long2 = dot(along, along) + 1e-6;
-                let t = clamp(dot(p - u, along) / long2, 0.0, 1.0);
-                let off = (p - u - along * t) * cell;
-                let d = length(off);
-                let q = (f32(part) + t) * 0.5;
-                let wide = mix(half_a, half_b, q);
-                let edge = d - wide;
-                let w = exp(-9.0 * max(edge, -wide)) * min(flow_a * 0.1, 1.0);
-                way += along * (w / sqrt(long2));
-                fall += w * mix(fall_a, fall_b, q);
-                flow += w * mix(flow_a, flow_b, q);
-                sum += w;
-                if (edge < s.edge) {
-                    s.edge = edge;
-                    s.half = wide;
-                    s.out = off / max(d, 1e-3);
-                }
+    while (left != 0u) {
+        // (Counted over the 6 x 6 points around, row by row, without the corners.)
+        let bit = firstTrailingBit(left);
+        left &= left - 1u;
+        let k = i32(bit + 1u + select(0u, 1u, bit > 3u) + select(0u, 1u, bit > 27u));
+        let a_at = here + vec2<i32>(k % 6, k / 6) - 2;
+        let a = point(a_at.y * n + a_at.x);
+        let b_at = a_at + TO[a.x & 7u];
+        let b = point(b_at.y * n + b_at.x);
+        let on = (b.y & 0xffffu) != 0u;
+        let pa = place(a_at, a, done);
+        let pb = place(b_at, b, done);
+        var pd = pb;
+        if (on) {
+            let d_at = b_at + TO[b.x & 7u];
+            pd = place(d_at, point(d_at.y * n + d_at.x), done);
+        }
+        let springs = (a.x & 8u) != 0u;
+        let begin = select((pa + pb) * 0.5, pa, springs);
+        let end = (pb + pd) * 0.5;
+        let middle = 0.25 * begin + 0.5 * pb + 0.25 * end;
+        let flow_a = point_flow(a, done);
+        let flow_b = select(flow_a, max(point_flow(b, done), flow_a), on);
+        let fall_a = point_fall(a, done);
+        let fall_b = select(fall_a, point_fall(b, done), on);
+        var half_a = half_width(flow_a);
+        var half_b = half_width(flow_b);
+        if (springs) {
+            half_a = tip(half_a);
+        }
+        if ((a.x & 16u) != 0u) {
+            half_b = tip(half_b);
+        }
+        for (var part = 0; part < 2; part++) {
+            let u = select(begin, middle, part == 1);
+            let v = select(middle, end, part == 1);
+            let along = v - u;
+            let long2 = dot(along, along) + 1e-6;
+            let t = clamp(dot(p - u, along) / long2, 0.0, 1.0);
+            let off = (p - u - along * t) * cell;
+            let d = length(off);
+            let q = (f32(part) + t) * 0.5;
+            let wide = mix(half_a, half_b, q);
+            let edge = d - wide;
+            let w = exp(-9.0 * max(edge, -wide)) * min(flow_a * 0.1, 1.0);
+            way += along * (w / sqrt(long2));
+            fall += w * mix(fall_a, fall_b, q);
+            flow += w * mix(flow_a, flow_b, q);
+            sum += w;
+            if (edge < s.edge) {
+                s.edge = edge;
+                s.half = wide;
+                s.out = off / max(d, 1e-3);
             }
         }
     }
@@ -271,9 +278,9 @@ fn brook(xz: vec2<f32>, ground: vec3<f32>, s: Stream, above: f32, pond: f32, n2:
     var light = 0.5;
     if (seen > 0.0) {
         // (Drawn out in steps no longer than the noise is fine, or it's rungs of a ladder.)
-        var run = run_by(xz, s.way, speed, 6.0, 0.08 + 0.08 * rush);
+        var run = run_by(xz, s.way, speed, 7.0, 0.1 + 0.04 * rush);
         if (fine > 0.0) {
-            let little = run_by(xz, s.way, speed, 14.0, 0.035 + 0.035 * rush);
+            let little = run_by(xz, s.way, speed, 16.0, 0.05 + 0.01 * rush);
             run = vec3<f32>(mix(run.x, 0.5 * run.x + 0.5 * little.x, fine), run.yz + little.yz * 0.8 * fine);
         }
         light = clamp((run.x - 0.5) * 1.7 + 0.5, 0.0, 1.0);
@@ -304,9 +311,9 @@ fn brook(xz: vec2<f32>, ground: vec3<f32>, s: Stream, above: f32, pond: f32, n2:
     let tilt = clamp(-dot(out.slope, env.light.xz) * 9.0, -1.0, 1.0);
     water *= (1.0 + 0.45 * tilt) * (0.86 + 0.28 * light);
     water += vec3<f32>(0.025, 0.045, 0.05) * (smoothstep(0.62, 0.8, light) * smoothstep(0.12, 0.9, speed) * seen);
-    // Fine bright lines drift along in it, as they do on the sea's bed.
-    let line = 1.0 - smoothstep(0.0, 0.07, abs(light - 0.56));
-    water += vec3<f32>(0.07, 0.10, 0.10) * (line * line * smoothstep(0.1, 0.6, speed) * seen);
+    // Streaks drift along in it, crisp on one side.
+    let streak = smoothstep(0.55, 0.62, light) * (1.0 - smoothstep(0.62, 0.9, light));
+    water += vec3<f32>(0.05, 0.075, 0.075) * (streak * smoothstep(0.1, 0.6, speed) * seen);
     // White where it tumbles, in threads, and where it rubs along its banks.
     let least = 0.76 - 0.2 * rush;
     let threads = smoothstep(least, least + 0.16, light) * smoothstep(0.0, 0.35, rush);

@@ -442,7 +442,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var cover = 0.0;
     var mirrors = 0.0;
     if (above > -0.05) {
-        let stream = stream_at(p.xz);
+        let stream = stream_at(p.xz, px);
         if (stream.edge < bank_reach(stream.half)) {
             let runs = brook(p.xz, col, stream, above, water, n2, n3, px);
             col = runs.color;

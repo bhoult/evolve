@@ -4,6 +4,7 @@
 //! and fade out where the water pools, runs dry or they've had their few seconds. Drawn as one mesh
 //! rebuilt every frame.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
@@ -112,6 +113,9 @@ struct Flow {
     /// are to have; and the network, spot and radius they were looked up for.
     near: Vec<(u32, f32)>,
     near_for: Option<(Arc<Net>, Vec2, f32)>,
+    /// How high the water stands along the stretches that flecks have come by since: working it out
+    /// afresh for every fleck in every frame would take milliseconds.
+    stands: HashMap<u32, Option<[f32; streams::ALONG + 1]>>,
 }
 
 impl Flow {
@@ -166,6 +170,7 @@ fn spawn_flow(
         entity,
         near: Vec::new(),
         near_for: None,
+        stands: HashMap::new(),
     });
 }
 
@@ -236,6 +241,7 @@ fn update_flow(
     });
     if !current {
         flow.near.clear();
+        flow.stands.clear();
         let mut sum = 0.0;
         for &c in &net.channels {
             let Some(s) = net.stretch(c).filter(|s| s.flow[1] > MIN_FLOW && s.by.distance(center) < radius) else { continue };
@@ -280,7 +286,13 @@ fn update_flow(
         let (half, deep) = (mix(s.half), mix(s.flow));
         let pos = streams::drawn_at(s.at(f.along) + way.perp() * f.lane * half);
         // On the stream's own surface, where it's deep enough to have one.
-        let over = streams::rise(deep, mix(s.fall)) * (1.0 - 0.5 * f.lane * f.lane) + 0.02;
+        let stands = *flow.stands.entry(f.on).or_insert_with(|| streams::surface(t, &s));
+        let stands = stands.map_or(0.0, |up| {
+            let row = (f.along * streams::ALONG as f32) as usize;
+            let row = row.min(streams::ALONG - 1);
+            up[row] + (up[row + 1] - up[row]) * (f.along * streams::ALONG as f32 - row as f32)
+        });
+        let over = stands * (1.0 - 0.5 * f.lane * f.lane) + 0.02;
         let width = f.width.min(half * 0.7);
         // Drawn turned a little from the way it drifts, and stretched more the faster it goes.
         let along = Vec2::from_angle(f.turn).rotate(way);

@@ -110,7 +110,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     let rock = rock_cover(slope, above / max(env.world.w, 1.0), big, rock_edge(root), n1, n2, ROCK_EDGE);
     let sand = sand_cover(above, slope, big, n1, n2);
     // None in a stream, nor where it has worn its bank; a little ranker beyond.
-    let stream = stream_at(root);
+    let stream = stream_at(root, 0.0);
     let bank = stream.edge / (0.04 + 0.22 * stream.half);
     let beside = smoothstep(8.0, 24.0, stream.flow);
     var grows = (1.0 - smoothstep(0.1, 0.5, rock)) * (1.0 - smoothstep(0.15, 0.7, sand))

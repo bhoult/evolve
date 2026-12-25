@@ -8,7 +8,7 @@
 //! streams are drawn from that: curves from point to point, as wide as what runs in them, through the
 //! lowest ground near each point, and only where water gathers in a valley (on an even slope the grid
 //! sends it down in a row of parallel lines). The shaders find the nearest stretch to a pixel for
-//! themselves (streams.wgsl) from two words a point.
+//! themselves (streams.wgsl) from three words a point.
 //!
 //! A new course comes every couple of seconds. Each word holds what a point was and what it is to
 //! be, and the shaders go from one to the other over `EASE`; a point whose water takes another way
@@ -44,7 +44,7 @@ const RISES: [f32; 2] = [0.12, 0.2];
 /// widths, and how much of its height the water may have there over the ground.
 const ACROSS: [(f32, f32); 5] = [(-1.15, 0.0), (-0.75, 0.7), (0.0, 1.0), (0.75, 0.7), (1.15, 0.0)];
 /// And along: rows of points to a stretch.
-const ALONG: usize = 4;
+pub const ALONG: usize = 4;
 /// The simulation sends water through a hollow though it isn't full. Out of a dip this deep it's drawn
 /// all the same, m: nobody sees it climb, but they'd see the gap. From a deeper one it comes out of
 /// the ground on the far side, like a spring.
@@ -86,7 +86,7 @@ fn buffer(device: &RenderDevice, queue: &RenderQueue, net: &Net, since: f32) -> 
     let buffer = device.create_buffer(&BufferDescriptor {
         label: Some("evolve streams"),
         // (Never empty, or there's nothing to bind.)
-        size: 16 + net.words.len().max(1) as u64 * 8,
+        size: 16 + net.words.len().max(1) as u64 * 12,
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -153,8 +153,8 @@ pub struct Net {
     fed: Vec<bool>,
     /// Points whose stream ends on dry ground, at the bottom of a hollow.
     soaks: Vec<bool>,
-    /// Two words a point, as streams.wgsl reads them.
-    words: Vec<[u32; 2]>,
+    /// Three words a point, as streams.wgsl reads them.
+    words: Vec<[u32; 3]>,
     /// The points water runs from.
     pub channels: Vec<u32>,
     /// The flow each point had when the surfaces of deep streams were last built from it.
@@ -178,6 +178,9 @@ pub struct Stretch {
     /// What flows there (m² of hillside) and how steeply it falls, at either end.
     pub flow: [f32; 2],
     pub fall: [f32; 2],
+    /// How high it may stand over its bed (`rise`; flat on the ground where it springs from it or
+    /// soaks away). For how high it does, see `surface`.
+    pub up: [f32; 2],
 }
 
 impl Stretch {
@@ -216,6 +219,34 @@ fn tip(half: f32) -> f32 {
     half * (0.15 + 0.5 * smoothstep(0.12, 0.5, half))
 }
 
+/// Twice smoothed: water doesn't follow every dent in its bed.
+fn bed(t: &Terrain, p: Vec2) -> f32 {
+    let around: f32 = [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y].iter().map(|&d| t.height_at(p.x + d.x * 0.2, p.y + d.y * 0.2)).sum();
+    (t.height_at(p.x, p.y) * 2.0 + around) / 6.0
+}
+
+/// How high a stretch of stream stands over its bed at `along` (0 to 1), m: see `rise`, but no higher
+/// than a little over its lower bank. Any higher it was a sheet of glass again.
+fn stands(t: &Terrain, s: &Stretch, along: f32) -> f32 {
+    let mix = |v: [f32; 2]| v[0] + (v[1] - v[0]) * along;
+    let up = mix(s.up);
+    if up <= 0.0 {
+        return 0.0;
+    }
+    let (middle, side) = (s.at(along), s.way(along).normalize_or_zero().perp() * (mix(s.half) * 1.35 + 0.1));
+    let bank = bed(t, drawn_at(middle + side)).min(bed(t, drawn_at(middle - side)));
+    up.min((bank + 0.08 - bed(t, drawn_at(middle))).max(0.0))
+}
+
+/// The same at each row of points of the stretch's surface; none if it's painted on the ground.
+pub fn surface(t: &Terrain, s: &Stretch) -> Option<[f32; ALONG + 1]> {
+    if s.up[0].max(s.up[1]) < 0.02 {
+        return None;
+    }
+    let up = std::array::from_fn(|row| stands(t, s, row as f32 / ALONG as f32));
+    up.iter().any(|&up| up >= 0.02).then_some(up)
+}
+
 /// Flow in steps of 4.4%, 0 for none. Must match streams.wgsl.
 fn pack_flow(flow: f32) -> u8 {
     if flow < LEAST { 0 } else { (1.0 + (flow / 4.0).log2() * 16.0).round().clamp(1.0, 255.0) as u8 }
@@ -228,6 +259,19 @@ fn unpack_flow(q: u8) -> f32 {
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// The bit that stands for a point so many rows and columns from a cell's first corner: the 6 x 6
+/// points around the cell but for the corners, row by row. 0 for any other (a stretch from a corner
+/// only gets there where the next one goes on from it). Must match streams.wgsl.
+fn around(i: isize, j: isize) -> u32 {
+    if !(-2..=3).contains(&i) || !(-2..=3).contains(&j) {
+        return 0;
+    }
+    match (i + 2) * 6 + j + 2 {
+        0 | 5 | 30 | 35 => 0,
+        p => 1 << (p - 1 - (p > 5) as isize - (p > 30) as isize),
+    }
 }
 
 /// The eight neighbours, (row, column), numbered as in the words.
@@ -321,7 +365,7 @@ impl Net {
     }
 
     /// The words, as streams.wgsl reads them: what each point was, and what it's to be.
-    fn pack(&self, was: Option<&Net>) -> Vec<[u32; 2]> {
+    fn pack(&self, was: Option<&Net>) -> Vec<[u32; 3]> {
         let old = was.unwrap_or(self);
         let near = self.near(old);
         (0..self.res * self.res)
@@ -332,9 +376,7 @@ impl Net {
                 let way = TO.iter().position(|&(di, dj)| runs && k as isize + di * self.res as isize + dj == self.to[k] as isize);
                 let first = way.unwrap_or(0) as u32
                     | (!self.fed[k] as u32) << 3
-                    | ((near[k] > 0) as u32) << 4
-                    | ((near[k] > 1) as u32) << 29
-                    | (self.soaks[k] as u32) << 30
+                    | (self.soaks[k] as u32) << 4
                     | (self.open[k] as u32) << 5
                     | place(old) << 9
                     | place(self) << 19;
@@ -345,7 +387,7 @@ impl Net {
                     | (old.fall[k] as u32) << 16
                     | (self.fall[k] as u32) << 22
                     | (old.open[k] as u32) << 28;
-                [first, second]
+                [first, second, near[k]]
             })
             .collect()
     }
@@ -383,6 +425,7 @@ impl Net {
         let fa = unpack_flow(q);
         let fb = if on { unpack_flow(self.flow[b]).max(fa) } else { fa };
         let fall = |k: usize| self.fall[k] as f32 / 63.0 * STEEPEST;
+        let fall = [fall(k), if on { fall(b) } else { fall(k) }];
         Some(Stretch {
             from: if self.fed[k] { (pa + pb) * 0.5 } else { pa },
             by: pb,
@@ -392,7 +435,8 @@ impl Net {
                 if self.soaks[k] { tip(half_width(fb)) } else { half_width(fb) },
             ],
             flow: [fa, fb],
-            fall: [fall(k), if on { fall(b) } else { fall(k) }],
+            fall,
+            up: [if self.fed[k] { rise(fa, fall[0]) } else { 0.0 }, if self.soaks[k] { 0.0 } else { rise(fb, fall[1]) }],
         })
     }
 
@@ -402,12 +446,12 @@ impl Net {
         (b != NONE && self.flow[b as usize] > 0).then_some(b)
     }
 
-    /// The cells (by their first corner) a stream or its bank comes into, as it was or is to be:
-    /// everywhere else a shader needn't look any further. 1 where the stretches begin at one of the
-    /// 4 x 4 points around the cell, 2 where it has to look at 6 x 6.
-    fn near(&self, old: &Net) -> Vec<u8> {
+    /// For each cell (by its first corner), the stretches that or whose banks come into it, as they
+    /// were or are to be: a bit each for the points they begin at, see `around`. A shader looks at
+    /// those and no others, and in most cells there are none.
+    fn near(&self, old: &Net) -> Vec<u32> {
         let (n, cell) = (self.res, self.cell());
-        let mut near = vec![0u8; n * n];
+        let mut near = vec![0u32; n * n];
         for net in [old, self] {
             for &k in &net.channels {
                 let Some(s) = net.stretch(k) else { continue };
@@ -421,8 +465,7 @@ impl Net {
                         for j in lo.x as usize..=hi.x.max(0.0) as usize {
                             let c = Vec2::new(j as f32, i as f32);
                             if p.distance_squared(p.clamp(c, c + 1.0)) < reach * reach {
-                                let close = (-1..=2).contains(&(ki - i as isize)) && (-1..=2).contains(&(kj - j as isize));
-                                near[i * n + j] = near[i * n + j].max(if close { 1 } else { 2 });
+                                near[i * n + j] |= around(ki - i as isize, kj - j as isize);
                             }
                         }
                     }
@@ -462,31 +505,24 @@ impl Net {
     /// them for `scene::lake_mesh`: `put` gets the points of each, row by row, `ACROSS` to a row.
     pub fn surfaces(&self, t: &Terrain, low: Vec2, high: Vec2, mut put: impl FnMut(&[[f32; 3]], usize)) {
         let pond = |k: u32| self.runs.as_ref().is_some_and(|r| r.level[k as usize] > f32::MIN);
-        // (Smoothed: water doesn't follow every dent in its bed.)
-        let ground = |p: Vec2| {
-            let around: f32 = [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y].iter().map(|&d| t.height_at(p.x + d.x * 0.2, p.y + d.y * 0.2)).sum();
-            (t.height_at(p.x, p.y) * 2.0 + around) / 6.0
-        };
         for &k in &self.channels {
             let Some(s) = self.stretch(k).filter(|s| s.by.cmpge(low).all() && s.by.cmplt(high).all()) else { continue };
-            // (Flat on the ground where it springs from it or soaks away.)
-            let k0 = k as usize;
-            let up = [rise(s.flow[0], s.fall[0]) * self.fed[k0] as u32 as f32, rise(s.flow[1], s.fall[1]) * !self.soaks[k0] as u32 as f32];
-            if up[0].max(up[1]) < 0.02 || pond(k) && pond(self.to[k0]) {
+            if pond(k) && pond(self.to[k as usize]) {
                 continue;
             }
+            let Some(up) = surface(t, &s) else { continue };
             let mut points = Vec::with_capacity((ALONG + 1) * ACROSS.len());
             for row in 0..=ALONG {
                 let q = row as f32 / ALONG as f32;
                 let (middle, side) = (s.at(q), s.way(q).normalize_or_zero().perp());
                 let mix = |v: [f32; 2]| v[0] + (v[1] - v[0]) * q;
                 // Level from bank to bank, but where the ground falls away beside it, it lies on that.
-                let level = ground(drawn_at(middle)) + mix(up);
+                let level = bed(t, drawn_at(middle)) + up[row];
                 for (off, share) in ACROSS {
                     let p = drawn_at(middle + side * mix(s.half) * off);
                     // (Its sides end in the ground: level with it, the two flickered.)
-                    let over = if share > 0.0 { mix(up) * share + 0.01 } else { -0.04 };
-                    points.push([p.x, (ground(p) + over).min(level), p.y]);
+                    let over = if share > 0.0 { up[row] * share + 0.01 } else { -0.04 };
+                    points.push([p.x, (bed(t, p) + over).min(level), p.y]);
                 }
             }
             put(&points, ACROSS.len());
@@ -784,7 +820,16 @@ pub fn bend(p: Vec2) -> Vec2 {
 
 /// Where a spot of the network is drawn (see `bend`).
 pub fn drawn_at(q: Vec2) -> Vec2 {
-    (0..8).fold(q, |p, _| q - bend(p))
+    let mut p = q;
+    for _ in 0..8 {
+        let next = q - bend(p);
+        let near = next.distance_squared(p) < 1e-5;
+        p = next;
+        if near {
+            break;
+        }
+    }
+    p
 }
 
 /// The slope of env.wgsl's `vnoise`.
@@ -906,7 +951,7 @@ mod tests {
         let (t, _) = wet_world();
         let net = Net::new(&t, SEA, None);
         assert!(net.channels.len() > 100, "{} points of stream", net.channels.len());
-        let (n, mut wide) = (net.res as isize, 0);
+        let (n, mut seen) = (net.res as isize, 0);
         for &k in &net.channels {
             let s = net.stretch(k).expect("a stretch");
             for step in 0..=20 {
@@ -919,16 +964,23 @@ mod tests {
                     if i < 0 || j < 0 || i > n - 2 || j > n - 2 {
                         continue;
                     }
-                    let flags = net.words[(i * n + j) as usize][0];
-                    assert!(flags & 16 != 0, "nothing at {p}, by {k}");
-                    let reach = if flags >> 29 & 1 == 1 { 2 } else { 1 };
-                    wide += (reach == 2) as usize;
                     let (di, dj) = (k as isize / n - i, k as isize % n - j);
-                    assert!(-reach <= di && di <= reach + 1 && -reach <= dj && dj <= reach + 1, "{k} is {di}, {dj} from {p}");
+                    let bit = around(di, dj);
+                    // (From a corner of the 6 x 6 points it only gets there as the next one does.)
+                    let next = net.next(k).map_or(0, |b| around(b as isize / n - i, b as isize % n - j));
+                    assert!(net.words[(i * n + j) as usize][2] & if bit == 0 { next } else { bit } != 0, "{k}, {di}, {dj} from {p}, isn't told of");
+                    seen += 1;
                 }
             }
         }
-        assert!(wide > 0);
+        assert!(seen > 0);
+        // A bit for each point but the corners, in the order the shader counts them in.
+        let bits: Vec<u32> = (-3..5).flat_map(|i| (-3..5).map(move |j| around(i, j))).filter(|&b| b != 0).collect();
+        assert_eq!(bits, (0..32).map(|b| 1 << b).collect::<Vec<u32>>());
+        // Few to look at in any cell.
+        let some: Vec<u32> = net.words.iter().map(|w| w[2].count_ones()).filter(|&c| c > 0).collect();
+        let mean = some.iter().sum::<u32>() as f32 / some.len() as f32;
+        assert!(mean < 4.0, "{mean} stretches to a cell with any");
     }
 
     /// What's sent is what was and what is to be; nothing, if nothing changed. A stream that takes
@@ -1026,7 +1078,7 @@ mod tests {
                 highest = highest.max(p[1] - t.height_at(p[0], p[2]));
             }
         });
-        let most = net.channels.iter().map(|&k| net.stretch(k).unwrap()).map(|s| rise(s.flow[1], s.fall[1])).fold(0.0, f32::max);
+        let most = net.channels.iter().filter_map(|&k| surface(&t, &net.stretch(k).unwrap())).flatten().fold(0.0, f32::max);
         assert!(strips > 30, "{strips} strips");
         assert!(most > 0.2 && (highest - most).abs() < 0.1, "{highest} m, really {most}");
     }
