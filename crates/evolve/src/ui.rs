@@ -752,10 +752,7 @@ fn interface(
     st.news.follow_recorder(rec.fresh_notice(), real);
     if !st.greeted && !snap.creatures.is_empty() {
         st.greeted = true;
-        let saves = save::list(&save::default_dir());
-        if let Some((path, at)) = to_offer(&saves, &snap.events) {
-            st.news.rescued(&world_name(&path.to_string_lossy()), &ago(age(at)), real);
-        } else if saves.is_empty() {
+        if save::list(&save::default_dir()).is_empty() {
             st.news.greet(real);
         }
     }
@@ -2072,14 +2069,6 @@ fn inspector(
     open
 }
 
-/// The world saved when evolve last ended unexpectedly, to be offered at the start: only while
-/// nothing has been saved since, and not when it's the one on screen.
-fn to_offer<'a>(saves: &'a [(PathBuf, SystemTime, u64)], events: &[String]) -> Option<(&'a PathBuf, SystemTime)> {
-    let (path, at, _) = saves.first().filter(|s| is_rescued(&s.0))?;
-    let on_screen = events.iter().any(|e| e.strip_prefix("Loaded ").is_some_and(|e| e.starts_with(&*path.to_string_lossy())));
-    (!on_screen).then_some((path, *at))
-}
-
 /// How often the world saves itself, for the settings.
 fn autosave_note(a: &autosave::Status) -> String {
     let how_often = match a.bytes {
@@ -2096,6 +2085,9 @@ fn autosave_note(a: &autosave::Status) -> String {
 fn autosave_text(a: &autosave::Status, off: Option<&str>) -> (String, bool) {
     if let Some(why) = off {
         return (why.to_string(), false);
+    }
+    if !a.on {
+        return ("This world doesn't save itself.".to_string(), false);
     }
     let last = a.last.map(|at| format!("This world last saved itself {}", ago(age(at))));
     if let Some(why) = &a.trouble {
@@ -3128,22 +3120,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_rescued_world_is_offered_while_it_is_news() {
-        let at = |s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
-        let save = |name: &str, s| (PathBuf::from(format!("/s/{name}.evo")), at(s), 1);
-        let offered = |saves: &[(PathBuf, SystemTime, u64)], events: &[&str]| {
-            let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
-            to_offer(saves, &events).map(|(p, _)| world_name(&p.to_string_lossy()))
-        };
-        // (The newest is first in the list.)
-        assert_eq!(offered(&[save("rescued-2", 9), save("world", 5), save("rescued", 1)], &[]).as_deref(), Some("rescued-2"));
-        assert_eq!(offered(&[save("quicksave", 9), save("rescued", 5)], &[]), None, "saved since");
-        assert_eq!(offered(&[save("rescued", 5)], &["Loaded /s/rescued.evo"]), None, "it's on screen");
-        assert_eq!(offered(&[save("rescued by hand", 5)], &[]), None, "somebody's own");
-        assert_eq!(offered(&[], &[]), None);
-    }
-
-    #[test]
     fn it_is_told_how_the_world_saves_itself() {
         let before = |secs| SystemTime::now().checked_sub(std::time::Duration::from_secs(secs));
         let a = autosave::Status { on: true, last: before(725), next_in: Some(2770.0), every: 3500.0, bytes: Some(3_500_000_000), trouble: None };
@@ -3155,6 +3131,7 @@ mod tests {
         let (said, coral) = autosave_text(&trouble, None);
         assert!(coral && said == "Not autosaving: the disk has only 18 GB free. evolve leaves 20 GB free. This world last saved itself 12 min ago.", "{said}");
         assert_eq!(autosave_text(&a, Some("Off.")), ("Off.".to_string(), false));
+        assert_eq!(text(&Default::default()), "This world doesn't save itself.");
         assert!(autosave_note(&a).starts_with("Every 58 minutes or so for one of this size, 86.4 GB a day at most."), "{}", autosave_note(&a));
         assert!(autosave_note(&Default::default()).starts_with("Every 10 minutes for a small one"));
 

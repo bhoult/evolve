@@ -73,7 +73,8 @@ impl Session {
         file.read_to_end(&mut was)?;
         clear_unfinished(saves);
         clear_unfinished(&autosaves);
-        let since = open_since(&String::from_utf8_lossy(&was));
+        // (Where there was no such file yet, the last evolve was one that only rescued.)
+        let since = if was.is_empty() { Some(SystemTime::UNIX_EPOCH) } else { open_since(&String::from_utf8_lossy(&was)) };
         let mut left = since.and_then(|t| left_behind(saves, t, asked_for));
         if let Some(l) = left.as_mut().filter(|l| is_autosave(&l.path)) {
             match put_among_rescued(&l.path, saves) {
@@ -148,6 +149,7 @@ fn policy(saves: &Path) -> Policy {
 
 /// Begins the session, as soon as there's no other, and has the world save itself from then on if
 /// the settings say so.
+#[allow(clippy::too_many_arguments)]
 fn keep_the_session(
     time: Res<Time<Real>>,
     link: Res<SimLink>,
@@ -155,6 +157,7 @@ fn keep_the_session(
     asked_for: Res<AskedFor>,
     mut st: ResMut<UiState>,
     mut next_try: Local<f64>,
+    mut why_not: Local<&'static str>,
     mut told: Local<Option<bool>>,
 ) {
     let now = time.elapsed_secs_f64();
@@ -173,15 +176,24 @@ fn keep_the_session(
                     }
                 }
             }
-            Ok(None) if first => eprintln!("evolve: another evolve is running: this one's world won't save itself until that's gone"),
-            Err(e) if first => eprintln!("evolve: the world won't save itself: {e}"),
-            _ => {}
+            Ok(None) => {
+                *why_not = "Not autosaving: another evolve is running.";
+                if first {
+                    eprintln!("evolve: another evolve is running: this one's world won't save itself until that's gone");
+                }
+            }
+            Err(e) => {
+                *why_not = "Not autosaving: the folder of saves can't be written to.";
+                if first {
+                    eprintln!("evolve: the world won't save itself: {e}");
+                }
+            }
         }
     }
     let on = ours && settings.autosave;
     st.no_autosave = match (settings.autosave, ours) {
         (false, _) => Some("The world doesn't save itself (Settings)."),
-        (_, false) => Some("Not autosaving: another evolve is running."),
+        (_, false) => Some(*why_not),
         _ => None,
     };
     if *told != Some(on) {
@@ -270,9 +282,11 @@ mod tests {
     #[test]
     fn nothing_is_offered_that_is_no_news() {
         let s = Saves::new("news");
-        s.save("autosaves/autosave-1", 400);
         assert_eq!(s.begin(None).1, None, "the first session of all");
-        let (session, _) = s.begin(None);
+        std::fs::remove_file(s.0.join("autosaves/session")).unwrap();
+        s.save("rescued", 500);
+        let (session, left) = s.begin(None);
+        assert_eq!(left.as_deref(), Some("rescued.evo"), "by an evolve that didn't keep the file yet");
         session.note(None).unwrap();
         drop(session);
         assert_eq!(s.begin(None).1, None, "somebody chose to end it");

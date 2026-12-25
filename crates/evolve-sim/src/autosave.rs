@@ -63,8 +63,8 @@ impl Policy {
             // The disk is there for more than evolve. (The two kept and the one being written of
             // that island are 11 GB on top.)
             keep_free: 20_000_000_000,
-            // The world's bytes are in memory while they're written: up to about twice what they
-            // are once compressed.
+            // The world's bytes are in memory while they're written: that island takes 6.6 GB more
+            // until its 3.6 GB are on the disk.
             memory: 2.0,
         }
     }
