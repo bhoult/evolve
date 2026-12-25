@@ -67,9 +67,12 @@ pub struct Terrain {
     /// at its deepest, m) since it was last rebuilt, and the pieces to rebuild for it.
     #[serde(skip)]
     pub erosion_drift: Vec<f32>,
-    /// Where the last `slump` left earth still sliding, to go on with next time.
+    /// Where the last `slump` left slopes that may not hold yet, to go on with next time.
     #[serde(skip)]
     pub sliding: Vec<(usize, usize, usize, usize)>,
+    /// How many blocks `slump` has looked over in its rounds of the whole grid.
+    #[serde(skip)]
+    pub rounds: usize,
     /// Seconds each block of `REST_BLOCK` grid cells a side has gone undisturbed (dug, piled,
     /// raised...; not slid), row by row: only ground left alone `earth_rest` heals.
     #[serde(default)]
@@ -111,9 +114,41 @@ pub const ONE_PIECE: usize = 512;
 /// with a channel in it every 30 s stalled the world.
 pub const EROSION_REBUILD: f32 = 0.05;
 
-/// Most grid points `slump` sweeps in one go, passes counted (a slide over a third of a big
-/// island, 24 passes, took most of a second every half a simulated second).
-const SLUMP_BUDGET: usize = 4_000_000;
+/// Most grid points `slump` sweeps in one go, passes counted; a slide too big for it goes on next
+/// time (one over a third of a big island, 24 passes, took most of a second every half a
+/// simulated second).
+const SLUMP_BUDGET: usize = 2_000_000;
+/// Less than this isn't worth sliding, m: a slide creeps to rest ever slower, and following it
+/// down to a hundredth of a millimeter took nearly twice as long.
+const SLIDE_LEAST: f32 = 2e-4;
+/// Blocks looked over in each go besides those that changed: every 3 minutes or so all of a
+/// terrain of 5000 points a side.
+const ROUND_BLOCKS: usize = 16;
+/// Grid points along a side of each block that `slump` settles on its own.
+const SLIDE_BLOCK: usize = 64;
+
+/// Rows i0..=i1 and columns j0..=j1 of the grid.
+type Patch = (usize, usize, usize, usize);
+/// Patches by the block (of `SLIDE_BLOCK` points a side) they lie in, one in each.
+type Blocks = std::collections::BTreeMap<(usize, usize), Patch>;
+
+fn block_of(p: &Patch) -> (usize, usize) {
+    (p.0 / SLIDE_BLOCK, p.2 / SLIDE_BLOCK)
+}
+
+/// Adds a patch to the blocks it reaches over, each one's part to that one's patch.
+fn add_to_blocks(blocks: &mut Blocks, (i0, i1, j0, j1): Patch) {
+    const B: usize = SLIDE_BLOCK;
+    for bi in i0 / B..=i1 / B {
+        for bj in j0 / B..=j1 / B {
+            let part = (i0.max(bi * B), i1.min(bi * B + B - 1), j0.max(bj * B), j1.min(bj * B + B - 1));
+            blocks
+                .entry((bi, bj))
+                .and_modify(|p| *p = (p.0.min(part.0), p.1.max(part.1), p.2.min(part.2), p.3.max(part.3)))
+                .or_insert(part);
+        }
+    }
+}
 
 /// One layer of the grid (heights, water...), shared between copies of the terrain until one of
 /// them changes it, when that one gets its own. The screen takes a copy of the terrain several
@@ -239,6 +274,7 @@ impl Default for Terrain {
             erosion_drift: Vec::new(),
             worn_tiles: Vec::new(),
             sliding: Vec::new(),
+            rounds: 0,
             quiet: Vec::new(),
             wet_cells: Vec::new(),
             stripe: 0,
@@ -305,6 +341,7 @@ impl Terrain {
             erosion_drift: Vec::new(),
             worn_tiles: Vec::new(),
             sliding: Vec::new(),
+            rounds: 0,
             quiet: Vec::new(),
             wet_cells: Vec::new(),
             stripe: 0,
@@ -312,6 +349,12 @@ impl Terrain {
             water_job: None,
             collision_stride: 1,
         }
+    }
+
+    /// Memory its layers take, in bytes (not counting what the screen's copy holds besides).
+    pub fn bytes(&self) -> usize {
+        let layers = [&self.heights, &self.fertility, &self.ground, &self.eroded, &self.wear, &self.water, &self.pooled, &self.moisture];
+        layers.iter().map(|l| l.len() * std::mem::size_of::<f32>()).sum()
     }
 
     /// Fills in layers missing from saves made before they existed.
@@ -486,86 +529,110 @@ impl Terrain {
     /// `angle` degrees and at least one of them was dug, piled or torn up, earth moves from the
     /// higher to the lower until the slope holds (within the dig and pile limits). Holes become
     /// bowls and heaps become mounds, while the steep places the world was made with stay as
-    /// they are. Works outward from the region changed since the last `take_dirty`, at most
-    /// `passes` sweeps, and marks what it moved as changed. Returns whether it settled.
+    /// they are. Works outward from what changed since the last `take_dirty` and what was left
+    /// sliding (and on a big terrain looks over a few more blocks each time), at most `passes`
+    /// sweeps, and marks what it moved as changed. Returns whether it settled.
+    ///
+    /// Swept in blocks, each only where its slopes may not hold: one box around a slide grew to
+    /// ten million points on a big island, for a few thousand that moved, and one pass over it
+    /// took up to a tenth of a second.
     pub fn slump(&mut self, angle: f32, max_dig: f32, max_pile: f32, passes: usize) -> bool {
+        let left = std::mem::take(&mut self.sliding);
         if angle >= 90.0 || self.res < 2 {
             return true;
         }
-        self.sliding.clear();
-        let mut settled = true;
-        // A slide over a big area gets fewer passes, and goes on next time.
-        let mut budget = SLUMP_BUDGET;
-        for patch in self.dirty.clone() {
-            let (i0, i1, j0, j1) = patch;
-            let area = (i1 + 3 - i0) * (j1 + 3 - j0);
-            let passes = (budget / area).clamp(1, passes);
-            budget = budget.saturating_sub(area * passes);
-            settled &= self.slump_patch(patch, angle, max_dig, max_pile, passes);
-        }
-        settled
-    }
-
-    /// `slump` over one changed patch and whatever slides beyond it.
-    fn slump_patch(&mut self, (i0, i1, j0, j1): (usize, usize, usize, usize), angle: f32, max_dig: f32, max_pile: f32, passes: usize) -> bool {
         self.ensure_layers();
-        let (n, cell) = (self.res, self.cell());
-        let lim = angle.to_radians().tan() * cell;
-        let grow = |(a, b, c, d): (usize, usize, usize, usize)| (a.saturating_sub(1), (b + 1).min(n - 1), c.saturating_sub(1), (d + 1).min(n - 1));
-        let mut region = grow((i0, i1, j0, j1));
-        let mut moved_any: Option<(usize, usize, usize, usize)> = None;
+        let (n, lim) = (self.res, angle.to_radians().tan() * self.cell());
+        // Every slope a point is part of: its own block's and the neighbours'.
+        let grow = |(a, b, c, d): Patch| (a.saturating_sub(1), (b + 1).min(n - 1), c.saturating_sub(1), (d + 1).min(n - 1));
+        // Whoever went short last time comes first.
+        let first = left.first().map_or((0, 0), block_of);
+        let mut due = Blocks::new();
+        left.into_iter().for_each(|patch| add_to_blocks(&mut due, patch));
+        self.dirty.iter().for_each(|&patch| add_to_blocks(&mut due, grow(patch)));
+        // On a big terrain, a few blocks of the rest too, in rounds: ground that heals or is worn
+        // away there isn't marked as changed, and what it left too steep piled up (five times as
+        // many such slopes after five minutes).
+        if self.tiles() > 1 {
+            let side = n.div_ceil(SLIDE_BLOCK);
+            for _ in 0..ROUND_BLOCKS {
+                let (i, j) = (self.rounds / side % side * SLIDE_BLOCK, self.rounds % side * SLIDE_BLOCK);
+                add_to_blocks(&mut due, (i, (i + SLIDE_BLOCK).min(n) - 1, j, (j + SLIDE_BLOCK).min(n) - 1));
+                self.rounds += 1;
+            }
+        }
+        let mut slid = Blocks::new();
+        let mut short = None;
+        let mut budget = SLUMP_BUDGET;
         for _ in 0..passes {
-            let mut moved: Option<(usize, usize, usize, usize)> = None;
-            let (a, b, c, d) = region;
-            for i in a..=b {
-                for j in c..=d {
-                    let k = i * n + j;
-                    for (k2, i2, j2) in [(k + 1, i, j + 1), (k + n, i + 1, j)] {
-                        if i2 >= n || j2 >= n {
-                            continue;
-                        }
-                        let diff = self.heights[k] - self.heights[k2];
-                        if diff.abs() <= lim {
-                            continue;
-                        }
-                        let (hi, lo) = if diff > 0.0 { (k, k2) } else { (k2, k) };
-                        // Only loose earth moves: piled earth sliding off, or the sides of a hole
-                        // falling in (as far as it needs filling). Untouched steep ground stays,
-                        // and a slide can't set off more than was dug or piled.
-                        let loose = (self.heights[hi] - self.natural(hi)).max(0.0) + (self.natural(lo) - self.heights[lo]).max(0.0);
-                        let fall = ((diff.abs() - lim) * 0.5)
-                            .min(loose)
-                            .min(self.heights[hi] - (self.natural(hi) - max_dig))
-                            .min(self.natural(lo) + max_pile - self.heights[lo]);
-                        if fall <= 1e-5 {
-                            continue;
-                        }
-                        self.heights[hi] -= fall;
-                        self.heights[lo] += fall;
-                        let (r0, r1, c0, c1) = moved.unwrap_or((i, i, j, j));
-                        moved = Some((r0.min(i), r1.max(i2), c0.min(j), c1.max(j2)));
-                    }
+            if due.is_empty() || budget == 0 {
+                break;
+            }
+            let mut next = Blocks::new();
+            for (&block, &patch) in due.range(first..).chain(due.range(..first)) {
+                let area = (patch.1 + 1 - patch.0) * (patch.3 + 1 - patch.2);
+                if area > budget {
+                    budget = 0;
+                    short.get_or_insert(block);
+                    add_to_blocks(&mut next, patch);
+                    continue;
+                }
+                budget -= area;
+                if let Some(moved) = self.slump_patch(patch, lim, max_dig, max_pile) {
+                    add_to_blocks(&mut slid, moved);
+                    add_to_blocks(&mut next, grow(moved));
                 }
             }
-            // What slid is reshaped but not disturbed: earth settling on its own doesn't hold off
-            // healing (a slide over a big loose area kept a third of an island from ever healing).
-            let Some(m) = moved else {
-                if let Some((a, b, c, d)) = moved_any {
-                    self.mark_reshaped(a, b, c, d);
+            due = next;
+        }
+        // What slid is reshaped but not disturbed: earth settling on its own doesn't hold off
+        // healing (a slide over a big loose area kept a third of an island from ever healing).
+        // Kept in its blocks: merged like digs, they'd be one box again.
+        if !slid.is_empty() {
+            self.dirty.extend(slid.into_values());
+            self.version += 1;
+        }
+        let short = short.unwrap_or((0, 0));
+        self.sliding = due.range(short..).chain(due.range(..short)).map(|(_, &patch)| patch).collect();
+        self.sliding.is_empty()
+    }
+
+    /// One sweep of `slump` over a patch. Returns the points it moved, which can lie one past the
+    /// patch.
+    fn slump_patch(&mut self, (i0, i1, j0, j1): Patch, lim: f32, max_dig: f32, max_pile: f32) -> Option<Patch> {
+        let n = self.res;
+        let mut moved: Option<Patch> = None;
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                let k = i * n + j;
+                for (k2, i2, j2) in [(k + 1, i, j + 1), (k + n, i + 1, j)] {
+                    if i2 >= n || j2 >= n {
+                        continue;
+                    }
+                    let diff = self.heights[k] - self.heights[k2];
+                    if diff.abs() <= lim {
+                        continue;
+                    }
+                    let (hi, lo) = if diff > 0.0 { (k, k2) } else { (k2, k) };
+                    // Only loose earth moves: piled earth sliding off, or the sides of a hole
+                    // falling in (as far as it needs filling). Untouched steep ground stays,
+                    // and a slide can't set off more than was dug or piled.
+                    let loose = (self.heights[hi] - self.natural(hi)).max(0.0) + (self.natural(lo) - self.heights[lo]).max(0.0);
+                    let fall = ((diff.abs() - lim) * 0.5)
+                        .min(loose)
+                        .min(self.heights[hi] - (self.natural(hi) - max_dig))
+                        .min(self.natural(lo) + max_pile - self.heights[lo]);
+                    if fall <= SLIDE_LEAST {
+                        continue;
+                    }
+                    self.heights[hi] -= fall;
+                    self.heights[lo] += fall;
+                    let (r0, r1, c0, c1) = moved.unwrap_or((i, i, j, j));
+                    moved = Some((r0.min(i), r1.max(i2), c0.min(j), c1.max(j2)));
                 }
-                return true;
-            };
-            moved_any = Some(match moved_any {
-                Some((a, b, c, d)) => (a.min(m.0), b.max(m.1), c.min(m.2), d.max(m.3)),
-                None => m,
-            });
-            region = grow(m);
+            }
         }
-        if let Some((a, b, c, d)) = moved_any {
-            self.mark_reshaped(a, b, c, d);
-            self.sliding.push((a, b, c, d));
-        }
-        false
+        moved
     }
 
     /// Dug and piled ground left alone at least `rest` seconds weathers back toward the land as

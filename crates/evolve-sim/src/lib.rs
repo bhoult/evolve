@@ -10,6 +10,7 @@ pub mod forest;
 pub mod genome;
 pub mod grid;
 pub mod islands;
+pub mod journal;
 pub mod knock;
 pub mod low_priority;
 pub mod machine;

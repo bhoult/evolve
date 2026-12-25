@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
-use half::f16;
 
 use crate::brain::{BrainGenes, BrainState, Learning, N_IN, N_OUT, OutputBias};
 
@@ -79,24 +79,21 @@ impl Layout {
     }
 }
 
-fn pack_weights(g: &BrainGenes, l: Layout) -> Vec<u16> {
+/// Lays a brain's weights out as the GPU has them, its rows padded, into `out` (`Layout::len`
+/// long). On every core: a big brain's 14 MB, row by row, held the world up at every birth.
+fn pack_weights(g: &BrainGenes, l: Layout, out: &mut [u16]) {
+    use rayon::prelude::*;
     let (h, hp) = (l.h, l.hp);
-    let mut v = Vec::with_capacity(l.len());
-    for i in 0..h {
-        v.extend(g.w_in.0[i * N_IN..(i + 1) * N_IN].iter().map(|x| x.to_bits()));
-        v.extend(std::iter::repeat_n(0u16, IN_PAD - N_IN));
+    assert_eq!(out.len(), l.len());
+    let (w_in, rest) = out.split_at_mut(h * IN_PAD);
+    let (w_rec, w_out) = rest.split_at_mut(h * hp);
+    for (to, from, padded, row) in [(w_in, &g.w_in, IN_PAD, N_IN), (w_rec, &g.w_rec, hp, h), (w_out, &g.w_out, hp, h)] {
+        let from: &[u16] = bytemuck::cast_slice(from.0.as_slice());
+        to.par_chunks_exact_mut(padded).zip(from.par_chunks_exact(row)).with_min_len(64).for_each(|(to, from)| {
+            to[..row].copy_from_slice(from);
+            to[row..].fill(0);
+        });
     }
-    for i in 0..h {
-        v.extend(g.w_rec.0[i * h..(i + 1) * h].iter().map(|x| x.to_bits()));
-        v.extend(std::iter::repeat_n(0u16, hp - h));
-    }
-    for k in 0..N_OUT {
-        v.extend(g.w_out.0[k * h..(k + 1) * h].iter().map(|x| x.to_bits()));
-        v.extend(std::iter::repeat_n(0u16, hp - h));
-    }
-    debug_assert_eq!(v.len(), l.len());
-    let _ = f16::ZERO;
-    v
 }
 
 fn pack_aux(g: &BrainGenes, l: Layout, state: Option<&BrainState>) -> Vec<f32> {
@@ -290,6 +287,8 @@ struct Slot {
     aux_off: u64,
     h_off: u64,
     layout: Layout,
+    /// The tick its brain state was last copied back at, or came here from the CPU.
+    copied: u64,
 }
 
 pub struct BatchItem {
@@ -308,7 +307,8 @@ pub struct SavedState {
     pub outputs: Vec<f32>,
 }
 
-/// The selected creature's brain, read back each tick for the inspector and brain view.
+/// A creature's brain, read back with a tick: the selected one's each time, for the inspector and
+/// brain view.
 pub struct SelectedState {
     pub id: u64,
     pub hidden: Vec<f32>,
@@ -321,13 +321,17 @@ pub struct Collected {
     pub outputs: Vec<[f32; N_OUT]>,
     /// The creature that was selected when this tick was submitted.
     pub selected: Option<SelectedState>,
+    /// The one whose turn it was to be copied back (see `COPY_BACK_EVERY`).
+    pub kept: Option<SelectedState>,
     /// GPU time spent on this tick's brains, if the GPU can time itself.
     pub gpu_ms: Option<f32>,
 }
 
 struct InFlight {
     ids: Vec<u64>,
-    selected: Option<(u64, usize)>,
+    /// Whose brain states come along, and how many neurons they have: the selected creature's and
+    /// the one kept.
+    copied: [Option<(u64, usize)>; 2],
     out_bytes: u64,
     total_bytes: u64,
     timed: bool,
@@ -389,6 +393,32 @@ pub struct GpuBrains {
     in_flight: Option<InFlight>,
     held: Option<Collected>,
     pub budget_bytes: u64,
+    /// Ticks submitted.
+    ticks: u64,
+    lost: Arc<AtomicBool>,
+}
+
+/// Brain ticks from one creature's turn to have its brain state copied back to the next one's.
+/// What a creature learned lives on the GPU, and would be gone with it: this way a lost GPU costs
+/// only what each has learned since its turn.
+pub const COPY_BACK_EVERY: u64 = 2;
+
+/// How long one wait for the GPU may take, and how many in a row: a card that's hung is given up
+/// on after a minute. (More than one, for a computer that slept through the first.)
+const PATIENCE: (Duration, u32) = (Duration::from_secs(20), 3);
+
+/// Waits with `poll` until the GPU has done what it was given. False if it won't: wgpu panics when
+/// it finds, while waiting, that the device is lost, which would end the world.
+fn waited(mut poll: impl FnMut() -> Result<wgpu::PollStatus, wgpu::PollError>) -> bool {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for _ in 0..PATIENCE.1 {
+        match catch_unwind(AssertUnwindSafe(&mut poll)) {
+            Ok(Ok(_)) => return true,
+            Ok(Err(wgpu::PollError::Timeout)) => {}
+            _ => break,
+        }
+    }
+    false
 }
 
 impl GpuBrains {
@@ -417,6 +447,9 @@ impl GpuBrains {
         }))
         .map_err(|e| format!("GPU device: {e}"))?;
         device.on_uncaptured_error(Arc::new(|e| eprintln!("evolve: GPU error: {e}")));
+        let lost = Arc::new(AtomicBool::new(false));
+        let gone = lost.clone();
+        device.set_device_lost_callback(move |_, _| gone.store(true, Ordering::Release));
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("brain.wgsl"),
@@ -525,6 +558,8 @@ impl GpuBrains {
             in_flight: None,
             held: None,
             budget_bytes: DEFAULT_BUDGET_BYTES,
+            ticks: 0,
+            lost,
         })
     }
 
@@ -609,9 +644,12 @@ impl GpuBrains {
             }
         };
         self.dirty |= grew;
-        let w = pack_weights(g, l);
-        self.queue
-            .write_buffer(&self.pages[page].bufs[0], w_off * UNIT, bytemuck::cast_slice(&w));
+        // Straight into the memory it's sent from.
+        let size = (l.len() * std::mem::size_of::<u16>()) as u64;
+        if let Some(mut to) = wgpu::BufferSize::new(size).and_then(|n| self.queue.write_buffer_with(&self.pages[page].bufs[0], w_off * UNIT, n)) {
+            let to: &mut [u8] = &mut to;
+            pack_weights(g, l, bytemuck::cast_slice_mut(to));
+        }
         let a = pack_aux(g, l, state);
         self.queue
             .write_buffer(&self.aux.bufs[0], aux_off * UNIT, bytemuck::cast_slice(&a));
@@ -633,6 +671,7 @@ impl GpuBrains {
                 aux_off,
                 h_off,
                 layout: l,
+                copied: self.ticks,
             },
         );
         Ok(())
@@ -684,6 +723,9 @@ impl GpuBrains {
     /// the next `collect`.
     pub fn submit(&mut self, batch: &[BatchItem], selected: Option<u64>) {
         self.finish_in_flight();
+        if self.lost() {
+            return;
+        }
         let n = batch.len();
         let mut order: Vec<usize> = (0..n).filter(|&b| self.slots.contains_key(&batch[b].id)).collect();
         order.sort_by_key(|&b| self.slots[&batch[b].id].page);
@@ -722,10 +764,19 @@ impl GpuBrains {
             inputs[x + IN_PAD..x + IN_STRIDE].copy_from_slice(&it.noise);
         }
         let out_bytes = (n.max(1) * N_OUT) as u64 * UNIT;
-        let sel = selected.and_then(|id| self.slots.get(&id).map(|s| (id, *s)));
-        let sel_hidden = sel.map(|(_, s)| s.layout.hp as u64 * UNIT).unwrap_or(0);
-        let sel_bytes = sel_hidden + sel.map(|(_, s)| s.layout.traces() as u64 * UNIT).unwrap_or(0);
-        let total = out_bytes + sel_bytes + 16;
+        // Whoever has waited longest is next. (Not by place in the batch: the last creature takes
+        // the place of one that died, and would miss its turn if that place had just had one.)
+        self.ticks += 1;
+        let waiting = batch.iter().map(|b| b.id).filter(|&id| Some(id) != selected);
+        let keep = if self.ticks.is_multiple_of(COPY_BACK_EVERY) { waiting.min_by_key(|id| self.slots[id].copied) } else { None };
+        for id in [selected, keep].into_iter().flatten() {
+            if let Some(s) = self.slots.get_mut(&id) {
+                s.copied = self.ticks;
+            }
+        }
+        let copied = [selected, keep].map(|id| id.and_then(|id| Some((id, *self.slots.get(&id)?))));
+        let copied_bytes: u64 = copied.iter().flatten().map(|(_, s)| (s.layout.hp + s.layout.traces()) as u64 * UNIT).sum();
+        let total = out_bytes + copied_bytes + 16;
         let mut grew = self.inputs.ensure(&self.device, inputs.len() as u64 * UNIT);
         grew |= self.outputs.ensure(&self.device, out_bytes);
         grew |= self.metas.ensure(&self.device, (metas.len().max(1) * std::mem::size_of::<Meta>()) as u64);
@@ -776,21 +827,18 @@ impl GpuBrains {
             }
         }
         enc.copy_buffer_to_buffer(&self.outputs.buf, 0, &self.staging.buf, 0, out_bytes);
-        if let Some((_, s)) = sel {
+        let mut at = out_bytes;
+        for (_, s) in copied.iter().flatten() {
             let latest = &self.hstate.bufs[1 - self.parity];
-            enc.copy_buffer_to_buffer(latest, s.h_off * UNIT, &self.staging.buf, out_bytes, sel_hidden);
             // P sits at the start of the aux block, N_OUT x hp floats.
-            enc.copy_buffer_to_buffer(
-                &self.aux.bufs[0],
-                s.aux_off * UNIT,
-                &self.staging.buf,
-                out_bytes + sel_hidden,
-                sel_bytes - sel_hidden,
-            );
+            let (hidden, plastic) = (s.layout.hp as u64 * UNIT, s.layout.traces() as u64 * UNIT);
+            enc.copy_buffer_to_buffer(latest, s.h_off * UNIT, &self.staging.buf, at, hidden);
+            enc.copy_buffer_to_buffer(&self.aux.bufs[0], s.aux_off * UNIT, &self.staging.buf, at + hidden, plastic);
+            at += hidden + plastic;
         }
         if let Some((qs, resolve, _)) = &self.timer {
             enc.resolve_query_set(qs, 0..2, resolve, 0);
-            enc.copy_buffer_to_buffer(resolve, 0, &self.staging.buf, out_bytes + sel_bytes, 16);
+            enc.copy_buffer_to_buffer(resolve, 0, &self.staging.buf, at, 16);
         }
         self.queue.submit([enc.finish()]);
         self.parity = 1 - self.parity;
@@ -802,7 +850,7 @@ impl GpuBrains {
             .map_async(wgpu::MapMode::Read, move |res| r2.store(res.is_ok(), Ordering::Release));
         self.in_flight = Some(InFlight {
             ids: batch.iter().map(|b| b.id).collect(),
-            selected: sel.map(|(id, s)| (id, s.layout.h)),
+            copied: copied.map(|c| c.map(|(id, s)| (id, s.layout.h))),
             out_bytes,
             total_bytes: total,
             timed: self.timer.is_some(),
@@ -810,13 +858,36 @@ impl GpuBrains {
         });
     }
 
+    /// The GPU is gone (its driver crashed or was restarted, or it hangs): it answers nothing from
+    /// here on, and what only it knew is lost.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Has the GPU lost for good, for tests of what comes after.
+    #[doc(hidden)]
+    pub fn lose(&self) {
+        self.device.destroy();
+    }
+
+    /// Waits until the GPU has done what it was given. False if it couldn't be read back
+    /// (`mapped` is set as a buffer is mapped for reading), or the GPU is lost.
+    fn wait_for(&mut self, mapped: &AtomicBool) -> bool {
+        let poll = || self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(PATIENCE.0) });
+        if !self.lost() && !waited(poll) {
+            self.lost.store(true, Ordering::Release);
+        }
+        !self.lost() && mapped.load(Ordering::Acquire)
+    }
+
     /// Waits for the tick in flight (if any) and keeps its results for the next `collect`.
     fn finish_in_flight(&mut self) {
         let Some(f) = self.in_flight.take() else {
             return;
         };
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        if !f.ready.load(Ordering::Acquire) {
+        if !self.wait_for(&f.ready) {
+            // Without its outputs every brain would stay as it was, saying nothing.
+            self.lost.store(true, Ordering::Release);
             return;
         }
         let collected = {
@@ -830,17 +901,17 @@ impl GpuBrains {
                 })
                 .collect();
             let mut at = f.out_bytes as usize;
-            let selected = f.selected.map(|(id, h)| {
-                let hp = pad2(h);
-                let v: &[f32] = bytemuck::cast_slice(&data[at..at + hp * 4]);
-                at += hp * 4;
-                let p: &[f32] = bytemuck::cast_slice(&data[at..at + N_OUT * hp * 4]);
-                at += N_OUT * hp * 4;
-                SelectedState {
-                    id,
-                    hidden: v[..h].to_vec(),
-                    plastic: (0..N_OUT).flat_map(|k| p[k * hp..k * hp + h].iter().copied()).collect(),
-                }
+            let [selected, kept] = f.copied.map(|c| {
+                c.map(|(id, h)| {
+                    let hp = pad2(h);
+                    let v: &[f32] = bytemuck::cast_slice(&data[at..at + hp * 4]);
+                    at += hp * 4;
+                    let p: &[f32] = bytemuck::cast_slice(&data[at..at + N_OUT * hp * 4]);
+                    at += N_OUT * hp * 4;
+                    let mut plastic = Vec::with_capacity(N_OUT * h);
+                    p.chunks_exact(hp).for_each(|row| plastic.extend_from_slice(&row[..h]));
+                    SelectedState { id, hidden: v[..h].to_vec(), plastic }
+                })
             });
             let gpu_ms = (f.timed).then(|| {
                 // Only 4-byte aligned here, so read the u64 timestamps byte-wise.
@@ -852,6 +923,7 @@ impl GpuBrains {
                 ids: f.ids,
                 outputs,
                 selected,
+                kept,
                 gpu_ms,
             }
         };
@@ -886,8 +958,7 @@ impl GpuBrains {
         let ok = Arc::new(AtomicBool::new(false));
         let ok2 = ok.clone();
         rb.slice(..).map_async(wgpu::MapMode::Read, move |r| ok2.store(r.is_ok(), Ordering::Release));
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        if !ok.load(Ordering::Acquire) {
+        if !self.wait_for(&ok) {
             return out;
         }
         let data = rb.slice(..).get_mapped_range();
@@ -953,8 +1024,7 @@ impl GpuBrains {
         let ok = Arc::new(AtomicBool::new(false));
         let ok2 = ok.clone();
         rb.slice(..).map_async(wgpu::MapMode::Read, move |r| ok2.store(r.is_ok(), Ordering::Release));
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        if !ok.load(Ordering::Acquire) {
+        if !self.wait_for(&ok) {
             return out;
         }
         let data = rb.slice(..).get_mapped_range();
@@ -982,4 +1052,25 @@ fn shader_source() -> String {
         .replace("{EAT}", &output::EAT.to_string())
         .replace("{ATTACK}", &output::ATTACK.to_string())
         .replace("{MATE}", &output::MATE.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What wgpu does on finding the device lost is panic, which mustn't end the world.
+    #[test]
+    fn a_gpu_that_goes_or_hangs_while_waited_for_is_given_up_on() {
+        assert!(waited(|| Ok(wgpu::PollStatus::WaitSucceeded)));
+        assert!(!waited(|| panic!("Error in Device::poll: Validation Error: Parent device is lost")));
+        let mut asked = 0;
+        let slow = |after: u32, asked: &mut u32| {
+            *asked += 1;
+            if *asked > after { Ok(wgpu::PollStatus::QueueEmpty) } else { Err(wgpu::PollError::Timeout) }
+        };
+        assert!(waited(|| slow(1, &mut asked)), "one long wait is no loss");
+        asked = 0;
+        assert!(!waited(|| slow(PATIENCE.1, &mut asked)));
+        assert_eq!(asked, PATIENCE.1);
+    }
 }

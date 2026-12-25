@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::body::{self, ContactFilter, JointRef, PartRef, PartSpec, Tag};
 use crate::brain::{BrainState, output};
 use crate::genome::Genome;
+use crate::journal::part;
 use crate::math::{Pose, Quat, Vec3};
 use crate::params::SimParams;
 use crate::rng::Rng;
@@ -525,6 +526,9 @@ pub struct Sim {
     /// (`Sim::step_spread`).
     #[serde(skip)]
     pub step_log: std::collections::VecDeque<(f32, [f32; PHASES])>,
+    /// What the steps lately were spent on, for the journal (see `journal`).
+    #[serde(skip)]
+    pub notes: crate::journal::Notes,
     /// Each physics world's time to step, ms, smoothed like `perf`.
     #[serde(skip)]
     pub shard_ms: Vec<f32>,
@@ -641,6 +645,7 @@ impl Sim {
             index: HashMap::new(),
             perf: Perf::default(),
             step_log: Default::default(),
+            notes: Default::default(),
             shard_ms: Vec::new(),
             events: Vec::new(),
             species: Vec::new(),
@@ -816,12 +821,41 @@ impl Sim {
             return;
         }
         self.sync_brains();
-        self.brains = None;
-        self.last_collect = None;
-        self.perf.gpu_busy = 0.0;
+        self.close_gpu();
         self.gpu_given_back = true;
         self.brain_backend = "CPU (GPU memory handed back to other programs)".into();
         self.log("Low priority: brains moved to the CPU, handing the GPU's memory back");
+    }
+
+    fn close_gpu(&mut self) {
+        // (Letting go of a GPU that's lost may panic too.)
+        let gpu = self.brains.take();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(gpu)));
+        self.last_collect = None;
+        (self.perf.gpu_busy, self.perf.gpu_ms, self.perf.gpu_wait_ms) = (0.0, 0.0, 0.0);
+    }
+
+    /// If the GPU was lost (its driver crashed or was restarted, the card hangs), carries on with
+    /// every brain on the CPU. Their weights are there anyway; what each creature learned is as of
+    /// its last turn to be copied back (see `gpu::COPY_BACK_EVERY`), or the last save if that was
+    /// later. Lost for good are what it was feeling its way through at the time (the traces, which
+    /// fade in seconds) and what it learned since its turn.
+    pub(crate) fn check_gpu(&mut self) {
+        if !self.brains.as_ref().is_some_and(|g| g.lost()) {
+            return;
+        }
+        self.close_gpu();
+        for c in &mut self.creatures {
+            c.brain.traces = vec![0.0; c.brain.plastic.len()];
+        }
+        self.brain_backend = "CPU (the GPU stopped answering)".into();
+        let turns = (self.creatures.len() as u64 * crate::gpu::COPY_BACK_EVERY) as f32 / self.params.brain_hz.max(0.1);
+        let msg = format!(
+            "The GPU stopped answering, so the brains think on the CPU from here on, slower. What creatures learned in the last {:.0} s or so is lost. Loading the world again tries the GPU anew",
+            turns.max(1.0)
+        );
+        crate::journal::tell(&format!("evolve: {msg}"));
+        self.log(msg);
     }
 
     /// Moves the brains back to the GPU after `give_back_gpu`.
@@ -1072,7 +1106,7 @@ impl Sim {
             let p = self.plants[i].pos;
             self.plants[i].pos.y = self.ground_under(p.x, p.z, PLANT_FOOTPRINT);
         }
-        self.reseat_trees(None);
+        self.reseat_trees(|_| true);
         let terrain = &self.terrain;
         for o in &self.obstacles {
             if let Some(b) = self.shards[o.shard].world.bodies.get_mut(o.body) {
@@ -1440,6 +1474,7 @@ impl Sim {
     fn place_brain(&mut self, id: u64, genome: &mut Genome) {
         let (lo, hi) = self.params.neuron_range();
         genome.brain.bring_up_to_era(lo as usize, hi as usize, &mut self.rng);
+        let mut lap = Instant::now();
         if let Some(g) = self.brains.as_mut() {
             let mut result = g.register(id, &genome.brain, None);
             while result.is_err() && genome.brain.h > lo as usize {
@@ -1450,6 +1485,7 @@ impl Sim {
             if let Err(e) = result {
                 self.events.push(format!("creature #{id}: {e}"));
             }
+            self.notes.lap(part::PLACING, &mut lap);
         }
     }
 
@@ -1791,6 +1827,7 @@ impl Sim {
 
         let t0 = Instant::now();
         self.perf.this_step = [0.0; PHASES];
+        self.notes.begin();
         let mut lap = t0;
         if self.tick % 6 == 0 {
             self.acts.expire(self.time);
@@ -1866,7 +1903,8 @@ impl Sim {
             let top: Vec<String> = fast.iter().take(3).map(|(v, r, who)| format!("{who} {v:.1} m/s, {r:.1} m across")).collect();
             let widest = fast.iter().map(|f| f.1).fold(0.0f32, f32::max);
             eprintln!(
-                "evolve: physics world {i} took {ms:.0} ms: {} bodies, {} contact pairs; fastest {}; widest body {widest:.1} m",
+                "evolve: physics world {i} of {} took {ms:.0} ms: {} bodies, {} contact pairs; fastest {}; widest body {widest:.1} m",
+                if self.recording.name.is_empty() { "the world on screen" } else { &self.recording.name },
                 w.bodies.len(),
                 w.narrow_phase.contact_pairs().count(),
                 top.join("; ")
@@ -1926,7 +1964,9 @@ impl Sim {
         if self.step_log.len() >= STEP_LOG {
             self.step_log.pop_front();
         }
-        self.step_log.push_back((ms(t0, Instant::now()), self.perf.this_step));
+        let took = ms(t0, Instant::now());
+        self.step_log.push_back((took, self.perf.this_step));
+        self.notes.end(took, &self.perf.this_step);
     }
 
     /// How even the last `STEP_LOG` steps were: their wall time at the median, 90th and 99th
@@ -2479,6 +2519,7 @@ impl Sim {
                 .filter(|c| self.pool.would_take(self.life_score(c)))
                 .map(|c| c.id)
                 .collect();
+            let mut lap = Instant::now();
             learned = match self.brains.as_mut() {
                 Some(g) => g.read_plastic(&worthy),
                 None => dead
@@ -2487,6 +2528,9 @@ impl Sim {
                     .map(|c| (c.id, c.brain.plastic.clone()))
                     .collect(),
             };
+            if !worthy.is_empty() {
+                self.notes.lap(part::LEARNED, &mut lap);
+            }
         }
         for c in dead {
             let cause = c.dead.unwrap_or(DeathCause::Removed);
