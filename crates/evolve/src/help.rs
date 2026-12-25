@@ -251,7 +251,7 @@ fn watching(ui: &mut egui::Ui) {
     sub(ui, "Leaders and species");
     para(ui, "The right panel names who's ahead now (top score, oldest, most evolved, biggest brain, fastest, farthest travelled, biggest eater, most children, best hunter, heaviest, best swimmer) and lists the species. Click any of them to follow it.");
     sub(ui, "Recording");
-    para(ui, "R, F10 or the Record button saves the window, panels and overlays included, to a video in ~/Videos at 30 frames a second (no sound). The director's bar has a Record button too, showing how long it has been recording.");
+    para(ui, "R, F10 or the Record button saves the window, panels and overlays included, to a video in ~/Videos at 30 frames a second, with the sound (even if it's muted here). The director's bar has a Record button too, showing how long it has been recording.");
     sub(ui, "Sound");
     para(ui, "Everything you hear is synthesized as it happens: wind, rain, surf and thunder, the creatures' calls in their own voices, thuds of bodies landing, bites, births and splashes. Sounds come from where they happen and fade with distance.");
 }
