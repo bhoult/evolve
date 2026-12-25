@@ -8,9 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::ecs::system::NonSendMarker;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::window::{PrimaryWindow, WindowCloseRequested};
+use bevy::winit::WINIT_WINDOWS;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use egui_plot::{Line, Plot, PlotPoint, PlotPoints};
 use evolve_sim::brain::{input_label, output_label};
@@ -102,6 +104,8 @@ pub struct UiState {
     was_selected: (Option<u64>, u64),
     /// The window was asked to close, and whether to go once the world is saved.
     quitting: Option<Quitting>,
+    /// How long the question before quitting or loading has been in view, s.
+    in_view: f32,
 }
 
 /// On the way out.
@@ -281,6 +285,7 @@ impl Default for UiState {
             follow_lost: None,
             was_selected: (None, 0),
             quitting: None,
+            in_view: 0.0,
         }
     }
 }
@@ -313,7 +318,7 @@ impl Plugin for UiPlugin {
                 st.show_genome = args.genome_view;
             })
             .add_systems(PreUpdate, interface_scale)
-            .add_systems(Update, (shortcuts.run_if(keys_free), ask_before_quitting));
+            .add_systems(Update, (shortcuts.run_if(keys_free), file_keys, ask_before_quitting));
     }
 }
 
@@ -327,10 +332,12 @@ pub struct KeysInUse {
     pub control: bool,
     /// Something Esc puts away first: a menu, a question, or the focus of a control.
     pub dismissable: bool,
+    /// A question over everything else: the world behind it is out of reach.
+    pub asking: bool,
 }
 
-/// Whether the single-key shortcuts may act: not while typing, nor with Ctrl, Alt or Super held
-/// (Ctrl+C copies). Space and Esc have more to ask, of `KeysInUse`.
+/// Whether the single-key shortcuts may act: not while typing, nor behind a question, nor with
+/// Ctrl, Alt or Super held (Ctrl+C copies). Space and Esc have more to ask, of `KeysInUse`.
 pub fn keys_free(in_use: Res<KeysInUse>, keys: Res<ButtonInput<KeyCode>>) -> bool {
     in_use.free(&keys)
 }
@@ -338,15 +345,22 @@ pub fn keys_free(in_use: Res<KeysInUse>, keys: Res<ButtonInput<KeyCode>>) -> boo
 impl KeysInUse {
     fn of(ctx: &egui::Context) -> Self {
         let focused = ctx.memory(|m| m.focused());
+        let asking = ctx.memory(|m| m.top_modal_layer().is_some());
         Self {
             // Only a text field keeps a cursor under its id.
             typing: focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some()),
             control: focused.is_some(),
-            dismissable: focused.is_some() || ctx.is_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some()),
+            dismissable: focused.is_some() || ctx.is_popup_open() || asking,
+            asking,
         }
     }
 
     pub fn free(&self, keys: &ButtonInput<KeyCode>) -> bool {
+        !self.asking && self.unmixed(keys)
+    }
+
+    /// Neither typing nor holding Ctrl, Alt or Super.
+    fn unmixed(&self, keys: &ButtonInput<KeyCode>) -> bool {
         use KeyCode::*;
         !self.typing && !keys.any_pressed([ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight])
     }
@@ -435,22 +449,62 @@ fn save_world(link: &SimLink, news: &mut News, path: PathBuf, real: f64) {
 /// Seconds of a world that may be lost without a question when the window is closed.
 const LOSE_AT_MOST: f64 = 120.0;
 
+/// Seconds a question must have been in view before asking for the same thing again (closing the
+/// window, or F9) answers it: a double click isn't an answer.
+const READ_IN: f32 = 1.5;
+
+/// What asking the window to close comes to, `so_far` having come of the last time.
+fn on_closing(so_far: Option<Quitting>, nothing_lost: bool, read: bool) -> Quitting {
+    match so_far {
+        _ if nothing_lost => Quitting::Now,
+        // It will go; at once, a save that fails would take the world with it.
+        Some(Quitting::WhenSaved) => Quitting::WhenSaved,
+        Some(Quitting::Asked) if !read => Quitting::Asked,
+        Some(_) => Quitting::Now,
+        None => Quitting::Asked,
+    }
+}
+
 /// Closing the window ends the world in it, so that asks first, unless it was saved (or begun)
-/// only just now. Closing it once more goes at once.
+/// only just now. Closing it once more, the question read, goes at once.
+#[allow(clippy::too_many_arguments)]
 fn ask_before_quitting(
     mut asked: MessageReader<WindowCloseRequested>,
     window: Query<(), With<PrimaryWindow>>,
     args: Res<crate::Args>,
+    shown: Res<crate::Shown>,
     link: Res<SimLink>,
     time: Res<Time<Real>>,
     mut st: ResMut<UiState>,
     mut exit: MessageWriter<AppExit>,
+    _on_the_main_thread: NonSendMarker,
 ) {
     let real = time.elapsed_secs_f64();
-    if asked.read().any(|a| window.contains(a.window)) {
+    if st.quitting != Some(Quitting::Asked) && st.confirm_load.is_none() {
+        st.in_view = 0.0;
+    } else if shown.0 {
+        // A tenth of a second a frame at most: a hidden window's frames take a second each, and
+        // the first of them aren't known for that yet.
+        st.in_view += time.delta_secs().min(0.1);
+    }
+    if let Some(a) = asked.read().filter(|a| window.contains(a.window)).last() {
         let loading = link.0.busy().is_some_and(|(what, _)| what.starts_with("Loading"));
         let nothing_lost = args.no_ui || loading || !link.0.alive() || link.0.stand_in() || st.news.unsaved_for(real) < LOSE_AT_MOST;
-        st.quitting = Some(if nothing_lost || st.quitting.is_some() { Quitting::Now } else { Quitting::Asked });
+        let before = st.quitting;
+        st.quitting = Some(on_closing(before, nothing_lost, st.in_view >= READ_IN));
+        if st.quitting == Some(Quitting::Asked) {
+            if before.is_none() {
+                st.in_view = 0.0;
+            }
+            if !shown.0 {
+                // The question is in a window nobody sees: the desktop points it out.
+                WINIT_WINDOWS.with_borrow(|all| {
+                    if let Some(w) = all.get_window(a.window) {
+                        w.request_user_attention(Some(default()));
+                    }
+                });
+            }
+        }
     }
     match st.quitting {
         // (The simulation finishes writing a save before it stops.)
@@ -460,6 +514,44 @@ fn ask_before_quitting(
             st.quitting = (st.news.unsaved_for(real) < LOSE_AT_MOST).then_some(Quitting::Now);
         }
         _ => {}
+    }
+}
+
+/// The keys that work behind a question too, none of them touching the world behind it: saving
+/// (which it may speak of), a picture, and F9, which answers its own.
+fn file_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time<Real>>,
+    link: Res<SimLink>,
+    in_use: Res<KeysInUse>,
+    mut st: ResMut<UiState>,
+    mut commands: Commands,
+) {
+    if !in_use.unmixed(&keys) {
+        return;
+    }
+    let now = time.elapsed_secs_f64();
+    if keys.just_pressed(KeyCode::F5) {
+        save_world(&link, &mut st.news, quicksave_path(), now);
+    }
+    if keys.just_pressed(KeyCode::F9) {
+        let path = quicksave_path();
+        if st.confirm_load.as_ref() == Some(&path) {
+            // Pressed again at the question, once there was time to read it: yes.
+            if st.in_view >= READ_IN {
+                st.confirm_load = None;
+                link.0.send(Control::Load(path));
+            }
+        } else if in_use.asking {
+            // One question at a time.
+        } else if path.exists() {
+            st.confirm_load = Some(path);
+        } else {
+            st.news.tell("No quick save yet: F5 makes one", now);
+        }
+    }
+    if keys.just_pressed(KeyCode::F12) {
+        take_screenshot(&mut commands);
     }
 }
 
@@ -473,7 +565,6 @@ fn shortcuts(
     mut st: ResMut<UiState>,
     mut director: ResMut<Director>,
     mut sound: ResMut<SoundSettings>,
-    mut commands: Commands,
 ) {
     if keys.just_pressed(KeyCode::KeyC) {
         director.toggle();
@@ -504,24 +595,6 @@ fn shortcuts(
     }
     if keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::NumpadSubtract) {
         link.0.send(Control::Speed(SPEEDS[i.saturating_sub(1)].0));
-    }
-    if keys.just_pressed(KeyCode::F5) {
-        save_world(&link, &mut st.news, quicksave_path(), now);
-    }
-    if keys.just_pressed(KeyCode::F9) {
-        let path = quicksave_path();
-        if st.confirm_load.as_ref() == Some(&path) {
-            // Pressed again at the question: yes.
-            st.confirm_load = None;
-            link.0.send(Control::Load(path));
-        } else if path.exists() {
-            st.confirm_load = Some(path);
-        } else {
-            st.news.tell("No quick save yet: F5 makes one", now);
-        }
-    }
-    if keys.just_pressed(KeyCode::F12) {
-        take_screenshot(&mut commands);
     }
     if keys.just_pressed(KeyCode::KeyH) {
         st.show_help = !st.show_help;
@@ -675,8 +748,8 @@ fn interface(
     // The runner sketches the brain only while the brain view is open, to what it shows.
     let mut brain_wants = None;
     // Closing the inspector lets the creature go, as Esc does; its windows stay shut until the
-    // world says it's gone.
-    if snap.selected.is_none() {
+    // world says it's gone, or that somebody else was picked since.
+    if snap.selected.as_ref().map(|s| s.id) != st.let_go {
         st.let_go = None;
     }
     if let Some(sel) = snap.selected.as_ref().filter(|s| st.let_go != Some(s.id)) {
@@ -2955,6 +3028,40 @@ mod tests {
         assert_eq!(offered(&[save("rescued", 5)], &["Loaded /s/rescued.evo"]), None, "it's on screen");
         assert_eq!(offered(&[save("rescued by hand", 5)], &[]), None, "somebody's own");
         assert_eq!(offered(&[], &[]), None);
+    }
+
+    #[test]
+    fn closing_twice_loses_nothing_unread() {
+        use Quitting::*;
+        let close = |so_far, read| on_closing(so_far, false, read);
+        assert_eq!(close(None, false), Asked);
+        assert_eq!(close(Some(Asked), false), Asked, "a double click, or in a window nobody sees");
+        assert_eq!(close(Some(Asked), true), Now);
+        assert_eq!(close(Some(WhenSaved), true), WhenSaved, "the save may yet fail");
+        for so_far in [None, Some(Asked), Some(WhenSaved)] {
+            assert_eq!(on_closing(so_far, true, false), Now, "nothing to lose");
+        }
+    }
+
+    #[test]
+    fn a_question_keeps_the_keys_from_the_world() {
+        let ctx = egui::Context::default();
+        let keys = ButtonInput::default();
+        let mut frame = |asking: bool| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                if asking {
+                    confirm(ctx, "a question", "Load it?", "", "Load");
+                }
+            });
+            KeysInUse::of(&ctx)
+        };
+        assert!(frame(false).free(&keys));
+        // (Drawn twice: egui knows a question for what it is from the frame before.)
+        frame(true);
+        let asked = frame(true);
+        assert!(asked.asking && asked.dismissable && !asked.free(&keys) && asked.unmixed(&keys), "{asked:?}");
+        frame(false);
+        assert!(frame(false).free(&keys));
     }
 
     #[test]
