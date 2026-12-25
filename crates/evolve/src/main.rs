@@ -65,9 +65,9 @@ impl SimLink {
 }
 
 impl Drop for SimLink {
-    /// The runner, dropped next, finishes what it has been asked before it quits.
+    /// The runner, dropped next, finishes a save under way before it quits.
     fn drop(&mut self) {
-        guard::save_if_crashed(&self.0, &evolve_sim::save::default_dir());
+        guard::ending();
     }
 }
 
@@ -255,6 +255,9 @@ fn main() -> AppExit {
     }
     if let Some(s) = speed {
         runner.send(Control::Speed(s));
+    }
+    if args.screenshot.is_none() {
+        guard::watch_over(&runner);
     }
     // Screenshot runs are checks of their own, beside a real session that may hold the port.
     let (shot_tx, shot_rx) = std::sync::mpsc::channel();
@@ -652,9 +655,7 @@ fn auto_screenshot(
     commands
         .spawn(Screenshot::primary_window())
         .observe(save_to_disk(path))
-        .observe(|_c: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
-            exit.write(AppExit::Success);
-        });
+        .observe(|_c: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| guard::leave(&mut exit));
 }
 
 #[cfg(test)]

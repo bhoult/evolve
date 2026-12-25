@@ -25,7 +25,7 @@ enum Kind {
 impl Kind {
     fn of(text: &str) -> Self {
         let starts = |of: &[&str]| of.iter().any(|s| text.starts_with(s));
-        if starts(&["Save failed", "Load failed", "Recording failed", "Couldn't", "Zoo: "]) && !text.contains(" deleted") || text.contains("with an error") {
+        if starts(&["Save failed", "Load failed", "New world failed", "Recording failed", "Couldn't", "Zoo: "]) && !text.contains(" deleted") || text.contains("with an error") {
             Kind::Trouble
         } else if starts(&["Saved ", "Loaded ", "Recording", "Picture", "New world", "No quick save", "Nothing to follow", "Still saving"]) {
             Kind::Answer
@@ -170,9 +170,10 @@ impl News {
         self.items.push_back(Item { full: text.clone(), text, kind: Kind::Hint, at: now, times: 1 });
     }
 
-    /// The app went down last time and saved the world on the way: where it is.
+    /// The app ended last time without anybody choosing to, and saved the world on the way: where
+    /// it is.
     pub fn rescued(&mut self, name: &str, age: &str, now: f64) {
-        let text = format!("evolve crashed, but saved your world {age}: load \"{name}\" under Save / Load");
+        let text = format!("evolve ended unexpectedly, but saved your world {age}: load \"{name}\" under Save / Load");
         self.items.push_back(Item { full: text.clone(), text, kind: Kind::Trouble, at: now, times: 1 });
     }
 
@@ -413,6 +414,13 @@ mod tests {
         assert_eq!(n.unsaved_for(560.0), 60.0);
         n.follow(&all(&["Loaded /s/a.evo", "Saved /s/a.evo (7.8 MB; the world waited 0.1 s, writing took 0.1 s more)"]), 900.0);
         assert_eq!(n.unsaved_for(905.0), 5.0);
+        // Another world takes its place while it's still being written: the save was the old one's.
+        assert!(n.save_asked(std::path::Path::new("/s/b.evo"), 1000.0));
+        let mut events = n.seen.clone();
+        events.extend(all(&["Saved /s/b.evo (7.8 MB; the world waited 0.1 s, writing took 9.0 s more)", "New world"]));
+        n.follow(&events, 1010.0);
+        assert!(!n.is_saving(1010.0));
+        assert_eq!(n.kept_text(1010.0), "It hasn't been saved.");
     }
 
     #[test]

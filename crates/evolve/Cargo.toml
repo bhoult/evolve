@@ -30,3 +30,5 @@ serde_json.workspace = true
 egui_plot.workspace = true
 # Sound output; the sounds themselves are synthesized in audio.rs.
 cpal = "0.15"
+# Bevy's own way to hear Ctrl-C, told to hear the system ending the app too (guard.rs).
+ctrlc = { version = "3.5", features = ["termination"] }

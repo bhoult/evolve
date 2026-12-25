@@ -347,14 +347,20 @@ fn world_size(snap: &Snap) -> f32 {
     if snap.0.terrain.res < 3 { 0.0 } else { snap.0.terrain.size }
 }
 
-/// Where the view gets to on its way from `was` to `to`: never farther out to sea than a little
-/// past the shore of a world `size` m across, or nothing in sight would tell the way back. (The
-/// command line can begin farther out; from there it only goes in.)
+/// How far from the middle of a world `size` m across the view may be moved: a little past the
+/// shore.
+fn farthest_out(size: f32) -> f32 {
+    0.58 * size + 5.0
+}
+
+/// Where the view gets to on its way from `was` to `to`: never farther out to sea than
+/// `farthest_out`, or nothing in sight would tell the way back. (Following a creature that swims
+/// can take it farther; from there it only goes in.)
 fn keep_near(was: Vec3, to: Vec3, size: f32) -> Vec3 {
     if size <= 0.0 {
         return to;
     }
-    let most = 0.58 * size + 5.0;
+    let most = farthest_out(size);
     let axis = |was: f32, to: f32| to.clamp(-most.max(-was), most.max(was));
     Vec3::new(axis(was.x, to.x), to.y, axis(was.z, to.z))
 }
@@ -601,9 +607,10 @@ pub fn apply_camera(
     let cam = &mut *cam;
     let t = &snap.0.terrain;
     if t.res >= 3 {
-        let half = t.size * 0.5 + 20.0;
-        cam.focus.x = cam.focus.x.clamp(-half, half);
-        cam.focus.z = cam.focus.z.clamp(-half, half);
+        // Wherever it was put: by the command line, a swimmer it follows, or a bigger world before.
+        let most = farthest_out(t.size).max(t.size * 0.5 + 20.0);
+        cam.focus.x = cam.focus.x.clamp(-most, most);
+        cam.focus.z = cam.focus.z.clamp(-most, most);
         if cam.followed.is_none() && !cam.driven {
             // Keep the focus resting on the ground so orbiting feels anchored.
             let ground = t.height_at(cam.focus.x, cam.focus.z).max(snap.0.params.water_level);
@@ -720,7 +727,7 @@ mod tests {
         let to = |was: Vec3, to: Vec3| keep_near(was, to, 200.0);
         assert_eq!(to(Vec3::ZERO, Vec3::new(90.0, 3.0, -110.0)), Vec3::new(90.0, 3.0, -110.0), "anywhere on it, and just off it");
         assert_eq!(to(Vec3::ZERO, Vec3::new(900.0, 0.0, -1500.0)), Vec3::new(121.0, 0.0, -121.0));
-        // Put out there by the command line, it stays till it's moved, and then only comes in.
+        // Out there already, it stays till it's moved, and then only comes in.
         let out = Vec3::new(-400.0, 0.0, 0.0);
         assert_eq!(to(out, out), out);
         assert_eq!(to(out, Vec3::new(-450.0, 0.0, 10.0)), Vec3::new(-400.0, 0.0, 10.0));
