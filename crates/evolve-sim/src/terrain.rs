@@ -87,6 +87,9 @@ pub struct Terrain {
     /// update (see `hydro::update`).
     #[serde(skip)]
     pub water_job: Option<crate::hydro::WaterJob>,
+    /// How the water ran at the last update, for the screen (see `hydro::Runs`).
+    #[serde(skip)]
+    pub runs: Option<Arc<crate::hydro::Runs>>,
     /// The physics ground samples every this many grid points (see `set_collision_cell`); 0 or
     /// 1 is every one.
     #[serde(skip)]
@@ -244,6 +247,7 @@ impl Default for Terrain {
             stripe: 0,
             stripe_age: Vec::new(),
             water_job: None,
+            runs: None,
             collision_stride: 1,
         }
     }
@@ -310,6 +314,7 @@ impl Terrain {
             stripe: 0,
             stripe_age: Vec::new(),
             water_job: None,
+            runs: None,
             collision_stride: 1,
         }
     }
