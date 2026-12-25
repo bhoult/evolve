@@ -13,7 +13,8 @@ use crate::math::{Pose, Quat, Vec3};
 use crate::params::SimParams;
 use crate::rng::Rng;
 use crate::snapshot::{Highlight, HighlightKind};
-use crate::stats::{GenePool, Sample, Stats};
+pub use crate::species::SpeciesInfo;
+use crate::stats::{GenePool, Records, Sample, Stats};
 use crate::terrain::Terrain;
 
 pub const DT: f32 = 1.0 / 60.0;
@@ -529,9 +530,14 @@ pub struct Sim {
     pub shard_ms: Vec<f32>,
     #[serde(skip)]
     pub events: Vec<String>,
-    /// Refreshed with each history sample.
+    /// Refreshed with each history sample, largest first, and what knows them again by then.
     #[serde(skip)]
     pub species: Vec<SpeciesInfo>,
+    #[serde(skip)]
+    pub(crate) kinds: crate::species::Kinds,
+    /// The most any creature has reached.
+    #[serde(default)]
+    pub records: Records,
     /// Brains run here when a GPU is available; otherwise on the CPU.
     #[serde(skip)]
     pub brains: Option<crate::gpu::GpuBrains>,
@@ -578,22 +584,6 @@ pub struct Sim {
 pub const MAX_HISTORY: usize = 4000;
 /// Radius of a full-grown plant's base, as drawn.
 pub const PLANT_FOOTPRINT: f32 = 0.35;
-
-#[derive(Clone, Debug, Default)]
-pub struct SpeciesInfo {
-    /// The best-scoring member alive, used to jump to the species.
-    pub representative: u64,
-    pub best_score: f32,
-    pub color: [f32; 3],
-    pub count: u32,
-    pub max_generation: u32,
-    /// Children had by the members alive now.
-    pub births: u32,
-    pub mean_diet: f32,
-    pub mean_limbs: f32,
-    pub mean_neurons: f32,
-    pub mean_mass: f32,
-}
 
 impl Sim {
     /// A background world: its physics threads run at a lower priority.
@@ -654,6 +644,8 @@ impl Sim {
             shard_ms: Vec::new(),
             events: Vec::new(),
             species: Vec::new(),
+            kinds: Default::default(),
+            records: Records { since: Some(0.0), ..Default::default() },
             brains: None,
             brain_backend: String::new(),
             last_collect: None,
@@ -732,7 +724,7 @@ impl Sim {
             }
         }
         self.rebuild_index();
-        self.species = self.species_summary();
+        self.sort_species();
         self.perf = Perf::default();
         self.events.clear();
         self.refresh_weather();
@@ -2509,6 +2501,7 @@ impl Sim {
             if !matches!(cause, DeathCause::Removed | DeathCause::Glitch) {
                 let at = self.torso_of(&c).map(|b| b.translation()).filter(|p| p.is_finite()).unwrap_or(c.last_pos);
                 self.record_death(&c, at);
+                self.records.note(&c, self.time);
                 let score = self.life_score(&c);
                 let retested = c.retest_of.is_some_and(|fp| self.pool.retested(fp, score));
                 if !retested && self.pool.would_take(score) {
@@ -2586,7 +2579,10 @@ impl Sim {
     }
 
     pub fn sample_history(&mut self) {
-        self.species = self.species_summary();
+        self.sort_species();
+        for c in &self.creatures {
+            self.records.note(c, self.time);
+        }
         let n = self.creatures.len().max(1) as f32;
         let mean = |f: &dyn Fn(&Creature) -> f32| self.creatures.iter().map(f).sum::<f32>() / n;
         let sample = Sample {
@@ -2616,72 +2612,9 @@ impl Sim {
         }
     }
 
-    /// A rough count of how many species exist.
+    /// How many species there are, as of the last history sample.
     pub fn count_species(&self) -> u32 {
-        self.species_summary().len() as u32
-    }
-
-    /// Greedy clustering by genetic distance (the same distance that decides who can interbreed),
-    /// largest species first.
-    pub fn species_summary(&self) -> Vec<SpeciesInfo> {
-        let threshold = self.params.species_threshold.max(0.01);
-        let mut reps: Vec<(&Genome, SpeciesInfo)> = Vec::new();
-        for c in &self.creatures {
-            let slot = reps
-                .iter()
-                .position(|(g, _)| g.distance(&c.genome) < threshold)
-                .or_else(|| {
-                    // Past 64 clusters, lump stragglers into the closest one.
-                    (reps.len() >= 64).then(|| {
-                        reps.iter()
-                            .enumerate()
-                            .min_by(|a, b| a.1.0.distance(&c.genome).total_cmp(&b.1.0.distance(&c.genome)))
-                            .map(|(i, _)| i)
-                            .unwrap_or(0)
-                    })
-                });
-            let i = match slot {
-                Some(i) => i,
-                None => {
-                    reps.push((
-                        &c.genome,
-                        SpeciesInfo {
-                            representative: c.id,
-                            color: c.genome.color(),
-                            ..SpeciesInfo::default()
-                        },
-                    ));
-                    reps.len() - 1
-                }
-            };
-            let s = &mut reps[i].1;
-            s.count += 1;
-            s.mean_diet += c.genome.traits.diet;
-            s.mean_limbs += (c.parts.len() - 1) as f32;
-            s.mean_neurons += c.genome.brain.h as f32;
-            s.mean_mass += c.mass;
-            s.births += c.life.children;
-            s.max_generation = s.max_generation.max(c.generation);
-            // Its star: the member doing best so far.
-            let score = self.life_score(c);
-            if score >= s.best_score {
-                s.best_score = score;
-                s.representative = c.id;
-            }
-        }
-        let mut out: Vec<SpeciesInfo> = reps
-            .into_iter()
-            .map(|(_, mut s)| {
-                let n = s.count.max(1) as f32;
-                s.mean_diet /= n;
-                s.mean_limbs /= n;
-                s.mean_neurons /= n;
-                s.mean_mass /= n;
-                s
-            })
-            .collect();
-        out.sort_by(|a, b| b.count.cmp(&a.count));
-        out
+        self.species.len() as u32
     }
 }
 

@@ -451,6 +451,8 @@ fn import_legacy(old: LegacySim) -> Sim {
     sim.next_id = old.next_id;
     sim.stats = old.stats;
     sim.history = old.history;
+    // Nobody kept them until now.
+    sim.records = Default::default();
     sim.pool = old.pool;
     for e in &mut sim.pool.entries {
         e.genome.upgrade();

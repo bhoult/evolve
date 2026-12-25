@@ -95,6 +95,7 @@ pub struct UiState {
     sketches: Sketches,
     reports: crate::reports::Reports,
     news: News,
+    pub(crate) away: crate::away::Away,
     /// The world has been seen, and a newcomer greeted.
     greeted: bool,
     /// Following with nothing selected: since when (real seconds), and how many times the world
@@ -281,6 +282,7 @@ impl Default for UiState {
             sketches: Sketches::default(),
             reports: Default::default(),
             news: News::default(),
+            away: Default::default(),
             greeted: false,
             follow_lost: None,
             was_selected: (None, 0),
@@ -744,6 +746,7 @@ fn interface(
         director_overlay(ctx, director, sound, rec, now);
         world_clock(ctx, snap);
         st.brain.ask(link, None);
+        crate::away::card(ctx, snap, link, &mut st.away, &mut st.reports, cam, director, rec.elapsed().is_some());
         st.news.show(ctx, real, true, director.caption.is_some());
         return;
     }
@@ -798,6 +801,7 @@ fn interface(
     crate::load_view::load_window(ctx, &mut st.load);
     zoo_window(ctx, snap, link, st, tools, preview);
     crate::help::help_window(ctx, &mut st.show_help, &mut st.help_topic, &st.params);
+    crate::away::card(ctx, snap, link, &mut st.away, &mut st.reports, cam, director, rec.elapsed().is_some());
     crate::reports::reports_window(ctx, &mut st.reports, snap.world_uid, now);
     st.news.show(ctx, real, false, director.active && director.caption.is_some());
 }
@@ -1235,7 +1239,7 @@ fn fmt_time(t: f64) -> String {
 
 /// A slider's label: the setting's name, said so that which way is faster can't be misread
 /// (`wear_recovery` up means slower healing), with the unit of a duration.
-fn param_label(info: &ParamInfo) -> String {
+pub(crate) fn param_label(info: &ParamInfo) -> String {
     let name = match info.name {
         "wear_recovery" => "wear heal time",
         "earth_recovery" => "earth heal time",

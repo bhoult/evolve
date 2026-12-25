@@ -6,7 +6,7 @@ use crate::body::PartShape;
 use crate::genome::Traits;
 use crate::params::SimParams;
 use crate::sim::{LifeStats, ObstacleShape, Perf, Sim, SpeciesInfo};
-use crate::stats::{Sample, Stats};
+use crate::stats::{Records, Sample, Stats};
 use crate::terrain::Terrain;
 
 #[derive(Clone, Debug)]
@@ -198,6 +198,8 @@ pub struct Snapshot {
     pub stats: Stats,
     pub history: Arc<Vec<Sample>>,
     pub species: Vec<SpeciesInfo>,
+    /// The most any creature of this world has reached.
+    pub records: Records,
     pub perf: Perf,
     pub brain_backend: String,
     /// The going energy price of brains (1 is the `brain_energy_cost` param as set).
@@ -416,6 +418,7 @@ impl Sim {
             stats: self.stats.clone(),
             history,
             species: self.species.clone(),
+            records: self.records,
             perf: self.perf,
             brain_backend: self.brain_backend.clone(),
             brain_price: self.brain_price,

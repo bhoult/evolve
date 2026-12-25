@@ -532,6 +532,11 @@ impl Genome {
         body_distance((&self.torso, &self.spine, &self.limbs, &self.traits), (&other.torso, &other.spine, &other.limbs, &other.traits))
     }
 
+    /// The same, from a shape.
+    pub fn distance_to(&self, shape: &Shape) -> f32 {
+        body_distance((&self.torso, &self.spine, &self.limbs, &self.traits), (&shape.torso, &shape.spine, &shape.limbs, &shape.traits))
+    }
+
     pub fn shape(&self) -> Shape {
         Shape {
             torso: self.torso.clone(),
@@ -595,7 +600,13 @@ impl Genome {
     }
 
     pub fn color(&self) -> [f32; 3] {
-        hsv_to_rgb(self.traits.hue, 0.65, 0.85)
+        self.traits.color()
+    }
+}
+
+impl Traits {
+    pub fn color(&self) -> [f32; 3] {
+        hsv_to_rgb(self.hue, 0.65, 0.85)
     }
 }
 

@@ -223,7 +223,12 @@ fn size(c: &CreatureView) -> f32 {
 }
 
 pub fn diet(c: &CreatureView) -> &'static str {
-    match c.diet {
+    eater(c.diet)
+}
+
+/// What one with this diet gene (0 plants, 1 meat) is called.
+pub fn eater(diet: f32) -> &'static str {
+    match diet {
         d if d < 0.3 => "plant-eater",
         d if d > 0.7 => "meat-eater",
         _ => "omnivore",

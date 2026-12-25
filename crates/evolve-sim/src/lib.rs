@@ -27,6 +27,7 @@ pub mod runner;
 pub mod save;
 pub mod sim;
 pub mod snapshot;
+pub mod species;
 pub mod stats;
 pub mod terrain;
 pub mod weather;
