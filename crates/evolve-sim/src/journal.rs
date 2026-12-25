@@ -62,7 +62,7 @@ pub(crate) fn tell(line: &str) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Settled {
     pub patches: u32,
-    /// Grid points in the changed patches, and how many patches were still sliding after.
+    /// Grid points in what changed or was still sliding, and how many patches still slid after.
     pub points: u64,
     pub sliding: u32,
     /// Pieces of the physics ground rebuilt, of how many wanted it.

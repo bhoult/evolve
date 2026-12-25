@@ -506,13 +506,14 @@ impl Sim {
         // Swapping in a new ground shape costs a full heightfield rebuild and drops the cached
         // contacts of everything touching the ground, so it's done twice a simulated second at
         // most; earth moves only centimeters in that time.
-        if (self.terrain.dirty.is_empty() && self.terrain.worn_tiles.is_empty()) || self.time - self.settled_at < 0.5 {
+        let t = &self.terrain;
+        if (t.dirty.is_empty() && t.sliding.is_empty() && t.worn_tiles.is_empty()) || self.time - self.settled_at < 0.5 {
             return;
         }
         self.settled_at = self.time;
         // Timed, for the journal (settling showed as pauses).
         let mut lap = Instant::now();
-        let area: usize = self.terrain.dirty.iter().map(|&(i0, i1, j0, j1)| (i1 + 1 - i0) * (j1 + 1 - j0)).sum();
+        let area: usize = t.dirty.iter().chain(&t.sliding).map(|&(i0, i1, j0, j1)| (i1 + 1 - i0) * (j1 + 1 - j0)).sum();
         // Steep loose earth slides first; what's still sliding goes on next time.
         let p = &self.params;
         self.terrain.slump(p.slump_angle, p.dig_depth, p.pile_height, 24);
@@ -520,11 +521,6 @@ impl Sim {
         let sliding = self.terrain.sliding.len() as u32;
         let patches = self.terrain.take_dirty();
         let worn = std::mem::take(&mut self.terrain.worn_tiles);
-        // Only where earth is still sliding goes on next time (carrying every patch over while
-        // any slid had them pile up into the hundreds).
-        for (i0, i1, j0, j1) in std::mem::take(&mut self.terrain.sliding) {
-            self.terrain.mark_reshaped(i0, i1, j0, j1);
-        }
         // The same ground in every physics world: the pieces of it that changed.
         let n = self.terrain.tiles();
         let mut tiles: Vec<(usize, usize)> = patches
@@ -554,24 +550,19 @@ impl Sim {
         self.notes.lap(part::PIECES, &mut lap);
         let (n, size) = ((self.terrain.res - 1) as f32, self.terrain.size);
         let at = |k: usize| (k as f32 / n - 0.5) * size;
-        let areas: Vec<(f32, f32, f32, f32)> =
-            patches.iter().map(|&(i0, i1, j0, j1)| (at(j0) - 1.0, at(j1) + 1.0, at(i0) - 1.0, at(i1) + 1.0)).collect();
-        // The changed areas on a map of 2 m squares, so checking a spot costs the same however
-        // many patches there are (with hundreds of creatures digging, testing every plant and
-        // body part against every patch was most of the work).
+        // The changed areas (and a meter around them) on a map of 2 m squares, so checking a spot
+        // costs the same however many patches there are: with hundreds of creatures digging,
+        // testing every plant, tree and body part against every patch was most of the work.
         const SQUARE: f32 = 2.0;
         let squares = (size / SQUARE).ceil() as usize + 1;
         let to_square = |v: f32| (((v + size * 0.5) / SQUARE).floor().max(0.0) as usize).min(squares - 1);
         let mut changed = vec![false; squares * squares];
-        for &(x0, x1, z0, z1) in &areas {
-            for i in to_square(z0)..=to_square(z1) {
-                changed[i * squares + to_square(x0)..=i * squares + to_square(x1)].fill(true);
+        for &(i0, i1, j0, j1) in &patches {
+            for i in to_square(at(i0) - 1.0)..=to_square(at(i1) + 1.0) {
+                changed[i * squares + to_square(at(j0) - 1.0)..=i * squares + to_square(at(j1) + 1.0)].fill(true);
             }
         }
-        let inside = |pos: Vec3| {
-            changed[to_square(pos.z) * squares + to_square(pos.x)]
-                && areas.iter().any(|&(x0, x1, z0, z1)| pos.x >= x0 && pos.x <= x1 && pos.z >= z0 && pos.z <= z1)
-        };
+        let inside = |pos: Vec3| changed[to_square(pos.z) * squares + to_square(pos.x)];
         for k in 0..self.plants.len() {
             let pos = self.plants[k].pos;
             if inside(pos) {
@@ -583,9 +574,7 @@ impl Sim {
                 f.pos.y = self.terrain.height_at(f.pos.x, f.pos.z);
             }
         }
-        for &area in &areas {
-            self.reseat_trees(Some(area));
-        }
+        self.reseat_trees(inside);
         // Loose stones resting on changed ground wake, to fall or roll (what the ground rose over
         // is set back on top by `unbury`, right after).
         for o in self.obstacles.iter().filter(|o| o.dynamic) {

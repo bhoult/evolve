@@ -1085,7 +1085,7 @@ impl Sim {
             let p = self.plants[i].pos;
             self.plants[i].pos.y = self.ground_under(p.x, p.z, PLANT_FOOTPRINT);
         }
-        self.reseat_trees(None);
+        self.reseat_trees(|_| true);
         let terrain = &self.terrain;
         for o in &self.obstacles {
             if let Some(b) = self.shards[o.shard].world.bodies.get_mut(o.body) {

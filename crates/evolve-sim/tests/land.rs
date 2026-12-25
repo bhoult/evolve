@@ -1,6 +1,7 @@
 //! Rain running off into streams and filling lakes, wearing channels, and feet wearing paths.
 
 use evolve_sim::hydro;
+use evolve_sim::rng::Rng;
 use evolve_sim::terrain::Terrain;
 use evolve_sim::{Command, Sim, SimParams};
 
@@ -429,6 +430,91 @@ fn dug_holes_and_heaps_slump_to_slopes_that_can_be_climbed() {
     for i in 0..n {
         assert_eq!(t.heights[i * n + step_at] - t.heights[i * n + step_at - 1], 4.0, "the world's own step stands");
     }
+}
+
+/// Many holes and heaps, and one too wide to settle in one go: every loose slope comes to hold,
+/// no earth is lost, whatever moved is marked for the physics ground to follow, and it comes out
+/// the same every time.
+#[test]
+fn slopes_settle_wherever_the_ground_was_torn_up() {
+    let p = SimParams { world_size: 200.0, terrain_resolution: 2049, ..SimParams::default() };
+    let start = {
+        let mut t = Terrain::generate(&p, 1);
+        t.ensure_layers();
+        // Level but for a cliff the world made, which stands (down a hillside, loose earth goes
+        // on sliding for hours).
+        for k in 0..t.res * t.res {
+            let h = if k % t.res > 1700 { 14.0 } else { 10.0 };
+            (t.heights[k], t.ground[k], t.eroded[k]) = (h, h, 0.0);
+        }
+        t.take_dirty();
+        let mut rng = Rng::new(9);
+        t.lift(-20.0, 10.0, 55.0, false, |_, _| 2.0);
+        for k in 0..300 {
+            let (x, z) = (rng.range(-90.0, 90.0), rng.range(-90.0, 90.0));
+            let deep = rng.range(0.3, 0.9) * if k % 2 == 0 { 1.0 } else { -1.0 };
+            t.lift(x, z, 1.2, false, |_, _| deep);
+        }
+        t
+    };
+    // Settled and taken note of again and again, as the world does it.
+    let settle = || {
+        let (mut t, mut marked) = (start.clone(), vec![false; start.res * start.res]);
+        let goes = (1..1000).find(|_| {
+            let rests = t.slump(p.slump_angle, p.dig_depth, p.pile_height, 24);
+            for (i0, i1, j0, j1) in t.take_dirty() {
+                (i0..=i1).for_each(|i| marked[i * start.res + j0..=i * start.res + j1].fill(true));
+            }
+            rests
+        });
+        (t, marked, goes.expect("the earth should come to rest"))
+    };
+    let (t, marked, goes) = settle();
+    assert!(goes > 1, "too small a slide to have to wait for the next go");
+    let (n, lim) = (t.res, p.slump_angle.to_radians().tan() * t.cell());
+    for k in 0..n * n {
+        for k2 in [(k % n + 1 < n).then(|| k + 1), (k / n + 1 < n).then(|| k + n)].into_iter().flatten() {
+            let (hi, lo) = if t.heights[k] > t.heights[k2] { (k, k2) } else { (k2, k) };
+            let loose = t.disturbance(hi).max(0.0) + (-t.disturbance(lo)).max(0.0);
+            let room = (t.disturbance(hi) + p.dig_depth).min(p.pile_height - t.disturbance(lo));
+            let fall = ((t.heights[hi] - t.heights[lo] - lim) * 0.5).min(loose).min(room);
+            assert!(fall < 3e-4, "{fall} m of earth still to slide at {:?}", t.point(k));
+        }
+    }
+    let sum = |t: &Terrain| t.heights.iter().map(|&h| h as f64).sum::<f64>();
+    let moved: f64 = t.heights.iter().zip(start.heights.iter()).map(|(a, b)| (a - b).abs() as f64).sum();
+    assert!(moved > 1000.0 && (sum(&t) - sum(&start)).abs() < 1e-4 * moved, "earth is conserved");
+    assert!((0..n * n).all(|k| marked[k] || t.heights[k] == start.heights[k]), "moved ground nobody was told of");
+    assert!(settle().0.heights == t.heights, "the same every time");
+}
+
+/// Healing and wear change a big terrain without a word to the settling: what they leave too steep
+/// is found all the same, as every block gets looked over in turn.
+#[test]
+fn slopes_nobody_marked_settle_in_their_turn() {
+    let p = SimParams { world_size: 100.0, terrain_resolution: 1025, ..SimParams::default() };
+    let mut t = Terrain::generate(&p, 1);
+    t.ensure_layers();
+    for k in 0..t.res * t.res {
+        (t.heights[k], t.ground[k], t.eroded[k]) = (10.0, 10.0, 0.0);
+    }
+    let n = t.res;
+    // A block of earth with upright sides near each corner, and one across the middle.
+    for (i, j) in [(8, 8), (8, n - 24), (n - 24, 8), (n - 24, n - 24), (n / 2, n / 2)] {
+        (0..256).for_each(|k| t.heights[(i + k / 16) * n + j + k % 16] = 11.0);
+    }
+    t.take_dirty();
+    let lim = p.slump_angle.to_radians().tan() * t.cell();
+    let steep = |t: &Terrain| {
+        let over = |a: usize, b: usize| (t.heights[a] - t.heights[b]).abs() > lim + 1e-3;
+        (0..n * n).filter(|&k| (k % n + 1 < n && over(k, k + 1)) || (k / n + 1 < n && over(k, k + n))).count()
+    };
+    assert!(steep(&t) > 100);
+    for _ in 0..60 {
+        t.slump(p.slump_angle, p.dig_depth, p.pile_height, 24);
+        t.take_dirty();
+    }
+    assert_eq!(steep(&t), 0, "slopes left standing");
 }
 
 /// Dug ground weathers back toward the land as it was made: halfway in `earth_recovery`, and in
