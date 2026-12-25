@@ -430,13 +430,25 @@ fn take_screenshot(commands: &mut Commands) {
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("evolve-{}.png", unix_time()));
     let said = format!("Picture saved in {}: {}", dir.display(), path.file_name().unwrap_or_default().to_string_lossy());
-    commands
-        .spawn(Screenshot::primary_window())
-        .observe(save_to_disk(path))
-        // Said once it's taken, so as not to be in it.
-        .observe(move |_: On<ScreenshotCaptured>, time: Res<Time<Real>>, mut st: ResMut<UiState>| {
-            st.news.tell(said.clone(), time.elapsed_secs_f64());
-        });
+    save_picture(commands, path, said, 5);
+}
+
+/// Takes the picture and says so, once it's taken, so as not to be in it. If the window had
+/// nothing to show just then (see `recording::drawn`), again, up to `tries` times.
+fn save_picture(commands: &mut Commands, path: PathBuf, said: String, tries: u32) {
+    let mut save = save_to_disk(path.clone());
+    commands.spawn(Screenshot::primary_window()).observe(
+        move |cap: On<ScreenshotCaptured>, mut commands: Commands, time: Res<Time<Real>>, mut st: ResMut<UiState>| {
+            if cap.image.data.as_ref().is_some_and(|d| crate::recording::drawn(d)) {
+                st.news.tell(said.clone(), time.elapsed_secs_f64());
+                save(cap);
+            } else if tries > 1 {
+                save_picture(&mut commands, path.clone(), said.clone(), tries - 1);
+            } else {
+                st.news.tell("No picture: the window had nothing to show", time.elapsed_secs_f64());
+            }
+        },
+    );
 }
 
 /// Saves the world to `path`, unless the last save is still being written.

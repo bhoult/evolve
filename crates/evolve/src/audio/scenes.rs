@@ -52,7 +52,10 @@ impl Stage {
         let (events, rx) = mpsc::sync_channel(256);
         app.insert_resource(Sound { levels: levels.clone(), events, status: Arc::new(Mutex::new(Ok("none".into()))) });
         app.insert_resource(SoundSettings { volume: 1.0, ..default() });
-        app.init_resource::<Time>();
+        // (Its first update only starts the clock.)
+        let mut time = Time::<Real>::default();
+        time.update_with_duration(Duration::ZERO);
+        app.insert_resource(time);
         app.init_resource::<Snap>();
         app.init_resource::<Tape>();
         app.init_resource::<Messages<PlaySound>>();
@@ -110,18 +113,23 @@ impl Stage {
 
     /// Plays one frame, seen from `eye`.
     fn frame(&mut self, eye: Vec3, look: Vec3) {
-        self.app.resource_mut::<Time>().advance_by(Duration::from_secs_f32(FRAME));
+        self.long_frame(eye, look, FRAME);
+    }
+
+    /// Plays one frame of `pace` seconds.
+    fn long_frame(&mut self, eye: Vec3, look: Vec3, pace: f32) {
+        self.app.resource_mut::<Time<Real>>().update_with_duration(Duration::from_secs_f32(pace));
         self.app.resource_mut::<Snap>().0 = self.snap.clone();
         *self.app.get_mut::<GlobalTransform>(self.eye).unwrap() = Transform::from_translation(eye).looking_at(look, Vec3::Y).into();
         self.app.run_system(self.feed).unwrap();
         self.app.resource_mut::<Messages<PlaySound>>().update();
         self.app.resource_mut::<Messages<LightningStrike>>().update();
         let from = self.out.len();
-        self.out.resize(from + RATE / 60 * 2, 0.0);
+        self.out.resize(from + (pace * RATE as f32).round() as usize * 2, 0.0);
         self.synth.render(&mut self.out[from..], 2);
         let g = self.synth.limiting();
-        self.limited = (self.limited.0.min(g), self.limited.1 + if g < 0.89 { FRAME } else { 0.0 });
-        self.t += FRAME;
+        self.limited = (self.limited.0.min(g), self.limited.1 + if g < 0.89 { pace } else { 0.0 });
+        self.t += pace;
     }
 
     fn play(&mut self, sfx: Sfx, at: Vec3, gain: f32, floor: f32) {
@@ -353,7 +361,7 @@ fn render_voices() {
             let mut synth = Synth::new(RATE as f32, levels, mpsc::sync_channel(1).1);
             synth.settle();
             let voice = if (3..6).contains(&k) { voice.map(|g| (g + 0.12 * (rand(&mut rng) - 0.5)).clamp(0.0, 1.0)) } else { voice };
-            let e = SoundEvent { sfx: Sfx::Call, gain: 1.0, pan: 0.0, dist: 6.0, under: false, pitch, voice, size: if k == 6 { 2.0 } else { 1.0 } };
+            let e = SoundEvent { sfx: Sfx::Call, gain: 1.0, pan: 0.0, dist: 6.0, under: false, pitch, voice, size: if k == 6 { 2.0 } else { 1.0 }, wait: 0.0 };
             (0..n * 7 + k).for_each(|_| synth.start(&SoundEvent { gain: 0.0, ..e }));
             synth.start(&e);
             let from = out.len();
@@ -413,4 +421,28 @@ fn a_recording_has_sound_though_the_app_is_muted_and_has_no_device() {
     assert_eq!(after.len() + before.len(), 2 * 2 * RATE);
     assert!(loudest(&after) > 0.2, "a meteor: {}", loudest(&after));
     assert_eq!(loudest(&s.out), 0.0, "the speakers are muted");
+}
+
+#[test]
+fn a_window_drawn_once_a_second_is_no_drum() {
+    let mut s = Stage::empty();
+    let at = s.ground(0.0, 0.0);
+    let (eye, look) = orbit(at, 14.0, 0.0);
+    s.weather(0.0, 0.0, 0.0, 1.0);
+    s.long_frame(eye, look, 1.0);
+    s.long_frame(eye, look, 1.0);
+    let from = s.out.len();
+    // Twelve bodies land in every second, and the app hears of them together.
+    for _ in 0..6 {
+        for k in 0..12 {
+            s.happens(HighlightKind::Impact, k, at, 0.8);
+        }
+        s.long_frame(eye, look, 1.0);
+    }
+    // How loud each tenth of a second is: before, one in ten had everything.
+    let power: Vec<f32> = s.out[from..].chunks(RATE / 10 * 2).map(|c| c.iter().map(|x| x * x).sum()).collect();
+    let all: f32 = power.iter().sum();
+    let beat = (0..10).map(|k| power.iter().skip(k).step_by(10).sum::<f32>() / all).fold(0.0, f32::max);
+    println!("the loudest tenth of the second has {:.0}% of the sound", beat * 100.0);
+    assert!(beat < 0.35, "a beat once a second: {beat}");
 }

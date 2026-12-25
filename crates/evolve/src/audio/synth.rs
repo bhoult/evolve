@@ -109,6 +109,9 @@ pub struct SoundEvent {
     /// hard an impact is (1: a creature landing from the sky, a tenth: a footfall). Unused by the
     /// rest.
     pub size: f32,
+    /// How long until it's to be heard, seconds: a window drawn once a second hears of a whole
+    /// second's sounds at once.
+    pub wait: f32,
 }
 
 /// How a creature calls, worked out from its voice genes. Nothing here jumps as they change, so
@@ -188,7 +191,12 @@ pub fn call_length(voice: [f32; 4]) -> f32 {
 const WIND_TRIM: f32 = 0.294;
 const RAIN_TRIM: f32 = 0.410;
 const SURF_TRIM: f32 = 1.172;
-const STREAM_TRIM: f32 = 1.338;
+const STREAM_TRIM: f32 = 2.12;
+/// How the wind's loudness, and the leaves', goes with its strength: well short of in proportion.
+/// A gale is as loud as it was made; a fair day's breeze, some 4 dB louder than in proportion, is
+/// what there is to hear between two thuds.
+const WIND_CURVE: f32 = 0.86;
+const LEAF_CURVE: f32 = 0.7;
 
 /// The air: how loud everything that goes on all the time is, 0..1.
 #[derive(Default, Clone, Copy, Debug)]
@@ -258,7 +266,15 @@ fn settle(x: f32) -> f32 {
     if x.abs() < SILENT { 0.0 } else { x }
 }
 
-struct Noise(u32);
+/// How strong noise is made at a device's sample rate. Its power is spread up to half of that, so
+/// at 96 kHz as much noise puts half as much into what can be heard, and against the chimes and
+/// calls, which have no such trouble, wind, rain and thuds would be 3 dB down.
+fn noise_level(rate: f32) -> f32 {
+    (rate / 48_000.0).sqrt()
+}
+
+/// Dice, and noise to be heard, whose strength comes second (see `noise_level`).
+struct Noise(u32, f32);
 
 impl Noise {
     #[inline(always)]
@@ -267,6 +283,11 @@ impl Noise {
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
         self.0 as i32 as f32 * (1.0 / 2_147_483_648.0)
+    }
+
+    #[inline(always)]
+    fn hiss(&mut self) -> f32 {
+        self.next() * self.1
     }
 
     fn unit(&mut self) -> f32 {
@@ -278,25 +299,28 @@ impl Noise {
     }
 }
 
-/// Noise by the block, eight at a time: the ambience needs a lot of it, all the time.
-struct Hiss([u32; 8]);
+/// Noise by the block, eight at a time: the ambience needs a lot of it, all the time. How strong
+/// it is comes second (see `noise_level`).
+struct Hiss([u32; 8], f32);
 
 impl Hiss {
-    fn new(seed: u32) -> Self {
+    fn new(seed: u32, level: f32) -> Self {
         // Each of the eight starts far from the others in the one long sequence they all follow.
         // Started a few steps apart they'd echo each other, and the noise would ring with notes.
-        Self(std::array::from_fn(|k| {
+        let seeds = std::array::from_fn(|k| {
             let mut h = seed.wrapping_add((k as u32 + 1).wrapping_mul(0x9e37_79b9));
             h = (h ^ (h >> 16)).wrapping_mul(0x85eb_ca6b);
             h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
             (h ^ (h >> 16)) | 1
-        }))
+        });
+        Self(seeds, level)
     }
 
     /// One block of noise for each of `N` listeners, side by side.
     #[inline(always)]
     fn block<const N: usize>(&mut self) -> [[f32; N]; BLOCK] {
         let mut out = [[0.0; N]; BLOCK];
+        let level = self.1 * (1.0 / 2_147_483_648.0);
         for eight in out.as_flattened_mut().chunks_mut(8) {
             for x in &mut self.0 {
                 *x ^= *x << 13;
@@ -304,7 +328,7 @@ impl Hiss {
                 *x ^= *x << 5;
             }
             for (o, x) in eight.iter_mut().zip(&self.0) {
-                *o = *x as i32 as f32 * (1.0 / 2_147_483_648.0);
+                *o = *x as i32 as f32 * level;
             }
         }
         out
@@ -604,7 +628,7 @@ struct Voice {
 impl Voice {
     fn new(e: &SoundEvent, seed: u32, rate: f32) -> Self {
         let ok = |x: f32, lo: f32, hi: f32, or: f32| if x.is_finite() { x.clamp(lo, hi) } else { or };
-        let mut n = Noise(seed | 1);
+        let mut n = Noise(seed | 1, noise_level(rate));
         let pan = ok(e.pan, -1.0, 1.0, 0.0);
         let dist = ok(e.dist, 0.0, 5000.0, 0.0);
         let a = (pan + 1.0) * 0.25 * PI;
@@ -796,7 +820,7 @@ impl Voice {
             let clap = sin1(turn(p, inc) + 0.25);
             let folds = (num / (den - twice * clap) - 1.0) * even;
             let folds = folds * (1.0 + hoarse.next() * sin1(turn(p2, half)) + split.next() * sin1(turn(p3, other)));
-            let breath = self.n.next() * air.next() * (0.65 + 0.35 * clap);
+            let breath = self.n.hiss() * air.next() * (0.65 + 0.35 * clap);
             let x = folds + breath;
             let (_, [r1, r2, r3, body]) = hollows.run([x, x, x, folds], &c);
             let e = amp.next();
@@ -836,7 +860,7 @@ impl Voice {
                 let mut g = Ramp::to(&mut self.env[0], wet * 3.0);
                 let c = Tune::new(500.0 + 1500.0 * self.burst, 0.9, rate);
                 for (l, r) in l.iter_mut().zip(r.iter_mut()) {
-                    let s = self.filter[0].run(self.n.next(), &c).1 * g.next();
+                    let s = self.filter[0].run(self.n.hiss(), &c).1 * g.next();
                     *l += s;
                     *r += s;
                 }
@@ -864,9 +888,9 @@ impl Voice {
                 let (hi, lo) = (Tune::new(1300.0, 0.7, rate), Tune::new(260.0 + 300.0 * (-t * 14.0).exp(), 0.7, rate));
                 for (l, r) in l.iter_mut().zip(r.iter_mut()) {
                     let (g, f) = (g.next(), flesh.next());
-                    let body = self.filter[2].run(self.n.next(), &lo).0 * f;
-                    *l += self.filter[0].run(self.n.next(), &hi).1 * g + body;
-                    *r += self.filter[1].run(self.n.next(), &hi).1 * g + body;
+                    let body = self.filter[2].run(self.n.hiss(), &lo).0 * f;
+                    *l += self.filter[0].run(self.n.hiss(), &hi).1 * g + body;
+                    *r += self.filter[1].run(self.n.hiss(), &hi).1 * g + body;
                 }
                 let thud = (1.0 - (-t * 400.0).exp()) * (-t * 11.0).exp();
                 let f = (62.0 + 30.0 * (-t * 18.0).exp()) * (0.85 + 0.35 * self.seed);
@@ -900,7 +924,7 @@ impl Voice {
                 let (lo, hi) = (Tune::new(320.0 + 1500.0 * (-t * 9.0).exp(), 0.7, rate), Tune::new(2600.0, 0.6, rate));
                 for (l, r) in l.iter_mut().zip(r.iter_mut()) {
                     let (a, b) = (low.next(), high.next());
-                    let (x, y) = (self.n.next(), self.n.next());
+                    let (x, y) = (self.n.hiss(), self.n.hiss());
                     *l += self.filter[0].run(x, &lo).0 * a + self.filter[2].run(x, &hi).2 * b * 0.5;
                     *r += self.filter[1].run(y, &lo).0 * a + self.filter[3].run(y, &hi).2 * b * 0.5;
                 }
@@ -929,7 +953,7 @@ impl Voice {
                 let mut g = Ramp::to(&mut self.env[0], self.burst * 0.35);
                 let c = Tune::new(330.0 + 250.0 * self.seed, 2.5, rate);
                 for (l, r) in l.iter_mut().zip(r.iter_mut()) {
-                    let s = self.filter[0].run(self.n.next(), &c).1 * g.next();
+                    let s = self.filter[0].run(self.n.hiss(), &c).1 * g.next();
                     *l += s;
                     *r += s;
                 }
@@ -951,7 +975,7 @@ impl Voice {
                     let (hi, mid) = (Tune::new(2000.0, 0.7, rate), Tune::new(500.0 + 1300.0 * (-t * 5.0).exp(), 0.6, rate));
                     for (l, r) in l.iter_mut().zip(r.iter_mut()) {
                         let (c, e) = (crack.next(), tear.next());
-                        let (x, y) = (self.n.next(), self.n.next());
+                        let (x, y) = (self.n.hiss(), self.n.hiss());
                         *l += self.filter[2].run(x, &hi).2 * c + self.filter[4].run(x, &mid).1 * e;
                         *r += self.filter[3].run(y, &hi).2 * c + self.filter[5].run(y, &mid).1 * e;
                     }
@@ -969,7 +993,7 @@ impl Voice {
                     let c = Tune::new(cut * (0.75 + 0.6 * roll), 0.6, rate);
                     let f = &mut self.filter[side];
                     for x in out.iter_mut() {
-                        let (low, band, _) = f.run(self.n.next(), &c);
+                        let (low, band, _) = f.run(self.n.hiss(), &c);
                         *x += (low + 0.35 * band) * g.next();
                     }
                 }
@@ -1000,7 +1024,7 @@ impl Voice {
                 for i in 0..BLOCK {
                     let (g, air) = (g.next(), air.next());
                     for (side, out) in [&mut *l, &mut *r].into_iter().enumerate() {
-                        let x = choir[side][i] + self.n.next() * air;
+                        let x = choir[side][i] + self.n.hiss() * air;
                         let (low, a, _) = self.filter[side].run(x, &ah1);
                         let b = self.filter[2 + side].run(x, &ah2).1;
                         out[i] += (0.75 * low + 1.1 * a + 0.8 * b) * g;
@@ -1035,8 +1059,8 @@ impl Voice {
                 let c = Tune::new(1800.0 + 3500.0 * u, 0.8, rate);
                 for (l, r) in l.iter_mut().zip(r.iter_mut()) {
                     let g = g.next();
-                    *l += self.filter[0].run(self.n.next(), &c).1 * g;
-                    *r += self.filter[1].run(self.n.next(), &c).1 * g;
+                    *l += self.filter[0].run(self.n.hiss(), &c).1 * g;
+                    *r += self.filter[1].run(self.n.hiss(), &c).1 * g;
                 }
             }
             Sfx::Whoosh => {
@@ -1049,7 +1073,7 @@ impl Voice {
                     let flutter = 0.6 + 0.7 * self.drift[side].next(&mut self.n, dt, 0.015, 0.05);
                     let mut g = Ramp::to(&mut self.env[side], come * flutter * 2.0);
                     for x in out.iter_mut() {
-                        let w = self.n.next();
+                        let w = self.n.hiss();
                         *x += (self.filter[side].run(w, &roar).1 + 2.2 * self.filter[2 + side].run(w, &deep).0) * g.next();
                     }
                 }
@@ -1067,7 +1091,7 @@ impl Voice {
                     let c = Tune::new(150.0 + (700.0 + 1200.0 * sharp) * (-t * 1.7).exp(), 0.6, rate);
                     let mut crack = crack;
                     for x in out.iter_mut() {
-                        let w = self.n.next();
+                        let w = self.n.hiss();
                         let (low, band, _) = self.filter[side].run(w, &c);
                         *x += self.filter[2 + side].run(w, &hi).2 * crack.next() + (low + 0.7 * band) * g.next();
                     }
@@ -1103,7 +1127,7 @@ impl Voice {
                     let mut g = Ramp::to(&mut self.env[side], env * shudder * own * 7.0);
                     let mut crack = crack;
                     for x in out.iter_mut() {
-                        let w = self.n.next();
+                        let w = self.n.hiss();
                         let (low, band, _) = self.filter[side].run(w, &c);
                         *x += (low + 0.25 * band) * g.next() + self.filter[2 + side].run(w, &hi).1 * crack.next();
                     }
@@ -1119,7 +1143,7 @@ impl Voice {
                 let mut slap = Ramp::to(&mut self.env[0], (-t * 48.0).exp() * 1.4);
                 let c = Tune::new(620.0, 0.8, rate);
                 for (l, r) in l.iter_mut().zip(r.iter_mut()) {
-                    let s = self.filter[0].run(self.n.next(), &c).1 * slap.next();
+                    let s = self.filter[0].run(self.n.hiss(), &c).1 * slap.next();
                     *l += s;
                     *r += s;
                 }
@@ -1152,7 +1176,7 @@ impl Voice {
                 let mut thud = Ramp::to(&mut self.env[1], hard * (1.0 - (-t * 400.0).exp()) * (-t * (17.0 + 9.0 * self.seed)).exp() * 5.0);
                 let (hi, lo) = (Tune::new((420.0 + 260.0 * hard) * p, 0.7, rate), Tune::new((135.0 + 120.0 * (-t * 25.0).exp()) * p, 0.9, rate));
                 for (l, r) in l.iter_mut().zip(r.iter_mut()) {
-                    let w = self.n.next();
+                    let w = self.n.hiss();
                     let s = self.filter[0].run(w, &hi).1 * slap.next() + self.filter[1].run(w, &lo).1 * thud.next();
                     *l += s;
                     *r += s;
@@ -1264,10 +1288,10 @@ struct Ambience {
 }
 
 impl Ambience {
-    fn new() -> Self {
+    fn new(rate: f32) -> Self {
         Self {
-            hiss: Hiss::new(0x1234_5678),
-            pace: Noise(0x0bad_5eed),
+            hiss: Hiss::new(0x1234_5678, noise_level(rate)),
+            pace: Noise(0x0bad_5eed, 1.0),
             gust: Drift::default(),
             squall: [Drift::default(); 2],
             leaf_gust: [0.0; 2],
@@ -1310,8 +1334,7 @@ impl Ambience {
             let leaf_gust = &mut self.leaf_gust[side];
             *leaf_gust += (gust - *leaf_gust) * (dt / if gust > *leaf_gust { 0.25 } else { 0.9 }).min(1.0);
             let blow = wind * (0.5 + 0.9 * gust) * (1.0 - 0.3 * night);
-            // (Little more than in proportion, or a fair day's breeze would be no sound at all.)
-            let air = wind.powf(1.15) * (0.35 + 1.3 * gust * gust) * WIND_TRIM * (1.0 - 0.25 * night);
+            let air = wind.powf(WIND_CURVE) * (0.35 + 1.3 * gust * gust) * WIND_TRIM * (1.0 - 0.25 * night);
             // The hollow note in it slides about with the gusts, differently on each side.
             let tune = self.tune[side].next(&mut self.pace, dt, 1.2, 3.5);
             let flutter = self.flutter[side].next(&mut self.pace, dt, 0.03, 0.14);
@@ -1319,7 +1342,7 @@ impl Ambience {
             tunes[2 + side] = Tune::new((260.0 - 50.0 * night) * 2f32.powf(0.9 * blow + 1.0 * tune), 3.5, rate);
             loud[side] = air * 1.8;
             loud[2 + side] = air * (0.3 + 1.2 * tune) * (0.8 + 0.4 * night);
-            leaf[side] = leaves * wind * (0.1 + 1.6 * *leaf_gust * *leaf_gust) * (0.35 + 0.9 * flutter) * (1.0 - 0.5 * night) * 0.1 * WIND_TRIM;
+            leaf[side] = leaves * wind.powf(LEAF_CURVE) * (0.1 + 1.6 * *leaf_gust * *leaf_gust) * (0.35 + 0.9 * flutter) * (1.0 - 0.5 * night) * 0.1 * WIND_TRIM;
         }
         let c = FourTune::new(tunes);
         let mut g = FourRamp::to(&mut self.wind_env[0], loud);
@@ -1781,6 +1804,9 @@ const MAX_VOICES: usize = 24;
 const MAX_CALLS: usize = 8;
 /// Room for stolen voices still fading out.
 const MAX_FADING: usize = 8;
+/// Most sounds told of ahead of their time, and how far ahead, seconds.
+const MAX_LATER: usize = 128;
+const MAX_WAIT: f32 = 3.0;
 
 pub struct Synth {
     rate: f32,
@@ -1788,6 +1814,8 @@ pub struct Synth {
     levels: Arc<Levels>,
     events: Receiver<SoundEvent>,
     voices: Vec<Voice>,
+    /// Sounds whose time is still to come (see `SoundEvent::wait`).
+    later: Vec<SoundEvent>,
     /// Smoothed copies of the levels (master first), so nothing jumps when they change.
     smooth: [f32; 10],
     ambience: Ambience,
@@ -1806,12 +1834,13 @@ impl Synth {
     pub fn new(rate: f32, levels: Arc<Levels>, events: Receiver<SoundEvent>) -> Self {
         Self {
             rate,
-            seeds: Noise(0x2468_ace1),
+            seeds: Noise(0x2468_ace1, 1.0),
             levels,
             events,
             voices: Vec::with_capacity(MAX_VOICES + MAX_FADING),
+            later: Vec::with_capacity(MAX_LATER),
             smooth: [0.0; 10],
-            ambience: Ambience::new(),
+            ambience: Ambience::new(rate),
             reverb: Reverb::new(rate),
             sub: [Lp::default(); 2],
             limiter: Limiter::new(),
@@ -1832,12 +1861,28 @@ impl Synth {
         if rate != self.rate {
             self.rate = rate;
             self.reverb.set_rate(rate);
+            self.ambience.hiss.1 = noise_level(rate);
         }
+    }
+
+    /// Forgets the sounds nobody has heard yet: their moment has passed while there was no device.
+    pub fn forget_waiting(&mut self) {
+        while self.events.try_recv().is_ok() {}
+        self.later.clear();
     }
 
     /// Takes the levels as they are now, rather than gliding to them.
     pub fn settle(&mut self) {
         self.smooth = self.levels.all();
+    }
+
+    /// Takes in a sound, to start when it's due.
+    pub fn hear(&mut self, e: SoundEvent) {
+        if e.wait > 0.0 && self.later.len() < MAX_LATER {
+            self.later.push(SoundEvent { wait: e.wait.min(MAX_WAIT), ..e });
+        } else {
+            self.start(&e);
+        }
     }
 
     /// Starts a sound, in the place of the quietest if there are too many, unless it's quieter.
@@ -1868,10 +1913,20 @@ impl Synth {
 
     /// Works out the next block into `out`.
     fn block(&mut self) {
-        while let Ok(e) = self.events.try_recv() {
-            self.start(&e);
-        }
         let rate = self.rate;
+        let mut k = 0;
+        while k < self.later.len() {
+            self.later[k].wait -= BLOCK as f32 / rate;
+            if self.later[k].wait <= 0.0 {
+                let e = self.later.swap_remove(k);
+                self.start(&e);
+            } else {
+                k += 1;
+            }
+        }
+        while let Ok(e) = self.events.try_recv() {
+            self.hear(e);
+        }
         let target = self.levels.all();
         let before = self.smooth[0];
         // The volume answers at once; the world around takes its time, or every cut of the
@@ -1977,7 +2032,7 @@ mod tests {
     ];
 
     fn event(sfx: Sfx) -> SoundEvent {
-        SoundEvent { sfx, gain: 1.0, pan: 0.0, dist: 0.0, under: false, pitch: 1.0, voice: [0.5; 4], size: 1.0 }
+        SoundEvent { sfx, gain: 1.0, pan: 0.0, dist: 0.0, under: false, pitch: 1.0, voice: [0.5; 4], size: 1.0, wait: 0.0 }
     }
 
     /// A synth at these levels (master, wind, rain, surf, stream), and what sends it sounds.
@@ -2022,8 +2077,8 @@ mod tests {
     fn nonsense_in_does_not_break_the_sound() {
         let (mut s, tx) = synth(48_000.0, [f32::NAN, 1.0, f32::INFINITY, 0.5, f32::NAN]);
         for sfx in ALL {
-            tx.send(SoundEvent { sfx, gain: f32::NAN, pan: f32::INFINITY, dist: f32::NAN, under: false, pitch: 0.0, voice: [f32::NAN; 4], size: f32::NAN }).unwrap();
-            tx.send(SoundEvent { sfx, gain: 1.0, pan: -9.0, dist: 1e9, under: true, pitch: 1e9, voice: [7.0, -3.0, 9.0, 1.0], size: 1e9 }).unwrap();
+            tx.send(SoundEvent { sfx, gain: f32::NAN, pan: f32::INFINITY, dist: f32::NAN, under: false, pitch: 0.0, voice: [f32::NAN; 4], size: f32::NAN, wait: f32::NAN }).unwrap();
+            tx.send(SoundEvent { sfx, gain: 1.0, pan: -9.0, dist: 1e9, under: true, pitch: 1e9, voice: [7.0, -3.0, 9.0, 1.0], size: 1e9, wait: 1e9 }).unwrap();
         }
         peak(&play(&mut s, 1.0));
         store(&s.levels.master, 1.0);
@@ -2166,6 +2221,68 @@ mod tests {
     }
 
     #[test]
+    fn noise_is_as_loud_at_any_sample_rate() {
+        let rms = |x: &[f32]| (x.iter().map(|x| (x * x) as f64).sum::<f64>() / x.len() as f64).sqrt();
+        let at = |rate: f32| {
+            let bed = |levels| {
+                let mut s = synth(rate, levels).0;
+                play(&mut s, 2.0);
+                rms(&play(&mut s, 30.0))
+            };
+            let thud = |k: u32| {
+                let (mut s, _tx) = synth(rate, [1.0, 0.0, 0.0, 0.0, 0.0]);
+                for _ in 0..k {
+                    s.seeds.next();
+                }
+                play(&mut s, 0.5);
+                s.hear(event(Sfx::Impact));
+                rms(&play(&mut s, 0.4)).powi(2)
+            };
+            let thuds = ((0..12).map(thud).sum::<f64>() / 12.0).sqrt();
+            [bed([1.0, 0.0, 1.0, 0.0, 0.0]), bed([1.0, 0.0, 0.0, 0.0, 1.0]), thuds]
+        };
+        // (Not the wind, which has the same noise as the rain: no two runs of its gusts are alike.)
+        let names = ["rain", "stream", "thuds"];
+        let usual = at(48_000.0);
+        for rate in [44_100.0, 96_000.0, 192_000.0] {
+            for (k, (x, y)) in at(rate).into_iter().zip(usual).enumerate() {
+                let off = 20.0 * (x / y).log10();
+                println!("{} at {rate} Hz: {off:+.1} dB", names[k]);
+                assert!(off.abs() < 1.5, "{} at {rate} Hz: {off:+.1} dB", names[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sound_told_of_ahead_waits_for_its_time() {
+        let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0, 0.0]);
+        play(&mut s, 0.5);
+        for k in 0..4 {
+            tx.send(SoundEvent { wait: 0.25 * k as f32, ..event(Sfx::Bite) }).unwrap();
+        }
+        // The voices begun by the end of each eighth of a second.
+        let begun: Vec<usize> = (0..8).map(|_| { play(&mut s, 0.125); s.voices.len() + s.later.len() }).collect();
+        assert!(s.later.is_empty() && begun[0] == 4, "{begun:?}");
+        let (mut s, tx) = synth(48_000.0, [1.0, 0.0, 0.0, 0.0, 0.0]);
+        tx.send(SoundEvent { wait: 0.5, ..event(Sfx::Bite) }).unwrap();
+        assert_eq!(peak(&play(&mut s, 0.45)), 0.0, "it's early");
+        assert!(peak(&play(&mut s, 0.2)) > 0.05, "it never came");
+        // However many are told of, there's never more than there was room for.
+        let room = s.later.capacity();
+        for k in 0..250 {
+            tx.send(SoundEvent { wait: 2.0 + 0.001 * k as f32, ..event(Sfx::Impact) }).unwrap();
+        }
+        play(&mut s, 0.01);
+        assert_eq!((s.later.len(), s.later.capacity()), (MAX_LATER, room));
+        // The device is lost, and comes back.
+        tx.send(event(Sfx::Explosion)).unwrap();
+        s.voices.clear();
+        s.forget_waiting();
+        play(&mut s, 3.0);
+        assert!(s.voices.is_empty() && s.later.is_empty(), "sounds from before");
+    }
+
+    #[test]
     fn one_speaker_hears_every_note_through() {
         // The loudest moment of each tenth of a second, both sides added together: a note dies
         // away without ever dipping and coming back, as it would if its two sides cancelled.
@@ -2186,7 +2303,7 @@ mod tests {
     fn the_ambience_noise_has_no_notes_in_it() {
         // Noise is like nothing earlier in itself, nor like the other side; if its eight parts
         // echoed each other it would be, a few samples back.
-        let mut h = Hiss::new(0x1234_5678);
+        let mut h = Hiss::new(0x1234_5678, 1.0);
         let all: Vec<[f32; 2]> = (0..1000).flat_map(|_| h.block::<2>()).collect();
         let power: f32 = all.iter().map(|x| x[0] * x[0]).sum();
         for lag in 0..200 {
@@ -2289,7 +2406,7 @@ mod tests {
     fn the_mix_is_balanced() {
         // (what, target LUFS, measured LUFS)
         let mut all = Vec::new();
-        for (k, (name, target)) in [("wind", -22.0), ("rain", -27.0), ("surf", -24.0), ("stream", -30.0)].into_iter().enumerate() {
+        for (k, (name, target)) in [("wind", -22.0), ("rain", -27.0), ("surf", -24.0), ("stream", -26.0)].into_iter().enumerate() {
             let mut lv = [1.0, 0.0, 0.0, 0.0, 0.0];
             lv[k + 1] = 1.0;
             let mut s = synth(48_000.0, lv).0;

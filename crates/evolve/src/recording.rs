@@ -6,7 +6,11 @@
 //! Frames are paced by the wall clock to a steady 30 per second, so the video plays back in real
 //! time however the frame rate wanders: a slow frame is shown for longer, and frames that come
 //! faster than that are skipped. If encoding falls behind, frames are dropped rather than
-//! stalling the app. A window resized mid-recording starts a new file (`-2`, `-3`, ...).
+//! stalling the app, and the user is told. A window resized mid-recording starts a new file
+//! (`-2`, `-3`, ...) once it has settled.
+//!
+//! A forgotten recording mustn't cost the world its saves: it ends by itself before the disk is
+//! full.
 
 use std::io::Write;
 use std::os::unix::net::UnixListener;
@@ -31,6 +35,19 @@ const FPS: u32 = 30;
 const QUEUE: usize = 8;
 /// How long quitting waits for the last file to be finished.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// So many pictures left out in a second, of 30, are a stutter to be seen, and after so many such
+/// seconds the user is told. (Fewer are no news: the start is always busy, and after a wait without
+/// pictures, as a big world loads, the encoder has all of it to fill in at once.)
+const STUTTER: u64 = 5;
+const STUTTERS: u32 = 10;
+/// A resized window has settled once its size has been the same for this long: dragging its edge
+/// goes through dozens.
+const SETTLED: Duration = Duration::from_millis(500);
+/// Room to leave on the disk the worlds are saved on (a big one takes several GB, time and
+/// again), and on any other; and how often to look.
+const KEEP_FREE: u64 = 20_000_000_000;
+const KEEP_FREE_ELSEWHERE: u64 = 1_000_000_000;
+const LOOK_EVERY: Duration = Duration::from_secs(10);
 
 pub struct RecordingPlugin;
 
@@ -50,7 +67,7 @@ impl Plugin for RecordingPlugin {
 pub struct Recorder {
     session: Option<Session>,
     /// Files being finished after a stop.
-    finishing: Vec<JoinHandle<Result<Vec<PathBuf>, String>>>,
+    finishing: Vec<JoinHandle<Result<Ended, String>>>,
     /// Set by the button or the key: start if stopped, stop if recording.
     pub toggle: bool,
     /// Where the next recording goes, instead of a new name in the videos folder (`--record`).
@@ -62,10 +79,67 @@ pub struct Recorder {
 struct Session {
     started: Instant,
     tx: SyncSender<Frame>,
-    worker: JoinHandle<Result<Vec<PathBuf>, String>>,
-    dropped: Arc<AtomicU64>,
+    worker: JoinHandle<Result<Ended, String>>,
+    tally: Arc<Tally>,
+    /// Whether the encoder keeps up.
+    stutter: Stutter,
     /// The last video frame slot (1/30 s) a capture was asked for: faster frames aren't needed.
     slot: Option<u64>,
+}
+
+/// The pictures a recording had to do without.
+#[derive(Default)]
+struct Tally {
+    /// Pictures there was no room for in the queue, and ones with nothing on them.
+    dropped: AtomicU64,
+    empty: AtomicU64,
+}
+
+/// Whether pictures are being left out steadily. (How far the encoder is behind doesn't show it:
+/// a few wait at most, and the time of the lost ones is quickly filled in with the one before.)
+#[derive(Default)]
+struct Stutter {
+    /// When to look next, and how many had been left out at the last look.
+    next: Duration,
+    dropped: u64,
+    /// One more for every second with a stutter, one less for every one without.
+    seconds: u32,
+    told: bool,
+}
+
+impl Stutter {
+    /// Whether to tell the user, `now`, that the encoder can't keep up, `dropped` having been left
+    /// out so far: once, until it has kept up for as long.
+    fn is_news(&mut self, dropped: u64, now: Duration) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + Duration::from_secs(1);
+        let lost = dropped - self.dropped;
+        self.dropped = dropped;
+        self.seconds = if lost >= STUTTER { (self.seconds + 1).min(STUTTERS) } else { self.seconds.saturating_sub(1) };
+        let news = self.seconds == STUTTERS && !self.told;
+        self.told = news || self.told && self.seconds > 0;
+        news
+    }
+}
+
+/// What became of a recording: its files, and why it ended if nobody stopped it.
+struct Ended {
+    files: Vec<PathBuf>,
+    because: Option<String>,
+}
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let names = self.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
+        match (&self.because, self.files.is_empty()) {
+            (None, false) => write!(f, "Recording saved: {names}"),
+            (None, true) => write!(f, "Recording stopped before any frame was captured"),
+            (Some(why), false) => write!(f, "Recording stopped: {why}. Saved: {names}"),
+            (Some(why), true) => write!(f, "Not recording: {why}"),
+        }
+    }
 }
 
 impl Recorder {
@@ -95,15 +169,16 @@ impl Recorder {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let started = Instant::now();
         let sound = tape.start(started);
+        let tally = Arc::new(Tally::default());
         let worker = std::thread::Builder::new()
             .name("evolve-recording".into())
             .spawn({
                 let path = path.clone();
-                move || encode(rx, sound, path)
+                move || encode(rx, sound, path, &evolve_sim::save::default_dir())
             });
         match worker {
             Ok(worker) => {
-                self.session = Some(Session { started, tx, worker, dropped: Arc::default(), slot: None });
+                self.session = Some(Session { started, tx, worker, tally, stutter: Stutter::default(), slot: None });
                 self.tell(format!("Recording to {}", path.display()));
             }
             Err(e) => self.tell(format!("Couldn't start recording: {e}")),
@@ -113,22 +188,31 @@ impl Recorder {
     /// Stops recording; the file is finished in the background.
     fn stop(&mut self) {
         if let Some(s) = self.session.take() {
-            let dropped = s.dropped.load(Ordering::Relaxed);
+            let (dropped, empty) = (s.tally.dropped.load(Ordering::Relaxed), s.tally.empty.load(Ordering::Relaxed));
             if dropped > 0 {
                 eprintln!("evolve: recording dropped {dropped} frames the encoder couldn't keep up with");
+            }
+            if empty > 0 {
+                eprintln!("evolve: recording left out {empty} pictures with nothing on them (the window wasn't ready)");
             }
             drop(s.tx);
             self.finishing.push(s.worker);
         }
     }
 
-    fn report(&mut self, result: std::thread::Result<Result<Vec<PathBuf>, String>>) {
+    /// Says so if the encoder can't keep up: nothing else shows it until the video is watched.
+    fn watch_the_encoder(&mut self) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.stutter.is_news(s.tally.dropped.load(Ordering::Relaxed), s.started.elapsed()) {
+            self.tell("Recording can't keep up, so the video will stutter: a smaller window, or a less busy PC, helps".into());
+        }
+    }
+
+    fn report(&mut self, result: std::thread::Result<Result<Ended, String>>) {
         match result {
-            Ok(Ok(files)) if !files.is_empty() => {
-                let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-                self.tell(format!("Recording saved: {}", names.join(", ")));
-            }
-            Ok(Ok(_)) => self.tell("Recording stopped before any frame was captured".into()),
+            Ok(Ok(ended)) => self.tell(ended.to_string()),
             Ok(Err(e)) => self.tell(format!("Recording failed: {e}")),
             Err(_) => self.tell("Recording failed: the encoder thread panicked".into()),
         }
@@ -147,7 +231,7 @@ impl Drop for Recorder {
             }
             if worker.is_finished() {
                 match worker.join() {
-                    Ok(Ok(files)) => files.iter().for_each(|f| eprintln!("evolve: recording saved: {}", f.display())),
+                    Ok(Ok(ended)) => eprintln!("evolve: {ended}"),
                     Ok(Err(e)) => eprintln!("evolve: recording failed: {e}"),
                     Err(_) => eprintln!("evolve: recording failed: the encoder thread panicked"),
                 }
@@ -160,7 +244,7 @@ impl Drop for Recorder {
 
 fn record_at_launch(args: Res<crate::Args>, mut rec: ResMut<Recorder>) {
     // Find out now (it takes a moment) whether the GPU encoder works, not when recording starts.
-    let _ = std::thread::Builder::new().name("evolve-nvenc-probe".into()).spawn(nvenc_works);
+    let _ = std::thread::Builder::new().name("evolve-nvenc-probe".into()).spawn(|| (nvenc_works(), layout()));
     if let Some(p) = &args.record {
         rec.next_path = Some(p.clone());
         rec.toggle = true;
@@ -190,6 +274,7 @@ fn control(mut rec: ResMut<Recorder>, mut tape: ResMut<Tape>) {
         let result = s.worker.join();
         rec.report(result);
     }
+    rec.watch_the_encoder();
     let mut i = 0;
     while i < rec.finishing.len() {
         if rec.finishing[i].is_finished() {
@@ -199,6 +284,12 @@ fn control(mut rec: ResMut<Recorder>, mut tape: ResMut<Tape>) {
             i += 1;
         }
     }
+}
+
+/// Whether a picture of the window has anything on it. What's drawn is opaque, so one that's all
+/// zeros is of a frame that wasn't drawn: the window wasn't ready in time (see `guard.rs`).
+pub fn drawn(picture: &[u8]) -> bool {
+    picture.iter().any(|b| *b != 0)
 }
 
 /// Asks for this frame's image of the window (once per video frame). It arrives a frame or two
@@ -225,7 +316,7 @@ fn capture(
         return;
     }
     s.slot = Some(slot);
-    let (tx, dropped) = (s.tx.clone(), s.dropped.clone());
+    let (tx, tally) = (s.tx.clone(), s.tally.clone());
     commands.spawn(Screenshot::primary_window()).observe(move |mut cap: On<ScreenshotCaptured>| {
         let image = &mut cap.event_mut().image;
         let (width, height) = (image.width(), image.height());
@@ -235,8 +326,11 @@ fn capture(
         let Some(data) = image.data.take() else {
             return;
         };
-        if tx.try_send(Frame { at, width, height, pixels, data }).is_err() {
-            dropped.fetch_add(1, Ordering::Relaxed);
+        if !drawn(&data) {
+            // (The one before stands until the next.)
+            tally.empty.fetch_add(1, Ordering::Relaxed);
+        } else if tx.try_send(Frame { at, width, height, pixels, data }).is_err() {
+            tally.dropped.fetch_add(1, Ordering::Relaxed);
         }
     });
 }
@@ -288,10 +382,11 @@ impl Pixels {
         }
     }
 
-    fn ffmpeg_name(self) -> &'static str {
+    /// Where red and blue are in each four bytes.
+    fn red_and_blue(self) -> (usize, usize) {
         match self {
-            Self::Bgra => "bgra",
-            Self::Rgba => "rgba",
+            Self::Bgra => (2, 0),
+            Self::Rgba => (0, 2),
         }
     }
 }
@@ -305,6 +400,41 @@ struct Frame {
     data: Vec<u8>,
 }
 
+impl Frame {
+    /// The video's size: even, as its colours are stored at half of it. (An odd row or column is
+    /// left out.)
+    fn size(&self) -> (u32, u32) {
+        (self.width & !1, self.height & !1)
+    }
+
+    /// Writes the picture to `out` as videos have it: how light every pixel is, then the colour
+    /// of every two by two ("nv12"), the way players take high-definition video to be (BT.709).
+    /// ffmpeg could do that, but what costs most is handing it the pictures, and this way they're
+    /// less than half as big: on a busy PC that's the difference between keeping up with a whole
+    /// 4K screen and not.
+    fn convert(&self, out: &mut Vec<u8>) {
+        let (w, h) = (self.width as usize & !1, self.height as usize & !1);
+        out.resize(w * h * 3 / 2, 0);
+        let (light, colour) = out.split_at_mut(w * h);
+        let (r, b) = self.pixels.red_and_blue();
+        let row = self.width as usize * 4;
+        for ((two, light), colour) in self.data.chunks_exact(row * 2).zip(light.chunks_exact_mut(w * 2)).zip(colour.chunks_exact_mut(w)) {
+            let (top, bottom) = two.split_at(row);
+            for (from, to) in [top, bottom].into_iter().zip(light.chunks_exact_mut(w)) {
+                for (p, y) in from.chunks_exact(4).zip(to) {
+                    *y = ((11_966 * p[r] as i32 + 40_254 * p[1] as i32 + 4_064 * p[b] as i32 + (16 << 16) + (1 << 15)) >> 16) as u8;
+                }
+            }
+            for ((t, u), c) in top.chunks_exact(8).zip(bottom.chunks_exact(8)).zip(colour.chunks_exact_mut(2)) {
+                let sum = |k: usize| t[k] as i32 + t[4 + k] as i32 + u[k] as i32 + u[4 + k] as i32;
+                let (red, green, blue) = (sum(r), sum(1), sum(b));
+                c[0] = ((-6_596 * red - 22_189 * green + 28_784 * blue + (128 << 18) + (1 << 17)) >> 18) as u8;
+                c[1] = ((28_784 * red - 26_145 * green - 2_639 * blue + (128 << 18) + (1 << 17)) >> 18) as u8;
+            }
+        }
+    }
+}
+
 /// The time slot of the video (1/30 s) that `at` falls in.
 fn slot(at: Duration) -> u64 {
     (at.as_secs_f64() * FPS as f64) as u64
@@ -315,43 +445,86 @@ fn slot_start(slot: u64) -> Duration {
 }
 
 /// The encoder thread: writes frames to ffmpeg at a steady rate, and the sound that goes with
-/// them, until the channel closes. Returns the files written.
-fn encode(rx: Receiver<Frame>, sound: Soundtrack, path: PathBuf) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
+/// them, until the channel closes or the disk is nearly full. `saves` is where the worlds go.
+fn encode(rx: Receiver<Frame>, sound: Soundtrack, path: PathBuf, saves: &Path) -> Result<Ended, String> {
+    let (mut files, mut because) = (Vec::new(), None);
     let mut sound = Some(sound);
     let mut out: Option<Ffmpeg> = None;
-    let mut last: Option<Vec<u8>> = None;
+    // The last picture, as the video has it: written again wherever one is missing.
+    let mut last = Vec::new();
+    // What the window's size has changed to, and when.
+    let mut resized: Option<((u32, u32), Duration)> = None;
+    let mut look_again = Duration::ZERO;
     for frame in rx {
         // Frames come once a slot, but anywhere within it: timed from the first one's own moment
         // rather than its slot's start, half of them would land a slot early.
         let slot = slot(frame.at);
-        let fits = out
-            .as_ref()
-            .is_some_and(|o| (o.width, o.height, o.pixels) == (frame.width, frame.height, frame.pixels));
-        if !fits {
+        if frame.at >= look_again {
+            look_again = frame.at + LOOK_EVERY;
+            because = no_room(&path, saves);
+            if because.is_some() {
+                break;
+            }
+        }
+        // A gap: hold the previous picture until this one's time.
+        if let Some(o) = &mut out {
+            while o.end() < slot {
+                o.write(&last)?;
+            }
+        }
+        let size = frame.size();
+        if size.0 == 0 || size.1 == 0 {
+            continue;
+        }
+        if out.as_ref().is_none_or(|o| o.size != size) {
+            if out.is_some() {
+                let since = resized.filter(|r| r.0 == size).map_or(frame.at, |r| r.1);
+                resized = Some((size, since));
+                if frame.at.saturating_sub(since) < SETTLED {
+                    continue;
+                }
+            }
             if let Some(o) = out.take() {
                 files.push(o.finish(&mut sound)?);
             }
             let part = if files.is_empty() { path.clone() } else { numbered(&path, files.len() + 1) };
-            out = Some(Ffmpeg::start(part, frame.width, frame.height, frame.pixels, slot, &mut sound)?);
-            last = None;
+            out = Some(Ffmpeg::start(part, size, slot, &mut sound)?);
         }
+        resized = None;
         let o = out.as_mut().expect("just started");
-        // A gap: hold the previous picture until this one's time.
-        if let Some(prev) = &last {
-            while o.end() < slot {
-                o.write(prev)?;
-            }
-        }
+        frame.convert(&mut last);
         if o.end() <= slot {
-            o.write(&frame.data)?;
+            o.write(&last)?;
         }
-        last = Some(frame.data);
     }
     if let Some(o) = out.take() {
         files.push(o.finish(&mut sound)?);
     }
-    Ok(files)
+    Ok(Ended { files, because })
+}
+
+/// Why the disk `video` is on has no room for more of it, if it hasn't.
+fn no_room(video: &Path, saves: &Path) -> Option<String> {
+    let dir = video.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // (If there's no telling, it's ffmpeg that finds out.)
+    let df = Command::new("df").args(["-B1", "--output=avail,source", "--"]).args([dir, saves]).stderr(Stdio::null()).output().ok()?;
+    let (free, with_saves) = free_space(&String::from_utf8_lossy(&df.stdout))?;
+    let gb = free as f64 / 1e9;
+    if with_saves && free < KEEP_FREE {
+        Some(format!("only {gb:.0} GB is left on the disk, which the worlds' saves need"))
+    } else if free < KEEP_FREE_ELSEWHERE {
+        Some(format!("the disk is full ({gb:.1} GB left)"))
+    } else {
+        None
+    }
+}
+
+/// From what `df` says of the video's folder and the saves': the bytes free on the video's disk,
+/// and whether the saves are on it too (if there are none yet, they will be).
+fn free_space(df: &str) -> Option<(u64, bool)> {
+    let mut disks = df.lines().skip(1).filter_map(|l| l.trim().split_once(char::is_whitespace));
+    let (free, disk) = disks.next()?;
+    Some((free.parse().ok()?, disks.next().is_none_or(|(_, d)| d.trim() == disk.trim())))
 }
 
 /// `name-2.mp4` for `name.mp4`.
@@ -366,9 +539,7 @@ struct Ffmpeg {
     stdin: Option<ChildStdin>,
     path: PathBuf,
     log: PathBuf,
-    width: u32,
-    height: u32,
-    pixels: Pixels,
+    size: (u32, u32),
     /// The first frame's slot: the video's time zero.
     began: u64,
     written: u64,
@@ -410,6 +581,11 @@ impl SoundPipe {
             }
             sound.seek(slot_start(began));
             loop {
+                // Once the app has no more to tell there's nothing to write, and so no failing to
+                // write either.
+                if gone.load(Ordering::Relaxed) {
+                    return sound;
+                }
                 let last = last.load(Ordering::Relaxed);
                 let end = (last != u64::MAX).then(|| slot_start(last));
                 if let Some(end) = end {
@@ -451,8 +627,33 @@ fn nvenc_works() -> bool {
     })
 }
 
+/// How the file is put together: with an index every second along the way, so that it plays
+/// however its making ends (no room, a power cut), where one index at the end would be lost with
+/// all that came before it. Finishing turns it into an ordinary file, for the programs that only
+/// know those. An ffmpeg too old for that leaves the pieces, which players take as well.
+fn layout() -> &'static [&'static str] {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    let known = *KNOWN.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-h", "muxer=mp4"])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("hybrid_fragmented"))
+    });
+    // (Either way the picture and the sound start at zero, not a few frames in.)
+    if known {
+        &["-movflags", "+hybrid_fragmented", "-use_editlist", "1", "-frag_duration", "1000000", "-flush_packets", "1"]
+    } else {
+        &["-movflags", "+frag_keyframe+delay_moov+default_base_moof", "-frag_duration", "1000000", "-flush_packets", "1"]
+    }
+}
+
+/// Marks the colours for what they are (see `Frame::convert`). Unmarked, some players take them
+/// for the old television's, and reds come out orange.
+const COLOURS: &str = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
 impl Ffmpeg {
-    fn start(path: PathBuf, width: u32, height: u32, pixels: Pixels, began: u64, sound: &mut Option<Soundtrack>) -> Result<Self, String> {
+    fn start(path: PathBuf, (width, height): (u32, u32), began: u64, sound: &mut Option<Soundtrack>) -> Result<Self, String> {
         let codec: &[&str] = if nvenc_works() {
             &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
         } else {
@@ -471,7 +672,7 @@ impl Ffmpeg {
         let mut ffmpeg = Command::new("ffmpeg");
         ffmpeg
             .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(["-f", "rawvideo", "-pix_fmt", pixels.ffmpeg_name(), "-video_size", &size, "-framerate", &rate])
+            .args(["-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", &size, "-framerate", &rate])
             .args(["-i", "-"]);
         if let Some(s) = &sound {
             ffmpeg
@@ -487,10 +688,9 @@ impl Ffmpeg {
                 .args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
         }
         let child = ffmpeg
-            // yuv420p needs even sizes.
-            .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
+            .args(["-vf", COLOURS])
             .args(codec)
-            .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+            .args(layout())
             .arg(&path)
             // Ctrl-C in the app's terminal is for the app, which then ends the file properly.
             .process_group(0)
@@ -513,7 +713,7 @@ impl Ffmpeg {
             }
         };
         let stdin = child.stdin.take();
-        Ok(Self { child, stdin, path, log, width, height, pixels, began, written: 0, sound })
+        Ok(Self { child, stdin, path, log, size: (width, height), began, written: 0, sound })
     }
 
     /// The first slot not yet filled.
@@ -560,6 +760,38 @@ mod tests {
     use super::*;
     use crate::audio::{explosion_note, still_air_note};
 
+    /// Saves on another disk than the test's videos, which then need little room.
+    const ELSEWHERE: &str = "/proc";
+
+    /// Does `work`, or fails if that takes over a minute: then its ffmpeg is killed too, so that
+    /// nothing is left waiting for it.
+    fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || tx.send(work()));
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(done) => done,
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(thread.join().unwrap_err()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = Command::new("pkill").args(["-KILL", "-x", "-P", &std::process::id().to_string(), "ffmpeg"]).status();
+                panic!("still at it after a minute");
+            }
+        }
+    }
+
+    fn no_ffmpeg() -> bool {
+        let none = Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).status().is_err();
+        if none {
+            println!("ffmpeg isn't installed: nothing to test");
+        }
+        none
+    }
+
+    /// Records `frames` with `sound`.
+    fn record(frames: Receiver<Frame>, sound: Soundtrack, name: &str) -> Ended {
+        let path = std::env::temp_dir().join(format!("evolve-test-{name}-{}.mp4", std::process::id()));
+        in_time(move || encode(frames, sound, path, ELSEWHERE.as_ref())).unwrap()
+    }
+
     /// What ffmpeg makes of `file` with these arguments, on its standard output.
     fn ffmpeg(file: &Path, args: &[&str]) -> Vec<u8> {
         let out = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(file).args(args).arg("-").output().unwrap();
@@ -569,8 +801,7 @@ mod tests {
 
     #[test]
     fn a_video_has_its_sound_in_step_with_its_picture() {
-        if Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).status().is_err() {
-            println!("ffmpeg isn't installed: nothing to test");
+        if no_ffmpeg() {
             return;
         }
         let (width, height) = (320u32, 240u32);
@@ -580,24 +811,25 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1000);
         let secs = Duration::from_secs_f64;
         // The app at 60 frames a second, beginning part way into a slot. Every second one is
-        // captured; a flash and a bang come in the 100th; and the window grows at the 190th.
-        for k in 0..260 {
+        // captured; a flash and a bang come in the 100th; and from the 190th to the 210th the
+        // window's edge is dragged, through a new size every time.
+        for k in 0..260u32 {
             let at = 0.02 + k as f64 / 60.0;
             still_air_note(&tape, t0 + secs(at));
             if k == 100 {
                 explosion_note(&tape, t0 + secs(at));
             }
             if k % 2 == 0 {
-                let height = if k < 190 { height } else { height * 2 };
+                let height = height + 12 * k.clamp(190, 210) - 12 * 190;
                 let light = if (100..110).contains(&k) { 255 } else { 0 };
                 tx.send(Frame { at: secs(at), width, height, pixels: Pixels::Rgba, data: vec![light; (width * height * 4) as usize] }).unwrap();
             }
         }
         drop(tx);
         tape.stop();
-        let path = std::env::temp_dir().join(format!("evolve-test-{}.mp4", std::process::id()));
-        let files = encode(rx, sound, path).unwrap();
-        assert_eq!(files.len(), 2);
+        let ended = record(rx, sound, "sync");
+        let files = ended.files;
+        assert_eq!(files.len(), 2, "one for each size it stayed at: {files:?}, {:?}", ended.because);
         let mut long = Vec::new();
         for f in &files {
             let small = ffmpeg(f, &["-map", "0:v", "-vf", "scale=1:1", "-pix_fmt", "gray", "-f", "rawvideo"]);
@@ -618,5 +850,199 @@ mod tests {
         assert!((bang - flash).abs() < 0.04, "a flash at {flash} s, its bang at {bang} s");
         assert_eq!(long[1].1, None);
         assert!((long[0].0 + long[1].0 - 130.0 / 30.0).abs() < 0.01, "a frame lost or shown twice");
+    }
+
+    #[test]
+    fn colours_come_back_as_they_were() {
+        if no_ffmpeg() {
+            return;
+        }
+        // The Stop button's red, grass, sea and sun, side by side.
+        let colours = [[190u8, 30, 30], [90, 140, 70], [40, 80, 200], [230, 200, 40]];
+        // (Odd sizes, whose last row and column are left out.)
+        let (width, height) = (401u32, 241u32);
+        let data: Vec<u8> = (0..width * height)
+            .flat_map(|k| {
+                let [r, g, b] = colours[(k % width / 100).min(3) as usize];
+                [b, g, r, 255]
+            })
+            .collect();
+        let mut tape = Tape::default();
+        let sound = tape.start(Instant::now());
+        tape.stop();
+        let (tx, rx) = mpsc::sync_channel(100);
+        for k in 0..15 {
+            tx.send(Frame { at: slot_start(k) + Duration::from_millis(5), width, height, pixels: Pixels::Bgra, data: data.clone() }).unwrap();
+        }
+        drop(tx);
+        let file = record(rx, sound, "colours").files.remove(0);
+        // As a player shows them that goes by what the file says, and one that takes it for granted.
+        for matrix in ["auto", "bt709"] {
+            let shown = ffmpeg(&file, &["-frames:v", "1", "-vf", &format!("scale=in_color_matrix={matrix},format=rgb24"), "-f", "rawvideo"]);
+            for (k, c) in colours.iter().enumerate() {
+                let at = (120 * 400 + k * 100 + 50) * 3;
+                let off = (0..3).map(|i| shown[at + i].abs_diff(c[i])).max().unwrap();
+                assert!(off <= 5, "{c:?} is shown as {:?} (matrix: {matrix})", &shown[at..at + 3]);
+            }
+        }
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// A recorder in the middle of a recording, by the clock, of a world whose sound hasn't begun
+    /// (it's still loading), with its file.
+    fn recording(tape: &mut Tape, name: &str) -> (Recorder, PathBuf) {
+        let path = std::env::temp_dir().join(format!("evolve-test-{name}-{}.mp4", std::process::id()));
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let started = Instant::now();
+        let (sound, to) = (tape.start(started), path.clone());
+        let worker = std::thread::spawn(move || encode(rx, sound, to, ELSEWHERE.as_ref()));
+        let picture = |at| Frame { at, width: 640, height: 480, pixels: Pixels::Bgra, data: vec![90; 640 * 480 * 4] };
+        for _ in 0..45 {
+            let _ = tx.try_send(picture(started.elapsed()));
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let mut rec = Recorder::default();
+        rec.session = Some(Session { started, tx, worker, tally: Default::default(), stutter: Stutter::default(), slot: None });
+        (rec, path)
+    }
+
+    fn seconds_of(file: &Path) -> f32 {
+        ffmpeg(file, &["-map", "0:v", "-vf", "scale=1:1", "-pix_fmt", "gray", "-f", "rawvideo"]).len() as f32 / FPS as f32
+    }
+
+    #[test]
+    fn stopping_and_quitting_before_there_is_any_sound_end_the_file() {
+        if no_ffmpeg() {
+            return;
+        }
+        nvenc_works();
+        for quit in [false, true] {
+            let (took, long) = in_time(move || {
+                let mut tape = Tape::default();
+                let (mut rec, path) = recording(&mut tape, if quit { "quit" } else { "stop" });
+                let t = Instant::now();
+                if !quit {
+                    rec.stop();
+                    tape.stop();
+                    while !rec.finishing[0].is_finished() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                // (Quitting, the app still holds the tape.)
+                drop(rec);
+                let took = t.elapsed();
+                let long = seconds_of(&path);
+                let _ = std::fs::remove_file(path);
+                (took, long)
+            });
+            println!("quit: {quit}: {took:?} to finish {long} s");
+            assert!(took < EXIT_WAIT, "quit: {quit}: {took:?}");
+            assert!((1.2..2.0).contains(&long), "quit: {quit}: {long} s of video");
+        }
+    }
+
+    #[test]
+    fn a_killed_ffmpeg_ends_the_recording() {
+        if no_ffmpeg() {
+            return;
+        }
+        // There's a folder where the file should go: ffmpeg quits as it starts.
+        let path = std::env::temp_dir().join(format!("evolve-test-taken-{}.mp4", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let to = path.clone();
+        let said = in_time(move || {
+            let mut tape = Tape::default();
+            let sound = tape.start(Instant::now());
+            let (tx, rx) = mpsc::sync_channel(QUEUE);
+            let worker = std::thread::spawn(move || encode(rx, sound, to, ELSEWHERE.as_ref()));
+            let mut k = 0;
+            while !worker.is_finished() {
+                let _ = tx.try_send(Frame { at: slot_start(k), width: 640, height: 480, pixels: Pixels::Rgba, data: vec![90; 640 * 480 * 4] });
+                k += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            worker.join().unwrap().err()
+        });
+        let _ = std::fs::remove_dir(path);
+        assert!(said.as_ref().is_some_and(|s| s.contains("ffmpeg")), "{said:?}");
+    }
+
+    #[test]
+    fn a_dead_ffmpeg_after_the_last_sound_is_noticed() {
+        let mut tape = Tape::default();
+        let mut sound = Some(tape.start(Instant::now()));
+        tape.stop();
+        let path = std::env::temp_dir().join(format!("evolve-test-{}.sock", std::process::id()));
+        let pipe = SoundPipe::open(path.clone(), 0, &mut sound).unwrap();
+        let ffmpeg = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(ffmpeg);
+        let closing = std::thread::spawn(move || pipe.close().is_some());
+        let t = Instant::now();
+        while !closing.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(5), "it waits for a sound that never comes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(closing.join().unwrap(), "the sound is handed back");
+    }
+
+    #[test]
+    fn room_is_left_for_the_worlds() {
+        let same = "      Avail Filesystem\n87960930222 /dev/nvme0n1p2\n87960930222 /dev/nvme0n1p2\n";
+        assert_eq!(free_space(same), Some((87_960_930_222, true)));
+        let apart = "Avail Filesystem\n 5000000000 tmpfs\n87960930222 /dev/nvme0n1p2\n";
+        assert_eq!(free_space(apart), Some((5_000_000_000, false)));
+        assert_eq!(free_space("Avail Filesystem\n 7 /dev/sda1\n"), Some((7, true)), "no saves yet");
+        assert_eq!(free_space(""), None);
+        println!("here: {:?}", no_room(&std::env::temp_dir().join("x.mp4"), &std::env::temp_dir()));
+        let said = Ended { files: vec!["/v/a.mp4".into()], because: Some("no room".into()) }.to_string();
+        assert_eq!(said, "Recording stopped: no room. Saved: /v/a.mp4");
+    }
+
+    #[test]
+    fn a_picture_of_nothing_is_told_from_a_dark_one() {
+        assert!(!drawn(&[0; 400]));
+        assert!(drawn(&[0, 0, 0, 255].repeat(100)), "a black night is still a picture");
+    }
+
+    #[test]
+    fn an_encoder_that_cannot_keep_up_is_told_of_once() {
+        // How often the user is told in `secs` seconds, and what share of the pictures is lost, if
+        // the encoder does `new` pictures a second and `held` repeats of one, and none come in the
+        // first `wait` seconds after the first.
+        let told = |new: f64, held: f64, wait: u64, secs: u64| {
+            let (mut stutter, mut queue) = (Stutter::default(), std::collections::VecDeque::new());
+            // The encoder's next slot to fill, and when it's done with what it has taken.
+            let (mut end, mut done, mut dropped, mut told) = (0, 0.0, 0, 0);
+            for slot in (0..secs * 30).filter(|s| *s == 0 || *s >= wait * 30) {
+                let now = slot as f64 / 30.0;
+                while done <= now && let Some(s) = queue.pop_front() {
+                    done = f64::max(done, s as f64 / 30.0) + (s - end) as f64 / held + 1.0 / new;
+                    end = s + 1;
+                }
+                if queue.len() < QUEUE {
+                    queue.push_back(slot);
+                } else {
+                    dropped += 1;
+                }
+                told += stutter.is_news(dropped, Duration::from_secs_f64(now)) as u32;
+            }
+            println!("{new} new and {held} held a second, after {wait} s: {dropped} of {} lost, told {told} times", (secs - wait) * 30);
+            told
+        };
+        assert_eq!(told(37.0, 75.0, 0, 60), 0, "it keeps up");
+        assert_eq!(told(37.0, 75.0, 10, 60), 0, "it soon catches up with a world that took long to load");
+        // However fast it repeats pictures, new ones are lost.
+        assert_eq!(told(20.0, 75.0, 0, 60), 1);
+        assert_eq!(told(10.0, 300.0, 0, 60), 1);
+        assert_eq!(told(20.0, 20.0, 0, 60), 1);
+        // One bad patch and, once that's long over, another.
+        let mut stutter = Stutter::default();
+        let mut dropped = 0;
+        let news = (0..100).filter(|t| {
+            dropped += if (10..30).contains(t) || (60..80).contains(t) { 12 } else { 1 };
+            stutter.is_news(dropped, Duration::from_secs(*t))
+        });
+        assert_eq!(news.count(), 2);
     }
 }
