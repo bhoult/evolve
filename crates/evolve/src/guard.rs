@@ -221,7 +221,12 @@ fn watch_panics() {
 
 /// The most worlds saved on the way down that are kept: a big one is several GB, and an app
 /// started again and again by the system would fill the disk with them.
-const RESCUED: usize = 3;
+pub const RESCUED: usize = 3;
+
+/// Whether a save is one of those, by its name.
+pub fn is_rescued(path: &Path) -> bool {
+    path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s == "rescued" || s.strip_prefix("rescued-").is_some_and(|k| k.parse::<usize>().is_ok()))
+}
 
 /// Where the world goes when the app crashes: a name of its own, never an existing save's. None
 /// once there are `RESCUED` of them.

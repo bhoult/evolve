@@ -83,8 +83,9 @@ pub fn help_window(ctx: &egui::Context, open: &mut bool, topic: &mut Topic, p: &
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(160.0);
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(168.0);
+                    // Scrolls in a low window, which it would hold open past the screen's end.
+                    egui::ScrollArea::vertical().id_salt("help_topics").auto_shrink([false, false]).show(ui, |ui| {
                         for t in Topic::ALL {
                             // As wide as the list, so the whole row can be clicked.
                             let row = egui::Button::selectable(*topic == t, (t.title(), egui::Atom::grow())).min_size(egui::vec2(160.0, 0.0));
@@ -203,16 +204,16 @@ fn start(ui: &mut egui::Ui, p: &SimParams) {
 
 fn controls(ui: &mut egui::Ui) {
     sub(ui, "Camera");
-    bullet(ui, "Right-drag orbits, middle-drag pans, scroll zooms.");
-    bullet(ui, "WASD moves, Q and E turn.");
+    bullet(ui, "Right-drag orbits, middle-drag pans, scroll zooms on what the cursor points at.");
+    bullet(ui, "WASD or the arrow keys move, Q and E turn. Shift moves faster, and the farther out the camera is, the faster it goes. Home goes back to see the whole island.");
     bullet(ui, "F follows the selected creature (and opens its brain view). C turns on the director; any camera input takes over again.");
     sub(ui, "Tools (keys 1 to 8)");
-    bullet(ui, "1 Select: click a creature to inspect it, or hold and drag to carry it (scroll lifts it).");
-    bullet(ui, "2 Plant food, 3 drop meat, 4 place a rock, 5 place a boulder, 6 drop a creature, 7 remove things, 8 scatter stones. The powers are in the Powers menu.");
+    bullet(ui, "1 Select: click a creature to inspect it, or hold and drag to carry it, or a boulder (scroll lifts it).");
+    bullet(ui, "2 Plant food, 3 drop meat, 4 place a rock, 5 place a boulder, 6 drop a creature, 7 remove things, 8 scatter stones. The powers are in the Powers menu. A ring on the ground shows how far each reaches.");
     sub(ui, "Keys");
     bullet(ui, "Space twice pauses (once runs again: a single press only asks, as Space is easy to hit by mistake), . steps once, + and - change speed (a quarter of real time up to Max).");
-    bullet(ui, "F5 quick save, F9 quick load. Save / Load in the toolbar lists every saved world.");
-    bullet(ui, "F12 takes a screenshot; R or F10 starts or stops recording a video, in the director's view too.");
+    bullet(ui, "F5 quick save, F9 quick load (asks first; F9 again says yes). Save / Load in the toolbar lists every saved world.");
+    bullet(ui, "F12 saves a picture of the window, in the folder beside the saves; R or F10 starts or stops recording a video, in the director's view too.");
     bullet(ui, "M mutes (the volume slider is in the toolbar). H opens this help.");
     bullet(ui, "Delete removes the selected creature; Esc, or closing its inspector, lets it go.");
     sub(ui, "Toolbar");
@@ -223,7 +224,7 @@ fn controls(ui: &mut egui::Ui) {
     bullet(ui, "A button that opens a window stays lit while the window is open. Hover over any control to see what it does and its key.");
     sub(ui, "Panels");
     bullet(ui, "Left: every parameter, in groups that open with a click. One that's off its default has its name in brass (double-click the name to set it back), its group says how many are, and Only changed lists them all. Those marked ⟳ under World shape the terrain and apply on Regenerate terrain, which keeps all the life; New world starts over.");
-    bullet(ui, "Right: the world in numbers, the species, the leaders, and charts of its history. Bottom: the latest events.");
+    bullet(ui, "Right: the world in numbers, the species, the leaders, charts of its history, and the latest events, which also show at the bottom for a few seconds.");
     bullet(ui, "The clock at the end of the toolbar (at the top of the screen in the director's view) shows the day and the time of day, with the sun or the moon on its way across the sky.");
     sub(ui, "Powers");
     para(ui, "The Powers menu on the toolbar's second row holds the acts of god; pick one, then click where it should fall.");
@@ -966,7 +967,7 @@ fn worlds(ui: &mut egui::Ui, p: &SimParams) {
     bullet(ui, "Delete from the zoo takes the selected creature out; Compact keeps only the best few (10 unless you change it) and the pinned ones, after asking. What goes is moved to the zoo's trash folder.");
     bullet(ui, "Scores earned under older rules are marked * and go first when the zoo is full.");
     sub(ui, "Saves");
-    para(ui, "A save holds the whole world, physics included, so it resumes mid-stride. F5 and F9 quick save and load; Save / Load lists every saved world.");
+    para(ui, "A save holds the whole world, physics included, so it resumes mid-stride. F5 and F9 quick save and load; Save / Load lists every saved world. A big world takes gigabytes, and some seconds to write: it runs on meanwhile, and a line at the bottom says when it's done. Closing the window asks before a world that isn't saved is lost.");
     sub(ui, "Physics on many cores");
     para(
         ui,
