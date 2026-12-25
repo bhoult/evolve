@@ -489,6 +489,8 @@ impl Frames {
 /// Seconds between the lines that say how smooth the frames were (for the journal: a stutter that
 /// only shows on somebody's own desktop can't be timed elsewhere).
 const FRAMES_EVERY: f64 = 600.0;
+/// The first frames, slow for reasons of their own.
+const STARTING: u32 = 120;
 
 /// Whether a frame of `ms`, `waiting` of them for the window to take the last picture, is one of a
 /// window nobody sees: the desktop asks those for a picture once a second. (No event says so under
@@ -507,11 +509,13 @@ struct FrameLog {
     hidden_since: f64,
     epoch: u64,
     frames: Frames,
+    /// The slowest frame of the start, and the line on it.
+    start: (f32, String),
 }
 
 impl Default for FrameLog {
     fn default() -> Self {
-        Self { ended: None, slow: 0.0, held: None, hidden_since: 0.0, epoch: 0, frames: Frames::new(0.0) }
+        Self { ended: None, slow: 0.0, held: None, hidden_since: 0.0, epoch: 0, frames: Frames::new(0.0), start: default() }
     }
 }
 
@@ -568,7 +572,15 @@ fn log_slow_frames(
             log.frames.add(ms);
             // Low priority mode draws less often on purpose.
             let paced = snap.0.low_priority.as_ref().filter(|s| s.share < 1.0).map_or(0.0, |s| 1000.0 / (60.0 * s.share));
-            if ms > 100.0 + paced && frames.0 > 120 {
+            if frames.0 <= STARTING {
+                // (Told apart: shaders are compiled and the whole world is sent, once.)
+                if ms > log.start.0 {
+                    log.start = (ms, line().replacen("slow frame", "the slowest frame of the start,", 1));
+                }
+                if frames.0 == STARTING && log.start.0 > 100.0 {
+                    eprintln!("{}", log.start.1);
+                }
+            } else if ms > 100.0 + paced {
                 eprintln!("{}", line());
                 log.slow = now;
             }

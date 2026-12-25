@@ -812,13 +812,15 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
     blue, reaching the horizon. Crests break into whitecaps that are carried along and left behind
     as thinning lace. Waves break again on the way in to the beach, run up the sand and draw back,
     leaving froth and a wet shine (placed by the water's depth over the slope of its bed). Rain
-    makes rings on the water, and a low sun leaves a glittering path. Where land runs off the edge of the map, its cut side shows layers of earth.
+    makes rings on the water, and a low sun leaves a glittering path. Where land runs off the edge of the map, its cut side shows turf, soil with
+    roots and stones, and beds of rock (cut.rs).
   - *Splashes:* creatures moving through the sea leave spreading rings; hitting the water fast
     throws spray and white water, and parts bursting out drip (splash.rs).
   - *Land:* patchy meadows, layered rock, rippled and wet sand, and cloud shadows. Near the camera
     (out to 36 m) blades of grass stand on it, swaying in the wind; "Grass" under Graphics in the
     Settings window turns them off, and ray-traced lighting goes without. They're only for looks:
-    what creatures eat are the plants.
+    what creatures eat are the plants. Trees, bushes, stones, creatures and bodies each darken the
+    ground close under them (shade.rs), so they stand on it rather than float.
   - *Creatures:* rounded bodies, drawn within their physics shapes, with pale bellies and markings
     of their own: hunters are striped and grazers spotted, and relatives are marked alike (fainter
     when creatures are colored by a number). Their eyes look where they're going, blink, and droop
@@ -835,8 +837,8 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
     meters below where the physics has it.
   - *Weather:* rain that falls at every depth of the view, haze that hides the distance, and
     lightning that also flashes inside the clouds.
-  - *Light:* the sun and moon light the scene, with shadows that scale with the camera's distance,
-    and the sky fills them in from above.
+  - *Light:* the sun and moon light the scene, with shadows that scale with the camera's distance
+    and move on in small steps, and the sky fills them in from above.
 
   The weather and time of day come from the world, smoothed so they don't flicker at Max speed.
   `--time-of-day F` and `--weather clear|cloudy|rain|storm` override what's shown, for
@@ -849,7 +851,8 @@ from `/proc` and `nvidia-smi` while the app runs; the MCP tool `machine_load` gi
   their own find what changed in it, pack it and build the meshes, and the graphics card gets it
   a few MB a frame (upload.rs). Done in the frame, as until 2026-12-24, it was a jerk of 0.1 to
   0.2 s every second. The log (standard error) has a line on every frame over 100 ms with what took
-  the time, and one every 10 minutes on how smooth the frames were. A window nobody sees draws
+  the time, one on the slowest frame of the start, and one every 10 minutes on how smooth the frames
+  were. A window nobody sees draws
   about once a second, and says so there.
 - **CPU:** one world's physics stops getting faster at about 8 threads (rapier: 4.3 ms per step
   on 1 thread, 1.2 ms on 8, still 1.2 ms on 24). So the rest of the cores run **background worlds**
