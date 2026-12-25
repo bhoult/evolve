@@ -16,7 +16,7 @@
 //! below: soft, wide and faint from high up, dark and close from low down, so a creature's fades as
 //! it leaps.
 
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
@@ -30,6 +30,7 @@ use evolve_sim::terrain::Terrain;
 use crate::camera::MainCamera;
 use crate::env::{Env, EnvGpu, EnvSystems, GraphicsSettings, ShadowQuality};
 use crate::trees::tree_transform;
+use crate::upload::{self, Piece, Uploads};
 use crate::{Interp, Snap};
 
 pub struct ShadePlugin;
@@ -52,6 +53,9 @@ const TOO_HIGH: f32 = 130.0;
 /// Texels along a side of the far map at most, and the finest they get, m.
 const FAR_MOST: usize = 1024;
 const FAR_FINEST: f32 = 0.4;
+
+/// How much of the far map is sent in a frame, bytes (whole pieces of it, so a little over).
+const FAR_SHARE: usize = 1 << 20;
 
 /// The numbers before the maps in the buffer: three vectors (see `Env` in env.wgsl).
 const HEAD: usize = 48;
@@ -203,11 +207,12 @@ fn plant_balls(snap: &Snapshot, near: impl Fn(Vec3) -> bool, mut low: impl FnMut
     }
 }
 
-/// The far map, as sent: crowns, low things, and the crowns' shadows, a byte each.
+/// The far map: a texel is four bytes, crowns, low things and the crowns' shadows.
 struct Far {
     n: usize,
-    fine: f32,
-    texels: Vec<[u8; 4]>,
+    texels: Arc<Vec<u32>>,
+    /// What of it is new since the one before.
+    news: Vec<Piece>,
 }
 
 fn far_size(size: f32) -> (usize, f32) {
@@ -215,7 +220,8 @@ fn far_size(size: f32) -> (usize, f32) {
     (n, n as f32 / size)
 }
 
-fn draw_far(snap: &Snapshot, light: Vec3) -> Far {
+/// Draws the far map, and finds what's new in it since `was` (all of it, if that was another size).
+fn draw_far(snap: &Snapshot, light: Vec3, was: &[u32]) -> Far {
     let t = &snap.terrain;
     let (n, fine) = far_size(t.size);
     let low = Vec2::splat(-t.half());
@@ -241,8 +247,14 @@ fn draw_far(snap: &Snapshot, light: Vec3) -> Far {
     plant_balls(snap, |_| true, |b| {
         things.draw(&b);
     });
-    let texels = (0..n * n).map(|k| [crowns.dark(k), things.dark(k), shadows.dark(k), 0]).collect();
-    Far { n, fine, texels }
+    let texels: Vec<u32> = (0..n * n).map(|k| u32::from_ne_bytes([crowns.dark(k), things.dark(k), shadows.dark(k), 0])).collect();
+    let runs = if was.len() == texels.len() {
+        upload::changed_runs(n * n, upload::WRITE_COST / 4, |a, b| was[a..b] == texels[a..b], |k| was[k] != texels[k])
+    } else {
+        vec![(0, n * n)]
+    };
+    let news = upload::pieces(&runs, |k| texels[k]);
+    Far { n, texels: Arc::new(texels), news }
 }
 
 /// The shadow of a ball of leaves on the ground, by the light toward `light`: an ellipse, longer the
@@ -301,8 +313,12 @@ fn near_look(snap: &Snapshot, low: Vec2) -> u64 {
 #[derive(Resource)]
 struct Shade {
     epoch: Option<u64>,
-    /// The far map as last sent, what it was drawn from, and when.
-    far: Vec<[u8; 4]>,
+    /// The far map as last drawn, what of it is still to be sent, and how many texels it has along a
+    /// side: none until all of a new world's is there.
+    far: Arc<Vec<u32>>,
+    sending: Uploads,
+    far_n: usize,
+    /// What it was drawn from, and when.
     look: u64,
     light: Vec3,
     drawn_at: f64,
@@ -312,7 +328,9 @@ struct Shade {
     still: Map,
     all: Map,
     near: Vec<u8>,
-    from: Option<Arc<Snapshot>>,
+    /// The world it shows, if it's worth anything. (Not the snapshot: the last to hold one hands back
+    /// 100s of MB, on a big world.)
+    from: Option<u64>,
     near_at: f64,
     near_look: u64,
     /// When, and at which moment of the world, what moves was last drawn.
@@ -327,7 +345,9 @@ impl Default for Shade {
         let near = Map::new(NEAR, Vec2::splat(1e6), NEAR_FINE);
         Self {
             epoch: None,
-            far: Vec::new(),
+            far: Arc::default(),
+            sending: Uploads::default(),
+            far_n: 0,
             look: 0,
             light: Vec3::Y,
             drawn_at: 0.0,
@@ -367,13 +387,19 @@ fn update_shade(
     }
     let shade = &mut *shade;
     let start = gpu.shade_at;
-    update_far(shade, snap, env.light_dir, now, &mut |at, bytes| queue.write_buffer(&gpu.buffer, start + at as u64, bytes));
+    update_far(shade, snap, env.light_dir, now);
+    if !shade.sending.is_empty() {
+        shade.sending.send(FAR_SHARE, |at, bytes| queue.write_buffer(&gpu.buffer, start + (HEAD + NEAR * NEAR) as u64 + at, bytes));
+    }
+    if shade.sending.is_empty() {
+        shade.far_n = shade.far.len().isqrt();
+    }
 
     // The near map, moved when the camera has gone some way.
     let eye = camera.translation;
     let height = eye.y - t.height_at(eye.x, eye.z);
     let weight = 1.0 - ((height - 0.7 * TOO_HIGH) / (0.3 * TOO_HIGH)).clamp(0.0, 1.0);
-    let (n, fine) = far_size(t.size);
+    let (n, fine) = (shade.far_n, far_size(t.size).1);
     let sunlit = if settings.shadows == ShadowQuality::Off { 0.0 } else { 1.0 };
     let deep = DEEP;
     let head = |low: Vec2| -> [f32; 12] {
@@ -389,7 +415,7 @@ fn update_shade(
     // On whole texels, so what it shows stays put as it moves.
     let low = ((middle - across * 0.5) * NEAR_FINE).round() / NEAR_FINE;
     let gone = shade.from.is_none() || low.distance(shade.still.low) > DRIFT;
-    let mut fresh = shade.from.as_ref().is_none_or(|f| f.world_epoch != snap.world_epoch);
+    let mut fresh = shade.from != Some(snap.world_epoch);
     if !gone && !fresh && now - shade.near_at > 0.25 {
         shade.near_at = now;
         fresh = shade.near_look != near_look(snap, shade.still.low);
@@ -407,7 +433,7 @@ fn update_shade(
             shade.still.low = low;
         }
         draw_still(&mut shade.still, snap);
-        shade.from = Some(snap.clone());
+        shade.from = Some(snap.world_epoch);
         shade.near_at = now;
         shade.near_look = near_look(snap, shade.still.low);
         shade.all.low = shade.still.low;
@@ -454,25 +480,14 @@ fn update_shade(
     }
 }
 
-/// Redraws the far map when it would show, and sends the rows of it that changed. `send` writes
-/// bytes at a place in the shade's part of the buffer.
-fn update_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64, send: &mut dyn FnMut(usize, &[u8])) {
-    let mut take = |shade: &mut Shade, far: Far, all: bool| {
-        let n = far.n;
-        let all = all || shade.far.len() != far.texels.len();
-        let rows: Vec<bool> = (0..n).map(|i| all || shade.far[i * n..(i + 1) * n] != far.texels[i * n..(i + 1) * n]).collect();
-        for (a, b) in runs(&rows) {
-            send(HEAD + NEAR * NEAR + a * n * 4, bytemuck::cast_slice(&far.texels[a * n..b * n]));
-        }
-        shade.far = far.texels;
-        debug_assert!((far.fine - far_size(snap.terrain.size).1).abs() < 1e-3);
-    };
+/// Redraws the far map when it would show, on a thread of its own, and queues what's new in it.
+fn update_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64) {
     if shade.epoch != Some(snap.world_epoch) {
+        // Another world: nothing is shaded until its map is there.
         shade.epoch = Some(snap.world_epoch);
-        shade.coming = None;
-        (shade.look, shade.light, shade.drawn_at) = (look_of(snap), light, now);
-        let far = draw_far(snap, light);
-        take(shade, far, true);
+        (shade.far, shade.far_n) = (Arc::default(), 0);
+        shade.sending.clear();
+        start_far(shade, snap, light, now);
         return;
     }
     if let Some(rx) = &shade.coming {
@@ -480,11 +495,16 @@ fn update_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64, se
         match got {
             Ok(far) => {
                 shade.coming = None;
-                take(shade, far, false);
+                debug_assert!(far.n == far_size(snap.terrain.size).0);
+                shade.far = far.texels;
+                shade.sending.queue(far.news);
             }
             Err(TryRecvError::Disconnected) => shade.coming = None,
             Err(TryRecvError::Empty) => {}
         }
+        return;
+    }
+    if !shade.sending.is_empty() {
         return;
     }
     let since = now - shade.drawn_at;
@@ -493,16 +513,19 @@ fn update_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64, se
     if !(since > 0.12 && toppling || since > 0.25 && turned || since > 1.0) {
         return;
     }
-    let look = look_of(snap);
     // (A bush grows without being told apart, so now and then whatever happens.)
-    if !toppling && !turned && look == shade.look && since < 20.0 {
+    if !toppling && !turned && look_of(snap) == shade.look && since < 20.0 {
         return;
     }
-    (shade.look, shade.light, shade.drawn_at) = (look, light, now);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let from = snap.clone();
+    start_far(shade, snap, light, now);
+}
+
+fn start_far(shade: &mut Shade, snap: &Arc<Snapshot>, light: Vec3, now: f64) {
+    (shade.look, shade.light, shade.drawn_at) = (look_of(snap), light, now);
+    let (tx, rx) = channel();
+    let (from, was) = (snap.clone(), shade.far.clone());
     std::thread::spawn(move || {
-        let _ = tx.send(draw_far(&from, light));
+        let _ = tx.send(draw_far(&from, light, &was));
     });
     shade.coming = Some(Mutex::new(rx));
 }
@@ -614,14 +637,14 @@ mod tests {
     fn trees_darken_the_ground_until_they_are_gone() {
         let mut snap = world();
         let at = |far: &Far, x: f32, z: f32| {
-            let k = |v: f32| ((v + snap_half()) * far.fine) as usize;
-            far.texels[k(z) * far.n + k(x)]
+            let k = |v: f32| ((v + snap_half()) * far_size(snap_half() * 2.0).1) as usize;
+            far.texels[k(z) * far.n + k(x)].to_ne_bytes()
         };
         fn snap_half() -> f32 {
             SimParams::default().world_size * 0.5
         }
         let light = Vec3::new(0.6, 0.6, 0.0).normalize();
-        let far = draw_far(&snap, light);
+        let far = draw_far(&snap, light, &[]);
         let [crown, trunk, _, _] = at(&far, 12.0, 30.0);
         assert!(crown > 60 && trunk > 100, "{crown} {trunk}");
         assert_eq!(at(&far, -40.0, -40.0), [0; 4]);
@@ -631,7 +654,17 @@ mod tests {
         for t in &mut snap.trees {
             t.fallen = FALLEN_FOR;
         }
-        assert!(draw_far(&snap, light).texels.iter().all(|t| *t == [0; 4]));
+        let bare = draw_far(&snap, light, &far.texels);
+        assert!(bare.texels.iter().all(|t| *t == 0));
+        // Sent over the one before, what's new in it leaves just that.
+        let mut sent: Vec<u32> = far.texels.to_vec();
+        let mut up = Uploads::default();
+        assert!(bare.news.iter().map(|p| p.values.len()).sum::<usize>() < sent.len() / 2, "all of it is sent");
+        up.queue(bare.news);
+        while !up.is_empty() {
+            up.send(FAR_SHARE, |at, bytes| bytemuck::cast_slice_mut::<u32, u8>(&mut sent)[at as usize..][..bytes.len()].copy_from_slice(bytes));
+        }
+        assert!(sent == *bare.texels);
     }
 
     /// Something that moves leaves nothing behind in the near map.

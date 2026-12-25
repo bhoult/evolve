@@ -5,6 +5,9 @@
 //! fell away behind the rim it was drawn over the top of the wall, and the soil never showed. This
 //! one stands where it is and hides that.
 
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex, Weak};
+
 use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
@@ -47,15 +50,24 @@ impl Plugin for CutPlugin {
 /// How far under the sea the wall goes on, for the troughs of waves, m.
 const BELOW: f32 = 1.5;
 
-/// The wall as last built, and what it was built from.
+/// The least time between two looks at the edge, s.
+const EVERY: f64 = 0.5;
+
+/// The wall as last built.
 #[derive(Default)]
 struct Built {
     wall: Option<Entity>,
+    /// What it was built from: the edge of the ground and the sea's level, in one number.
     from: u64,
+    /// The ground (only to know it by) and the sea's level last looked at, and when.
+    seen: (Weak<Terrain>, f32),
     looked: f64,
+    /// A look being taken: what the edge is now, and the wall for it if that's news.
+    coming: Option<Mutex<Receiver<Option<(u64, Option<Mesh>)>>>>,
 }
 
-/// Builds the wall again when the ground along the edge or the sea's level changes.
+/// Builds the wall again when the ground along the edge or the sea's level changes. On a thread of
+/// its own: down the edge of a big world every point is a trip to memory, 10,000 of them.
 fn update_cut(
     mut commands: Commands,
     time: Res<Time<Real>>,
@@ -65,29 +77,45 @@ fn update_cut(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<CutMaterial>>,
 ) {
+    if let Some(rx) = &built.coming {
+        let got = rx.lock().map_or(Err(TryRecvError::Disconnected), |rx| rx.try_recv());
+        if let Err(TryRecvError::Empty) = got {
+            return;
+        }
+        built.coming = None;
+        if let Ok(Some((from, mesh))) = got {
+            built.from = from;
+            if let Some(old) = built.wall.take() {
+                commands.entity(old).despawn();
+            }
+            if let Some(mesh) = mesh {
+                let material = materials.add(CutMaterial {
+                    base: StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.2, ..default() },
+                    extension: CutExt { env: gpu.buffer.clone() },
+                });
+                built.wall = Some(commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material), NotShadowCaster)).id());
+            }
+        }
+    }
     let now = time.elapsed_secs_f64();
-    if now - built.looked < 0.5 || snap.0.terrain.res < 3 {
-        return;
-    }
-    built.looked = now;
     let (t, sea) = (&snap.0.terrain, snap.0.params.water_level);
-    let mix = |h: u64, v: f32| (h ^ v.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
-    let from = sides(t).iter().flatten().fold(mix(mix(1, sea), t.size), |h, p| mix(h, p.y));
-    if from == built.from {
+    if t.res < 3 || now - built.looked < EVERY || built.seen.0.as_ptr() == Arc::as_ptr(t) && built.seen.1 == sea {
         return;
     }
-    built.from = from;
-    if let Some(old) = built.wall.take() {
-        commands.entity(old).despawn();
-    }
-    let Some(mesh) = wall(t, sea - BELOW) else {
-        return;
-    };
-    let material = materials.add(CutMaterial {
-        base: StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.2, ..default() },
-        extension: CutExt { env: gpu.buffer.clone() },
+    (built.looked, built.seen) = (now, (Arc::downgrade(t), sea));
+    let (tx, rx) = channel();
+    let (t, was) = (t.clone(), built.from);
+    std::thread::spawn(move || {
+        let from = look_of(&t, sea);
+        let _ = tx.send((from != was).then(|| (from, wall(&t, sea - BELOW))));
     });
-    built.wall = Some(commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material), NotShadowCaster)).id());
+    built.coming = Some(Mutex::new(rx));
+}
+
+/// The edge of the ground and the sea's level in one number: while it's the same, so is the wall.
+fn look_of(t: &Terrain, sea: f32) -> u64 {
+    let mix = |h: u64, v: f32| (h ^ v.to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+    sides(t).iter().flatten().fold(mix(mix(1, sea), t.size), |h, p| mix(h, p.y))
 }
 
 /// The ground along each side of the map, going round so that the way on turned a quarter about the
@@ -158,5 +186,11 @@ mod tests {
             assert!((b - a).cross(d - a).dot(Vec3::from(out[c[0] as usize])) > 0.0, "a side is inside out");
         }
         assert!(wall(&t, 1e4).is_none(), "nothing stands above that");
+        // Built again when the edge changes, and only then.
+        let mut dug = t.clone();
+        dug.heights[(t.res / 2) * t.res + t.res / 2] -= 0.5;
+        assert_eq!(look_of(&dug, 0.0), look_of(&t, 0.0));
+        dug.heights[t.res * 7] -= 0.5;
+        assert!(look_of(&dug, 0.0) != look_of(&t, 0.0) && look_of(&t, 0.1) != look_of(&t, 0.0));
     }
 }
