@@ -2,10 +2,11 @@
 // rain wetness and moving cloud shadows. The vertex color's red channel carries fertility, the
 // green channel how much creatures have dug or piled the ground there (0 untouched, 1 a lot),
 // the blue channel is 1 where it was dug out rather than piled up, and alpha is how trampled it
-// is. Water standing or running on the ground (m) and soil moisture come from the surface
-// buffer, interpolated smoothly per pixel. The surface of deep water is a second mesh whose UV is
-// (depth, -1). Drawn deferred (for ray-traced lighting, raytracing.rs) it only writes what the
-// ground is; the lighting is worked out later.
+// is. How deep ponds stand on the ground (m) and soil moisture come from the surface buffer,
+// interpolated smoothly per pixel; streams from the network they run in (streams.wgsl). The surface
+// of deep water is a second mesh whose UV is (depth, -1), and over deep streams (0, -2). Drawn
+// deferred (for ray-traced lighting, raytracing.rs) it only writes what the ground is; the lighting is
+// worked out later.
 #import evolve::ground::{band, meadow, rock_cover, rock_edge, ROCK_EDGE, mown, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, standing, sky_left, sun_left, under_trees, TUSSOCKS}
 #import bevy_pbr::pbr_fragment::pbr_input_from_standard_material
 #ifdef PREPASS_PIPELINE
@@ -22,10 +23,11 @@
 }
 #endif
 #import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
-#import evolve::streams::open_to_sea
+#import evolve::streams::{open_to_sea, stream_at, brook, bank_reach}
 #import evolve::inland::{lake_surface, shallows, inland_mirror, water_light}
 
-// Water depth and soil moisture at each grid point, two half floats per u32 (scene.rs).
+// The depth of ponds (below 0 on their banks) and soil moisture at each grid point, two half floats
+// per u32 (scene.rs).
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var<storage, read> surface: array<u32>;
 
 // Where creatures stir the water; written each frame by splash.rs (the same list the sea uses).
@@ -94,22 +96,14 @@ fn catmull_rom(t: f32) -> vec4<f32> {
     return vec4<f32>(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
 }
 
-/// Cubic B-spline weights: smoother than Catmull-Rom, but blurring what it passes.
-fn b_spline(t: f32) -> vec4<f32> {
-    let u = 1.0 - t;
-    return vec4<f32>(u * u * u, 4.0 - 6.0 * t * t + 3.0 * t * t * t, 4.0 - 6.0 * u * u + 3.0 * u * u * u, t * t * t) / 6.0;
-}
-
-/// Water depth (m) and soil moisture at a spot, interpolated smoothly over the 4x4 grid points
-/// around it (bicubic), so stream banks curve instead of following the triangles. Kept within
-/// the four nearest points' range, so a stream's edge can't ring below zero or above its depth.
-/// Shallow water is smoothed more than that: a stream running aslant over the grid is a chain of
-/// points, and passed through exactly its banks bulged at each.
+/// The depth of a pond (m, below 0 on its bank) and soil moisture at a spot, interpolated smoothly
+/// over the 4x4 grid points around it (bicubic), so banks curve instead of following the triangles.
+/// Kept within the four nearest points' range, so they can't ring.
 fn surface_at(xz: vec2<f32>) -> vec2<f32> {
     let size = env.world.y;
     let res = i32(env.world.z);
     if (res < 3 || arrayLength(&surface) < u32(res * res)) {
-        return vec2<f32>(0.0);
+        return vec2<f32>(-1.0, 0.0);
     }
     let n = f32(res - 1);
     let g = clamp((xz / size + 0.5) * n, vec2<f32>(0.0), vec2<f32>(n));
@@ -118,10 +112,6 @@ fn surface_at(xz: vec2<f32>) -> vec2<f32> {
     let f = g - vec2<f32>(f32(j), f32(i));
     let wx = catmull_rom(f.x);
     let wz = catmull_rom(f.y);
-    let sx = b_spline(f.x);
-    let sz = b_spline(f.y);
-    var smooth_depth = 0.0;
-    var lake_near = 0.0;
     var acc = vec2<f32>(0.0);
     var lo = vec2<f32>(1e9);
     var hi = vec2<f32>(-1e9);
@@ -130,8 +120,6 @@ fn surface_at(xz: vec2<f32>) -> vec2<f32> {
         for (var b = 0; b < 4; b++) {
             let v = surface_point(i + a - 1, j + b - 1, res);
             row += v * wx[b];
-            smooth_depth += min(v.x, 0.15) * sx[b] * sz[a];
-            lake_near += smoothstep(0.15, 0.4, v.x) * sx[b] * sz[a];
             if (a == 1 || a == 2) && (b == 1 || b == 2) {
                 lo = min(lo, v);
                 hi = max(hi, v);
@@ -139,11 +127,7 @@ fn surface_at(xz: vec2<f32>) -> vec2<f32> {
         }
         acc += row * wz[a];
     }
-    acc = clamp(acc, lo, hi);
-    // (A third deeper, to make up for what the blur takes off a stream a point or two wide. Not
-    // by deep water, which it would spill up the bank.)
-    acc.x = mix(smooth_depth * 1.35, acc.x, min(lake_near * 8.0, 1.0));
-    return acc;
+    return clamp(acc, lo, hi);
 }
 
 fn lin(c: vec3<f32>) -> vec3<f32> {
@@ -396,18 +380,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Feet wear the grass to bare earth along well-used paths, and wet paths turn to mud.
     let worn = in.color.a;
     // None of it shows on the sea floor.
-    var wet_here = vec2<f32>(0.0);
+    var wet_here = vec2<f32>(-1.0, 0.0);
     if (above > -0.25) {
         wet_here = surface_at(p.xz);
     }
     let water = wet_here.x;
     let soil_wet = wet_here.y;
     var lake = false;
+    var raised = false;
 #ifdef VERTEX_UVS_A
-    lake = in.uv.y < -0.5;
+    lake = in.uv.y < -0.5 && in.uv.y > -1.5;
+    // The same over a deep stream, looking just as the stream does on the ground under it.
+    raised = in.uv.y < -1.5;
     // Debugging the terrain's detail levels (scene.rs, `lod_tint`): ground drawn at a coarser
     // stride carries its level in UV x, tinted green, yellow, orange, red as it doubles.
-    if (!lake && in.uv.x > 0.5) {
+    if (!lake && !raised && in.uv.x > 0.5) {
         let level = i32(in.uv.x + 0.5);
         var tints = array<vec3<f32>, 4>(vec3<f32>(0.55, 1.0, 0.55), vec3<f32>(1.0, 1.0, 0.4), vec3<f32>(1.0, 0.6, 0.25), vec3<f32>(1.0, 0.3, 0.3));
         col *= tints[clamp(level - 1, 0, 3)];
@@ -439,38 +426,50 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let ax = dpdx(p.xz);
     let ay = dpdy(p.xz);
 
-    // The surface of deep water: a second mesh over lakes, ponds and deep streams (scene.rs),
-    // flagged by a UV of -1. Sky reflections and sun glints over a dark body, see-through
-    // where it thins out at the shore. Lakes lie level (their normal is up); streams follow their
-    // bed and carry their ripples downstream. See-through, so never drawn deferred.
+    // The surface of deep water: a second mesh over lakes and ponds (scene.rs), flagged by a UV of
+    // -1. Sky reflections and sun glints over a dark body, see-through where it thins out at the
+    // shore. (So never drawn deferred.)
 #ifndef PREPASS_PIPELINE
     if (lake) {
-        let seen = lake_surface(p, n, pbr.V, water, creature_ripples(p.xz, t, px), cloud_shadow(p), ax, ay);
+        let seen = lake_surface(p, pbr.V, water, creature_ripples(p.xz, t, px), cloud_shadow(p), ax, ay);
         var surface_out: FragmentOutput;
         surface_out.color = main_pass_post_lighting_processing(pbr, seen);
         return surface_out;
     }
 #endif
 
+    // Water on the ground: how much of it that covers here, and how much of that mirrors the sky.
     var cover = 0.0;
-    if (water > 0.006 && on_land > 0.0) {
-        // A stream lies along its bed and runs down it; a pond lies level, deepening as fast as the
-        // ground falls. (From the depths around, not from pixel to pixel: on a bank seen nearly
-        // edge on that was noise.)
-        let e = 0.4;
-        let deepens = (vec2<f32>(surface_at(p.xz + vec2<f32>(e, 0.0)).x, surface_at(p.xz + vec2<f32>(0.0, e)).x) - water) / e;
-        let falls = n.xz / max(n.y, 0.1);
-        let stands = smoothstep(0.15, 0.5, dot(deepens, falls) / max(dot(falls, falls), 1e-4));
-        let running = smoothstep(0.015, 0.06, length(deepens - falls)) * (1.0 - stands);
-        let shown = shallows(p.xz, col, n, water, running, n1, px);
-        cover = shown.cover * on_land;
-        col = mix(col, shown.color, on_land);
+    var mirrors = 0.0;
+    if (above > -0.05) {
+        let stream = stream_at(p.xz);
+        if (stream.edge < bank_reach(stream.half)) {
+            let runs = brook(p.xz, col, stream, above, n1, n2, n3, px);
+            col = runs.color;
+            cover = runs.cover;
+            mirrors = cover * (1.0 - runs.white);
+            // It lies along its bed, its banks dip to it.
+            let surface = normalize(n - vec3<f32>(runs.slope.x, 0.0, runs.slope.y));
+            pbr.N = normalize(mix(pbr.N, surface, cover) - vec3<f32>(stream.out.x, 0.0, stream.out.y) * runs.dip);
+        }
+        // A pond lies level.
+        if (water > -0.12) {
+            let still = shallows(p.xz, col, water, pbr.V.y, n1, n2, px);
+            let on = smoothstep(0.0, 0.05, above);
+            col = mix(col, still.color, on);
+            let covers = still.cover * on;
+            pbr.N = normalize(mix(pbr.N, normalize(vec3<f32>(-still.slope.x, 1.0, -still.slope.y)), covers));
+            cover = max(cover, covers);
+            // Deep enough, it has a surface of its own above (then this is its bed).
+            mirrors = mix(mirrors, 1.0 - smoothstep(0.1, 0.25, water), covers);
+        }
+    }
+    if (cover > 0.0) {
         // Not so smooth that a bend in the bed mirrors the moon as one white blot: the sky it does
         // mirror is added at the end.
         rough = mix(rough, 0.2, cover);
-        let surface = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), n, running));
         let stirred = creature_ripples(p.xz, t, px);
-        pbr.N = normalize(mix(pbr.N, normalize(surface - vec3<f32>(shown.slope.x + stirred.x, 0.0, shown.slope.y + stirred.y)), cover));
+        pbr.N = normalize(pbr.N - vec3<f32>(stirred.x, 0.0, stirred.y) * cover);
         col = mix(col, vec3<f32>(0.8), clamp(stirred.z, 0.0, 1.0) * cover * 0.7);
     }
 
@@ -516,15 +515,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let ndv = max(dot(pbr.N, pbr.V), 0.0001);
     let lost = col * (1.0 - shade) * F_AB(1.0, ndv).x * env.ambient.rgb * pbr.diffuse_occlusion;
     out.color = vec4<f32>(out.color.rgb + lost, out.color.a);
-    // Water on the ground mirrors the sky, unless it's deep enough to have a surface of its own
-    // above (then this is its bed).
-    let open = cover * (1.0 - smoothstep(0.1, 0.25, water));
-    if (open > 0.001) {
+    // Water on the ground mirrors the sky.
+    if (mirrors > 0.001) {
         let wn = clamp(dot(pbr.N, pbr.V), 0.0, 1.0);
         let fresnel = 0.02 + 0.98 * pow(1.0 - wn, 5.0);
         var r = reflect(-pbr.V, pbr.N);
         r.y = abs(r.y);
-        out.color = vec4<f32>(mix(out.color.rgb, inland_mirror(p, r, water_light(), false), fresnel * open), out.color.a);
+        out.color = vec4<f32>(mix(out.color.rgb, inland_mirror(p, r, water_light(), false), fresnel * mirrors), out.color.a);
+    }
+    if (raised) {
+        out.color.a = cover * (1.0 - smoothstep(-0.02, 0.02, water));
     }
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     return out;

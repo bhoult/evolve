@@ -309,10 +309,9 @@ impl Net {
         (0..self.res * self.res)
             .map(|k| {
                 let place = |net: &Net| net.place[k][0] as u32 | (net.place[k][1] as u32) << 5;
-                let way = TO.iter().position(|&(di, dj)| {
-                    let n = self.res as isize;
-                    self.to[k] != NONE && k as isize + di * n + dj == self.to[k] as isize
-                });
+                // (Where nothing runs or ran it doesn't matter, and needn't be sent.)
+                let runs = self.flow[k] > 0 || old.flow[k] > 0;
+                let way = TO.iter().position(|&(di, dj)| runs && k as isize + di * self.res as isize + dj == self.to[k] as isize);
                 let first = way.unwrap_or(0) as u32
                     | (!self.fed[k] as u32) << 3
                     | ((near[k] > 0) as u32) << 4
@@ -394,8 +393,8 @@ impl Net {
                 let (ki, kj) = ((k as usize / n) as isize, (k as usize % n) as isize);
                 // Its bank, and how far it may be drawn aside (`bend`).
                 let reach = (s.half[1] * 1.45 + 0.15 + 0.28) / cell;
-                for step in 0..6 {
-                    let p = (s.at(step as f32 / 5.0) + self.size * 0.5) / cell;
+                for step in 0..=8 {
+                    let p = (s.at(step as f32 / 8.0) + self.size * 0.5) / cell;
                     let (lo, hi) = ((p - reach).floor().max(Vec2::ZERO), (p + reach).floor().min(Vec2::splat(n as f32 - 2.0)));
                     for i in lo.y as usize..=hi.y.max(0.0) as usize {
                         for j in lo.x as usize..=hi.x.max(0.0) as usize {
@@ -718,7 +717,7 @@ pub fn bend(p: Vec2) -> Vec2 {
 
 /// Where a spot of the network is drawn (see `bend`).
 pub fn drawn_at(q: Vec2) -> Vec2 {
-    (0..4).fold(q, |p, _| q - bend(p))
+    (0..8).fold(q, |p, _| q - bend(p))
 }
 
 /// The slope of env.wgsl's `vnoise`.
@@ -738,4 +737,210 @@ fn noise_slope(p: Vec2) -> Vec2 {
     let (a, b, c, d) = (hash(x, y), hash(x + 1, y), hash(x, y + 1), hash(x + 1, y + 1));
     let k = a - b - c + d;
     du * Vec2::new(b - a + k * u.y, c - a + k * u.x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evolve_sim::SimParams;
+
+    const SEA: f32 = 5.0;
+
+    /// A small world after some minutes of rain.
+    fn wet_world() -> (Terrain, SimParams) {
+        let p = SimParams { world_size: 120.0, terrain_resolution: 121, ..SimParams::default() };
+        let mut t = Terrain::generate(&p, 1);
+        for _ in 0..12 {
+            hydro::update(&mut t, &p, 1.0, 1.0, 30.0, None);
+        }
+        (t, p)
+    }
+
+    /// Land with a ground of its own, after rain on it.
+    fn shaped(height: impl Fn(f32, f32) -> f32) -> Terrain {
+        let (mut t, p) = wet_world();
+        for k in 0..t.heights.len() {
+            let (x, z) = t.point(k);
+            t.heights[k] = height(x, z);
+        }
+        t.pooled = vec![0.0; t.heights.len()].into();
+        t.water = t.pooled.clone();
+        t.runs = hydro::runs_now(&t, &p, 1.0, 1.0);
+        t
+    }
+
+    #[test]
+    fn only_water_joined_to_the_sea_has_its_waves() {
+        const N: usize = 40;
+        let low = |i: usize, j: usize| {
+            let sea = j < 10;
+            let pond = (20..26).contains(&i) && (25..32).contains(&j);
+            // A bay behind a neck one point wide.
+            let bay = (6..14).contains(&i) && (14..24).contains(&j) || i == 10 && j < 24;
+            sea || pond || bay
+        };
+        let h: Vec<f32> = (0..N * N).map(|k| if low(k / N, k % N) { SEA - 1.0 } else { SEA + 1.0 }).collect();
+        let open = openness(&h, N, 39.0, SEA);
+        let at = |i: usize, j: usize| open[i * N + j];
+        assert_eq!((at(20, 0), at(20, 5), at(20, 9)), (15, 15, 15));
+        assert_eq!((at(22, 28), at(20, 25)), (0, 0));
+        // Some of it gets through the neck, dying down on the way.
+        assert!(at(10, 13) > at(10, 18) && at(10, 18) >= at(10, 22) && at(10, 22) > 0, "{} {} {}", at(10, 13), at(10, 18), at(10, 22));
+        // Beaches have what their water has.
+        assert_eq!((at(30, 12), at(23, 33)), (15, 0));
+        let net = Net { res: N, size: 39.0, open, ..default() };
+        assert_eq!((net.open_at(-19.0, 0.0), net.open_at(8.5, 2.5), net.open_at(500.0, 0.0)), (1.0, 0.0, 1.0));
+        assert_eq!(Net::default().open_at(3.0, 4.0), 1.0, "before there's a world");
+    }
+
+    /// Down an even slope the grid sends the water in a row of parallel lines: none of them is a
+    /// stream. In a valley there's one, along its bottom.
+    #[test]
+    fn streams_run_in_valleys_not_down_even_slopes() {
+        let t = shaped(|x, z| 30.0 - 0.15 * z + if x > 0.0 { 0.3 * (x - 30.0).abs() } else { 9.0 });
+        let net = Net::new(&t, SEA, None);
+        let (mut slope, mut valley) = (0, 0);
+        for &k in &net.channels {
+            let p = net.at(k as usize);
+            // (The rim of the map is no slope.)
+            if p.abs().max_element() > 50.0 {
+                continue;
+            }
+            valley += ((p.x - 30.0).abs() < 1.5) as usize;
+            slope += (p.x < -5.0) as usize;
+        }
+        assert!(valley > 60, "{valley} points of stream along the valley");
+        assert!(slope < 5, "{slope} points of stream on an even slope");
+    }
+
+    /// The shader looks no further where no stream is flagged, and only at so many points around:
+    /// all of every stream and its bank has to lie where it looks.
+    #[test]
+    fn the_shader_is_told_of_every_stream() {
+        let (t, _) = wet_world();
+        let net = Net::new(&t, SEA, None);
+        assert!(net.channels.len() > 100, "{} points of stream", net.channels.len());
+        let (n, mut wide) = (net.res as isize, 0);
+        for &k in &net.channels {
+            let s = net.stretch(k).expect("a stretch");
+            for step in 0..=20 {
+                let q = step as f32 / 20.0;
+                let half = s.half[0] + (s.half[1] - s.half[0]) * q;
+                for off in [-1.0, 0.0, 1.0] {
+                    let p = drawn_at(s.at(q) + s.way(q).normalize_or_zero().perp() * off * (half * 1.4 + 0.12));
+                    let c = ((p + net.size * 0.5) / net.cell()).floor();
+                    let (i, j) = (c.y as isize, c.x as isize);
+                    if i < 0 || j < 0 || i > n - 2 || j > n - 2 {
+                        continue;
+                    }
+                    let flags = net.words[(i * n + j) as usize][0];
+                    assert!(flags & 16 != 0, "nothing at {p}, by {k}");
+                    let reach = if flags >> 29 & 1 == 1 { 2 } else { 1 };
+                    wide += (reach == 2) as usize;
+                    let (di, dj) = (k as isize / n - i, k as isize % n - j);
+                    assert!(-reach <= di && di <= reach + 1 && -reach <= dj && dj <= reach + 1, "{k} is {di}, {dj} from {p}");
+                }
+            }
+        }
+        assert!(wide > 0);
+    }
+
+    /// What's sent is what was and what is to be; nothing, if nothing changed. A stream that takes
+    /// another way dries up on the old one first.
+    #[test]
+    fn a_stream_that_turns_dries_up_first() {
+        let (mut t, _) = wet_world();
+        let first = Net::new(&t, SEA, None);
+        assert!(!first.outdated(&t, SEA) && first.outdated(&t, SEA + 1.0));
+        let same = Net::new(&t, SEA, Some(&first));
+        assert!(same.changed(&first).is_empty() && same.words == first.words);
+
+        let mut runs = (**t.runs.as_ref().unwrap()).clone();
+        let n = runs.res;
+        let (k, other) = first
+            .channels
+            .iter()
+            .filter(|&&k| first.flow[k as usize] > 60)
+            .find_map(|&k| {
+                let lower = |&m: &usize| t.heights[m] < t.heights[k as usize] && m as u32 != runs.receiver[k as usize] && t.heights[m] > SEA;
+                neighbours(k as usize, n).find(lower).map(|m| (k as usize, m))
+            })
+            .expect("a stream with another way down");
+        let was = runs.receiver[k];
+        runs.receiver[k] = other as u32;
+        t.runs = Some(Arc::new(runs));
+        assert!(first.outdated(&t, SEA));
+        let drying = Net::new(&t, SEA, Some(&first));
+        assert_eq!((drying.to[k], drying.flow[k]), (was, 0));
+        assert_eq!((drying.words[k][1] & 255, drying.words[k][1] >> 8 & 255), (first.flow[k] as u32, 0));
+        assert!(drying.outdated(&t, SEA), "it's not there yet");
+        let turned = Net::new(&t, SEA, Some(&drying));
+        assert_eq!(turned.to[k], other as u32);
+        assert!(turned.flow[k] > 0 && turned.words[k][1] & 255 == 0);
+        // (Its neighbours may have gathered more or less, but nobody else turned.)
+        assert!(!turned.outdated(&t, SEA));
+    }
+
+    #[test]
+    fn flow_packs_to_within_a_few_percent() {
+        assert_eq!((pack_flow(0.0), unpack_flow(0), pack_flow(LEAST - 0.1)), (0, 0.0, 0));
+        for flow in [LEAST, 24.0, 300.0, 3000.0, 100_000.0] {
+            let back = unpack_flow(pack_flow(flow));
+            assert!((back / flow - 1.0).abs() < 0.03, "{flow} came back as {back}");
+        }
+        assert!(half_width(100.0) < half_width(900.0) && half_width(900.0) < half_width(1e5) && half_width(1e6) <= 1.0);
+    }
+
+    /// The banks of a pond lie where the ground crosses its water, and it's as deep as the simulation
+    /// has it.
+    #[test]
+    fn ponds_are_as_deep_as_the_simulation_has_them() {
+        let (t, _) = wet_world();
+        let ponds = Ponds::new(&t, SEA);
+        assert!(ponds.of(&t, SEA) && !ponds.of(&t, SEA + 1.0));
+        let n = t.res;
+        let (mut wet, mut banks) = (0, 0);
+        for k in 0..n * n {
+            let depth = ponds.depth(&t, k / n, k % n);
+            if t.pooled[k] > 0.02 && t.heights[k] > SEA {
+                assert!((depth - t.pooled[k]).abs() < 1e-3, "{depth} m, really {}", t.pooled[k]);
+                wet += 1;
+            } else {
+                assert!(depth <= 1e-4, "{depth} m of water where there's none");
+                banks += (depth > DRY) as usize;
+            }
+        }
+        assert!(wet > 0 && banks > 0, "{wet} points under water, {banks} on banks");
+        assert!((0..n).any(|i| ponds.any(i, 0, n)) && !(0..n).any(|i| ponds.differ(&ponds, i, 0, n)));
+        assert!((0..n).any(|i| Ponds::default().differ(&ponds, i, 0, n)));
+    }
+
+    #[test]
+    fn a_stream_is_drawn_where_the_network_is_looked_up() {
+        for k in 0..400 {
+            let p = Vec2::new((k % 20) as f32 * 1.37 - 14.0, (k / 20) as f32 * 1.91 - 17.0);
+            assert!(bend(p).length() < 0.28);
+            assert!(drawn_at(p + bend(p)).distance(p) < 0.05, "{p}: {}", drawn_at(p + bend(p)));
+        }
+    }
+
+    /// Only deep streams have surfaces, as high as the simulation's water there.
+    #[test]
+    fn deep_streams_stand_over_their_beds() {
+        assert_eq!(rise(100.0), 0.0);
+        assert!((rise(900.0) - stream_depth(900.0)).abs() < 1e-4);
+        let t = shaped(|x, z| 30.0 - 0.15 * z + 0.3 * x.abs());
+        let net = Net::new(&t, SEA, None);
+        let (mut strips, mut highest) = (0, 0.0f32);
+        net.surfaces(&t, Vec2::splat(-60.0), Vec2::splat(60.0), |points, across| {
+            assert_eq!(points.len() % across, 0);
+            strips += 1;
+            for p in points {
+                highest = highest.max(p[1] - t.height_at(p[0], p[2]));
+            }
+        });
+        let most = net.channels.iter().map(|&k| rise(net.stretch(k).unwrap().flow[1])).fold(0.0, f32::max);
+        assert!(strips > 30, "{strips} strips");
+        assert!(most > 0.2 && (highest - most).abs() < 0.1, "{highest} m, really {most}");
+    }
 }
