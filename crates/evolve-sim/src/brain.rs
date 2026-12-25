@@ -614,15 +614,19 @@ impl BrainGenes {
             .collect();
         let mut w_in = Vec::with_capacity(h * N_IN);
         let mut bias = Vec::with_capacity(h);
-        let mut w_rec = Vec::with_capacity(h * h);
         for (i, s) in src.iter().enumerate() {
             w_in.extend_from_slice(&s.w_in.0[i * N_IN..(i + 1) * N_IN]);
             bias.push(s.bias[i]);
-            // A row at a time (a weight at a time took tens of ms for a 4096-neuron brain, and
-            // stalled the world whenever one fell from the sky).
-            let n = h.min(s.h);
-            w_rec.extend_from_slice(&s.w_rec.0[i * s.h..i * s.h + n]);
-            w_rec.resize(w_rec.len() + (h - n), f16::ZERO);
+        }
+        // A row at a time, on every core (a weight at a time took tens of ms for a 4096-neuron
+        // brain, and stalled the world whenever one fell from the sky).
+        let mut w_rec = vec![f16::ZERO; h * h];
+        {
+            use rayon::prelude::*;
+            w_rec.par_chunks_exact_mut(h.max(1)).zip(&src).enumerate().with_min_len(64).for_each(|(i, (row, s))| {
+                let n = h.min(s.h);
+                row[..n].copy_from_slice(&s.w_rec.0[i * s.h..i * s.h + n]);
+            });
         }
         let mut w_out = Vec::with_capacity(N_OUT * h);
         for k in 0..N_OUT {

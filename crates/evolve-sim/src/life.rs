@@ -542,8 +542,9 @@ impl Sim {
             self.terrain.worn_tiles.extend(tiles.drain(TILES_PER_SETTLE..).map(|(ti, tj)| ti * n + tj));
         }
         self.notes.lap(part::RESEATING, &mut lap);
-        for (ti, tj) in tiles {
-            let (_, shape) = self.terrain.tile_shape(ti, tj);
+        // (Worked out on every core: up to 32 of them, each of thousands of points.)
+        let shapes: Vec<SharedShape> = tiles.par_iter().map(|&(ti, tj)| self.terrain.tile_shape(ti, tj).1).collect();
+        for ((ti, tj), shape) in tiles.into_iter().zip(shapes) {
             for shard in &mut self.shards {
                 if let Some(col) = shard.ground.get(ti * n + tj).and_then(|&h| shard.world.colliders.get_mut(h)) {
                     col.set_shape(shape.clone());

@@ -164,6 +164,8 @@ fn main() {
         }
     }
     println!("# world: {}", fingerprint(&mut sim));
+    println!("# ground: {}", slopes(&sim));
+    println!("# {}", evolve_sim::journal::Journal::default().ten_minutes(&mut sim.notes));
     let s = &sim.stats;
     println!("# step: {}", sim.perf.phases_line());
     println!(
@@ -361,4 +363,34 @@ fn run_islands(mut sim: Sim, n: u32, wall: f64, report: f64, save_to: Option<Pat
 fn die(msg: &str) -> ! {
     eprintln!("evolve-headless: {msg}");
     std::process::exit(2)
+}
+
+/// How the loose ground stands: how much earth has been moved, and how many neighbouring points
+/// of it are steeper than earth should hold (`slump_angle`) by over a millimeter, and by how much.
+fn slopes(sim: &Sim) -> String {
+    let (t, p) = (&sim.terrain, &sim.params);
+    let (n, lim) = (t.res, p.slump_angle.to_radians().tan() * t.cell());
+    let (mut loose, mut steep, mut over, mut worst) = (0usize, 0usize, 0.0f64, 0.0f32);
+    let moved: f64 = (0..n * n).map(|k| t.disturbance(k).abs() as f64).sum::<f64>() * (t.cell() * t.cell()) as f64;
+    for i in 0..n {
+        for j in 0..n {
+            let k = i * n + j;
+            for k2 in [(j + 1 < n).then(|| k + 1), (i + 1 < n).then(|| k + n)].into_iter().flatten() {
+                let (hi, lo) = if t.heights[k] > t.heights[k2] { (k, k2) } else { (k2, k) };
+                // What `Terrain::slump` would still have slide here.
+                let free = t.disturbance(hi).max(0.0) + (-t.disturbance(lo)).max(0.0);
+                loose += usize::from(free > 0.01);
+                let fall = ((t.heights[hi] - t.heights[lo] - lim) * 0.5)
+                    .min(free)
+                    .min(t.disturbance(hi) + p.dig_depth)
+                    .min(p.pile_height - t.disturbance(lo));
+                if fall > 1e-3 {
+                    steep += 1;
+                    over += fall as f64;
+                    worst = worst.max(fall);
+                }
+            }
+        }
+    }
+    format!("{moved:.0} m3 dug or piled, {loose} loose slopes, {steep} still to slide ({:.3} m on average, {worst:.3} m at most)", over / steep.max(1) as f64)
 }

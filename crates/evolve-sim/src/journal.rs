@@ -288,7 +288,8 @@ impl Journal {
         o
     }
 
-    fn ten_minutes(&mut self, n: &mut Notes) -> String {
+    /// How the time went since the last such line.
+    pub fn ten_minutes(&mut self, n: &mut Notes) -> String {
         let secs = self.since.elapsed().as_secs_f32().max(1.0);
         let list = |v: &[(&'static str, u32)]| {
             let mut v = v.to_vec();

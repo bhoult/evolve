@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use half::f16;
 
 use crate::brain::{BrainGenes, BrainState, Learning, N_IN, N_OUT, OutputBias};
 
@@ -79,24 +78,21 @@ impl Layout {
     }
 }
 
-fn pack_weights(g: &BrainGenes, l: Layout) -> Vec<u16> {
+/// Lays a brain's weights out as the GPU has them, its rows padded, into `out` (`Layout::len`
+/// long). On every core: a big brain's 14 MB, row by row, held the world up at every birth.
+fn pack_weights(g: &BrainGenes, l: Layout, out: &mut [u16]) {
+    use rayon::prelude::*;
     let (h, hp) = (l.h, l.hp);
-    let mut v = Vec::with_capacity(l.len());
-    for i in 0..h {
-        v.extend(g.w_in.0[i * N_IN..(i + 1) * N_IN].iter().map(|x| x.to_bits()));
-        v.extend(std::iter::repeat_n(0u16, IN_PAD - N_IN));
+    assert_eq!(out.len(), l.len());
+    let (w_in, rest) = out.split_at_mut(h * IN_PAD);
+    let (w_rec, w_out) = rest.split_at_mut(h * hp);
+    for (to, from, padded, row) in [(w_in, &g.w_in, IN_PAD, N_IN), (w_rec, &g.w_rec, hp, h), (w_out, &g.w_out, hp, h)] {
+        let from: &[u16] = bytemuck::cast_slice(from.0.as_slice());
+        to.par_chunks_exact_mut(padded).zip(from.par_chunks_exact(row)).with_min_len(64).for_each(|(to, from)| {
+            to[..row].copy_from_slice(from);
+            to[row..].fill(0);
+        });
     }
-    for i in 0..h {
-        v.extend(g.w_rec.0[i * h..(i + 1) * h].iter().map(|x| x.to_bits()));
-        v.extend(std::iter::repeat_n(0u16, hp - h));
-    }
-    for k in 0..N_OUT {
-        v.extend(g.w_out.0[k * h..(k + 1) * h].iter().map(|x| x.to_bits()));
-        v.extend(std::iter::repeat_n(0u16, hp - h));
-    }
-    debug_assert_eq!(v.len(), l.len());
-    let _ = f16::ZERO;
-    v
 }
 
 fn pack_aux(g: &BrainGenes, l: Layout, state: Option<&BrainState>) -> Vec<f32> {
@@ -609,9 +605,12 @@ impl GpuBrains {
             }
         };
         self.dirty |= grew;
-        let w = pack_weights(g, l);
-        self.queue
-            .write_buffer(&self.pages[page].bufs[0], w_off * UNIT, bytemuck::cast_slice(&w));
+        // Straight into the memory it's sent from.
+        let size = (l.len() * std::mem::size_of::<u16>()) as u64;
+        if let Some(mut to) = wgpu::BufferSize::new(size).and_then(|n| self.queue.write_buffer_with(&self.pages[page].bufs[0], w_off * UNIT, n)) {
+            let to: &mut [u8] = &mut to;
+            pack_weights(g, l, bytemuck::cast_slice_mut(to));
+        }
         let a = pack_aux(g, l, state);
         self.queue
             .write_buffer(&self.aux.bufs[0], aux_off * UNIT, bytemuck::cast_slice(&a));
