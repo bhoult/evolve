@@ -67,7 +67,7 @@ impl SimLink {
 impl Drop for SimLink {
     /// The runner, dropped next, finishes a save under way before it quits.
     fn drop(&mut self) {
-        guard::rescue();
+        guard::ending();
     }
 }
 

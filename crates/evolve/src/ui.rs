@@ -1994,8 +1994,8 @@ fn inspector(
     open
 }
 
-/// The world saved when evolve last ended unexpectedly, to be offered at the start: only while nothing has been saved since,
-/// and not when it's the one on screen.
+/// The world saved when evolve last ended unexpectedly, to be offered at the start: only while
+/// nothing has been saved since, and not when it's the one on screen.
 fn to_offer<'a>(saves: &'a [(PathBuf, SystemTime, u64)], events: &[String]) -> Option<(&'a PathBuf, SystemTime)> {
     let (path, at, _) = saves.first().filter(|s| is_rescued(&s.0))?;
     let on_screen = events.iter().any(|e| e.strip_prefix("Loaded ").is_some_and(|e| e.starts_with(&*path.to_string_lossy())));
@@ -3047,7 +3047,7 @@ mod tests {
     fn a_question_keeps_the_keys_from_the_world() {
         let ctx = egui::Context::default();
         let keys = ButtonInput::default();
-        let mut frame = |asking: bool| {
+        let frame = |asking: bool| {
             let _ = ctx.run(Default::default(), |ctx| {
                 if asking {
                     confirm(ctx, "a question", "Load it?", "", "Load");

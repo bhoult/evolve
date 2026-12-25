@@ -250,7 +250,7 @@ impl Keeping {
         shared.busy(Some("Saving the world"));
         self.finish(sim);
         let begun = if self.stand_in {
-            Err("this is no world of yours, only what's here while the one asked for didn't load".to_string())
+            Err("this islet only stands in for the world that didn't load".to_string())
         } else if save::is_rescued(path) {
             Err(format!("worlds evolve rescues itself go by the name {}, pick another", path.file_stem().unwrap_or_default().display()))
         } else {
@@ -310,7 +310,7 @@ impl Keeping {
     /// Why the world isn't worth rescuing, if it isn't.
     fn nothing_to_lose(&self, now: Instant) -> Option<&'static str> {
         if self.stand_in {
-            Some("the one asked for hadn't loaded")
+            Some("the one asked for didn't load")
         } else if now.saturating_duration_since(self.since) < WORTH_RESCUING && self.changed.is_none_or(|c| c < self.since) {
             Some("it was started, loaded or saved less than a minute ago")
         } else {
@@ -1063,7 +1063,7 @@ mod tests {
         assert!(runner.stand_in());
         let before = std::fs::read(&good).unwrap();
         runner.send(Control::Save(good.clone()));
-        said(&["Save failed: this is no world of yours"]);
+        said(&["Save failed: this islet only stands in"]);
         assert!(std::fs::read(&good).unwrap() == before);
         runner.command(Command::ClearPlants);
         rescue();

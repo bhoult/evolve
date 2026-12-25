@@ -224,6 +224,11 @@ fn world() -> MutexGuard<'static, Option<Sender<Control>>> {
 /// From here on `runner`'s world is saved when the app ends, unless by `leave`.
 pub fn watch_over(runner: &Runner) {
     *world() = Some(runner.sender());
+    // Those evolve was started to ignore (by `nohup`, or a script that doesn't wait for it) stay
+    // ignored; one of them would have ctrlc hear none at all.
+    // Safe: only sets what these signals do, before anybody else has a say in it.
+    #[cfg(unix)]
+    let ignored: Vec<i32> = [SIGHUP, SIGINT].into_iter().filter(|&s| unsafe { signal(s, SIG_DFL) } == SIG_IGN).collect();
     // Logging out, shutting down, closing the terminal, Ctrl-C. Saved from here and at once: the
     // desktop gives an app five seconds, and a hidden window's next frame may be one of them.
     let heard = ctrlc::try_set_handler(|| {
@@ -232,6 +237,11 @@ pub fn watch_over(runner: &Runner) {
     });
     if let Err(e) = heard {
         eprintln!("evolve: when the system ends evolve, the world won't be saved ({e})");
+    }
+    #[cfg(unix)]
+    for s in ignored {
+        // Safe: as above.
+        unsafe { signal(s, SIG_IGN) };
     }
 }
 
@@ -244,7 +254,7 @@ pub fn leave(exit: &mut MessageWriter<AppExit>) {
 /// The app is ending: has the world saved, if nobody has seen to it, and waits for that. The
 /// runner knows whether it's worth it, and says how it went. Whoever comes second (the desktop
 /// goes while it's being saved, say) waits as well: the app must not end before.
-pub fn rescue() {
+fn rescue() {
     let mut world = world();
     let Some(to) = world.take() else {
         return;
@@ -266,18 +276,44 @@ pub fn rescue() {
     }
 }
 
-/// Xlib ends the app then and there when it loses the desktop: nothing is dropped, only this is
-/// called. (On every other way out the world has been seen to by now.)
-extern "C" fn at_exit() {
+/// Whether the app ended by itself, putting everything away in order.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// The app is putting away the link to the simulation, whose thread ends next.
+pub fn ending() {
     rescue();
+    ENDED.store(true, Ordering::Relaxed);
+}
+
+/// Xlib ends the app then and there when it loses the desktop: nothing is dropped, only this is
+/// called.
+extern "C" fn at_exit() {
+    if !ENDED.load(Ordering::Relaxed) {
+        rescue();
+        // The drawing still runs, and would trip over the graphics driver being put away under it:
+        // no harm done, but it leaves a crash report as big as the app.
+        // Safe: ends the app at once, and nothing is left to do.
+        unsafe { _exit(1) };
+    }
 }
 
 // From the C library, which the app is linked with anyway.
 unsafe extern "C" {
     fn atexit(f: extern "C" fn()) -> i32;
+    fn _exit(code: i32) -> !;
     #[cfg(unix)]
     fn dup2(from: i32, to: i32) -> i32;
+    #[cfg(unix)]
+    fn signal(which: i32, does: usize) -> usize;
 }
+#[cfg(unix)]
+const SIGHUP: i32 = 1;
+#[cfg(unix)]
+const SIGINT: i32 = 2;
+#[cfg(unix)]
+const SIG_DFL: usize = 0;
+#[cfg(unix)]
+const SIG_IGN: usize = 1;
 
 #[cfg(test)]
 mod tests {
