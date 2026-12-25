@@ -7,6 +7,7 @@ mod away;
 mod brain3d;
 mod camera;
 mod corpse;
+mod curtain;
 mod cut;
 mod director;
 mod env;
@@ -346,6 +347,7 @@ fn main() -> AppExit {
             settings::SettingsPlugin,
             skin::SkinPlugin,
             away::AwayPlugin,
+            curtain::CurtainPlugin,
         ))
         .add_systems(PreUpdate, refresh_snapshot)
         .add_systems(Update, (auto_screenshot, load_after, tell_whether_shown))

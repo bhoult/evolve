@@ -687,7 +687,7 @@ fn busy_banner(
     Ok(())
 }
 
-fn ui_system(
+pub(crate) fn ui_system(
     mut contexts: EguiContexts,
     snap: Res<Snap>,
     link: Res<SimLink>,
