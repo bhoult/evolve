@@ -791,19 +791,26 @@ fn fruit_transform(f: &FruitView, pos: [f32; 3], full: f32) -> Transform {
     Transform::from_xyz(pos[0], pos[1] + lift, pos[2]).with_scale(Vec3::splat(s))
 }
 
-/// A piece of meat, lying along the slope of the ground under it (level when it's afloat, and
-/// without a `ground`: carried, or too far off for its lie to show).
-fn meat_transform(id: u64, pos: [f32; 3], energy: f32, ground: Option<&Terrain>) -> Transform {
+/// A piece of meat, lying on the ground and, seen from nearby, along its slope. (The simulation
+/// leaves it up to 0.2 m above the ground, where the part of the body was.) One that's carried, or
+/// not on the ground, stays level where it is: carried ones come without a `ground`.
+fn meat_transform(id: u64, pos: [f32; 3], energy: f32, ground: Option<&Terrain>, nearby: bool) -> Transform {
     let s = (0.35 + (energy / 40.0).sqrt() * 0.5).clamp(0.3, 1.4);
-    let [x, y, z] = pos;
+    let [x, mut y, z] = pos;
     let mut up = Vec3::Y;
-    if let Some(ground) = ground.filter(|g| g.res > 2 && (y - g.height_at(x, z)).abs() < 0.1) {
-        // From one side of it to the other: what is finer it lies across.
-        let r = 0.4 * s;
-        let fall = |dx: f32, dz: f32| (ground.height_at(x - dx, z - dz) - ground.height_at(x + dx, z + dz)) / (2.0 * r);
-        up = Vec3::new(fall(r, 0.0).clamp(-1.0, 1.0), 1.0, fall(0.0, r).clamp(-1.0, 1.0)).normalize();
+    if let Some(ground) = ground.filter(|g| g.res > 2) {
+        let floor = ground.height_at(x, z);
+        if (y - floor).abs() < 0.25 {
+            y = floor;
+            if nearby {
+                // From one side of it to the other: what is finer it lies across.
+                let r = 0.4 * s;
+                let fall = |dx: f32, dz: f32| (ground.height_at(x - dx, z - dz) - ground.height_at(x + dx, z + dz)) / (2.0 * r);
+                up = Vec3::new(fall(r, 0.0).clamp(-1.0, 1.0), 1.0, fall(0.0, r).clamp(-1.0, 1.0)).normalize();
+            }
+        }
     }
-    Transform::from_translation(Vec3::from_array(pos) + up * 0.15 * s)
+    Transform::from_translation(Vec3::new(x, y, z) + up * 0.15 * s)
         .with_rotation(Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(skin::pick(id, 628) as f32 * 0.01))
         .with_scale(Vec3::new(s, s * 0.6, s))
 }
@@ -851,7 +858,7 @@ fn sync_food(
                 .and_then(|c| Some(transforms.get(*c.parts.first()?).ok()?.transform_point(Vec3::new(c.half()[0] + 0.1, -0.1, 0.0))))
                 .map_or(f.pos, |p| p.to_array());
             let mut tf = if is_meat {
-                meat_transform(f.id, at, f.energy, (carrier.is_none() && near(f.pos.into())).then_some(&snap.terrain))
+                meat_transform(f.id, at, f.energy, carrier.is_none().then_some(&snap.terrain), near(at.into()))
             } else {
                 plant_transform(at, f.energy, max, f.kind)
             };
@@ -1034,11 +1041,16 @@ mod tests {
         let across = t.height_at(1.0, 0.0) - t.height_at(-1.0, 0.0);
         let along = if across.abs() > 0.5 { Vec3::X } else { Vec3::Z };
         let y = t.height_at(1.0, 2.0);
-        let up = meat_transform(3, [1.0, y, 2.0], 20.0, Some(&t)).rotation * Vec3::Y;
+        let lies = |y: f32, ground: Option<&Terrain>| meat_transform(3, [1.0, y, 2.0], 20.0, ground, true);
+        let on = lies(y, Some(&t));
+        let up = on.rotation * Vec3::Y;
         assert!((up.dot(along) / up.y + 0.5).abs() < 0.02, "{up}");
-        // Afloat it's level, and carried too, however near the ground the mouth comes.
-        assert!((meat_transform(3, [1.0, y + 1.0, 2.0], 20.0, Some(&t)).rotation * Vec3::Y).y > 0.999);
-        assert!((meat_transform(3, [1.0, y, 2.0], 20.0, None).rotation * Vec3::Y).y > 0.999);
+        // Left a little above the ground by the simulation, it lies on it all the same.
+        assert!(lies(y + 0.2, Some(&t)).translation.distance(on.translation) < 1e-4);
+        // Off the ground it's level, and carried too, however near the ground the mouth comes.
+        for level in [lies(y + 1.0, Some(&t)), lies(y, None)] {
+            assert!((level.rotation * Vec3::Y).y > 0.999);
+        }
     }
 
     #[test]
