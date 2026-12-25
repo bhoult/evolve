@@ -216,7 +216,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let strength = max(max(glow.r, glow.g), glow.b);
     if strength > 0.0 {
         c = mix(c, glow / strength * max(light, 0.12), me.face.y);
-        glow *= 0.14 + 2.0 * edge * edge;
+        // The less it colours the body, the closer it keeps to the rim.
+        let rim = edge * edge;
+        glow *= 0.35 * me.face.y + 2.0 * rim * mix(rim, 1.0, min(2.5 * me.face.y, 1.0));
 #ifndef PREPASS_PIPELINE
         glow *= 1.0 - 0.45 * (0.5 + 0.5 * cos(globals.time * beat * 6.2831853)) * step(0.01, beat);
 #endif
