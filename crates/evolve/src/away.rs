@@ -214,8 +214,9 @@ struct Part {
 struct Card {
     epoch: u64,
     made: i64,
-    /// How long it tells of, s by the clock and s of the world's time; and the same in words.
-    span: (i64, f64),
+    /// Since when it tells what happened, by the clock and in the world's time; and how long that
+    /// was, in words.
+    since: (i64, f64),
     when: String,
     parts: Vec<Part>,
     /// Not on screen yet.
@@ -226,7 +227,7 @@ impl Card {
     fn new(mark: &Mark, snap: &Snapshot, wall: i64) -> Self {
         let span = (wall - mark.wall, snap.time - mark.time);
         let days = (day_number(&snap.params, mark.time), day_number(&snap.params, snap.time));
-        Self { epoch: snap.world_epoch, made: wall, span, when: when_text(span, days), parts: summary(mark, snap), unseen: true }
+        Self { epoch: snap.world_epoch, made: wall, since: (mark.wall, mark.time), when: when_text(span, days), parts: summary(mark, snap), unseen: true }
     }
 }
 
@@ -248,9 +249,16 @@ fn span_text(s: f64) -> String {
         0..120 => format!("{s} s"),
         120..600 => format!("{m} min {} s", s % 60),
         600..3600 => format!("{m} min"),
+        3600..172_800 if m % 60 == 0 => format!("{h} h"),
         3600..172_800 => format!("{h} h {} min", m % 60),
         _ => format!("{} days {} h", h / 24, h % 24),
     }
+}
+
+/// What something was before: "up from 12". (Words: the font has no arrow.)
+fn from_text(then: u64, now: u64) -> String {
+    let way = if now > then { "up" } else { "down" };
+    if then == 0 { "up from none".into() } else { format!("{way} from {}", count_text(then)) }
 }
 
 /// A count with its thousands set apart.
@@ -312,11 +320,11 @@ fn alive(mark: &Mark, snap: &Snapshot) -> Option<Line> {
     Some(Line {
         label: "Alive",
         color: None,
-        figure: if then == now { count(now) } else { format!("{} → {}", count(then), count(now)) },
-        rest: match (between.is_empty(), then == now) {
-            (true, true) => ", as before".into(),
-            (true, false) => String::new(),
-            (false, _) => format!(", after {}", between.join(" and ")),
+        figure: count(now),
+        rest: {
+            let before = if then == now { "as before".to_string() } else { from_text(then as u64, now as u64) };
+            let after = if between.is_empty() { String::new() } else { format!(", after {}", between.join(" and ")) };
+            format!(", {before}{after}")
         },
         goes: Some(Goes::Reports(&["alive"])),
     })
@@ -360,9 +368,10 @@ fn died(mark: &Mark, snap: &Snapshot) -> Option<Line> {
 }
 
 fn generation(mark: &Mark, snap: &Snapshot) -> Option<Line> {
-    let (then, now) = (mark.stats.max_generation, snap.stats.max_generation);
-    let figure = format!("{then} → {now}");
-    (now > then).then(|| Line { label: "Generation", color: None, figure, rest: String::new(), goes: Some(Goes::Reports(&["generation"])) })
+    let (then, now) = (mark.stats.max_generation as u64, snap.stats.max_generation as u64);
+    let rest = format!(", {}", from_text(then, now));
+    // (A single one more is next to nothing, and may have come from the zoo.)
+    (now > then + 1).then(|| Line { label: "Generation", color: None, figure: count_text(now), rest, goes: Some(Goes::Reports(&["generation"])) })
 }
 
 /// Settings that aren't what they were: somebody else has been at them (over MCP).
@@ -384,10 +393,10 @@ fn settings(mark: &Mark, snap: &Snapshot) -> Option<Line> {
     let changed: Vec<_> = then.iter().zip(&now).filter(|(a, b)| a != b).collect();
     let (figure, rest) = match changed.as_slice() {
         [] => return None,
-        [(a, b)] => (format!("{} {} → {}", a.0, a.1, b.1), String::new()),
+        [(a, b)] => (format!("{} {}", b.0, b.1), format!(", was {}", a.1)),
         [(a, _), (b, _), more @ ..] => (format!("{} changed", changed.len()), format!(": {}, {}{}", a.0, b.0, if more.is_empty() { "" } else { "…" })),
     };
-    Some(Line { label: "Settings", color: None, figure, rest, goes: Some(Goes::Reports(&["alive"])) })
+    Some(Line { label: "Settings", color: None, figure, rest, goes: None })
 }
 
 /// Lines on species and on records there's room for, each.
@@ -402,7 +411,8 @@ fn species(mark: &Mark, snap: &Snapshot) -> Vec<Line> {
         return Vec::new(); // told apart another way now
     }
     let many = (MANY as u32).max((SHARE * mark.alive.max(snap.creatures.len()) as f32) as u32);
-    // One that has grown into another since didn't die out: the two are counted as one all along.
+    // One that goes on in another (having grown into it, or come again) didn't die out: they're
+    // counted as one all along.
     let is_now = |old: &SpeciesInfo, s: &SpeciesInfo| s.id == old.id || s.took_in.contains(&old.id);
     let then = |s: &SpeciesInfo| mark.species.iter().filter(|old| is_now(old, s)).map(|old| old.count).sum();
     let gone = mark.species.iter().filter(|old| !snap.species.iter().any(|s| is_now(old, s))).map(|s| (s, s.count, 0));
@@ -412,25 +422,29 @@ fn species(mark: &Mark, snap: &Snapshot) -> Vec<Line> {
     all.truncate(MOST);
     all.into_iter()
         .map(|(s, a, b)| {
-            let kind = format!(" {}", kind_text(s));
-            let from_to = || format!("{} → {}", count_text(a as u64), count_text(b as u64));
+            let kind = format!(" {}", kind_text(s, if b > 0 { b } else { a }));
+            let from = || format!("{kind}, {}", from_text(a as u64, b as u64));
             let (label, figure, rest) = match (a, b) {
                 (_, 0) => ("Gone", format!("all {}", count_text(a as u64)), kind),
-                (0, _) if s.since > mark.time => ("New", count_text(b as u64), format!("{kind}, since day {}", day_number(&snap.params, s.since))),
-                _ if a < b => ("Risen", from_to(), kind),
-                _ => ("Fallen", from_to(), kind),
+                (0, _) if s.since > mark.time => {
+                    let day = |t: f64| day_number(&snap.params, t);
+                    let since = if day(mark.time) == day(snap.time) { String::new() } else { format!(", since day {}", day(s.since)) };
+                    ("New", count_text(b as u64), format!("{kind}{since}"))
+                }
+                _ => (if a < b { "Risen" } else { "Fallen" }, count_text(b as u64), from()),
             };
             Line { label, color: Some(s.color), figure, rest, goes: (b > 0).then_some(Goes::Species(s.id)) }
         })
         .collect()
 }
 
-/// What a species is like: "plant-eaters with 4 limbs".
-fn kind_text(s: &SpeciesInfo) -> String {
+/// What a species, so many of it, is like: "plant-eaters with 4 limbs".
+fn kind_text(s: &SpeciesInfo, count: u32) -> String {
+    let eaters = format!("{}{}", eater(s.mean_diet), if count == 1 { "" } else { "s" });
     match s.limbs {
-        0 => format!("limbless {}s", eater(s.mean_diet)),
-        1 => format!("{}s with 1 limb", eater(s.mean_diet)),
-        n => format!("{}s with {n} limbs", eater(s.mean_diet)),
+        0 => format!("limbless {eaters}"),
+        1 => format!("{eaters} with 1 limb"),
+        n => format!("{eaters} with {n} limbs"),
     }
 }
 
@@ -441,6 +455,7 @@ fn records(mark: &Mark, snap: &Snapshot) -> Vec<Line> {
     }
     let (was, is) = (&mark.records, &snap.records);
     let plain = |v: f32| count_text(v as u64);
+    // (One child or one kill is no feat, though there were none before.)
     let all: [(&'static str, Best, Best, &dyn Fn(f32) -> String); 6] = [
         ("Oldest", was.age, is.age, &|v| span_text(v as f64)),
         ("Most children", was.children, is.children, &plain),
@@ -453,11 +468,15 @@ fn records(mark: &Mark, snap: &Snapshot) -> Vec<Line> {
     for (label, was, is, text) in all {
         // One who already held it going on a little is no news.
         let (outdone, enough) = (is.value / was.value.max(1e-6), if is.id == was.id { 1.5 } else { 1.1 });
-        if outdone < enough || is.value <= 0.0 || text(is.value) == text(was.value) {
+        if outdone < enough || is.value < 2.0 || text(is.value) == text(was.value) {
             continue;
         }
         let before = if was.value > 0.0 { format!("{} before", text(was.value)) } else { "none before".into() };
         let living = snap.creatures.iter().any(|c| c.id == is.id);
+        // What one is born with is no feat: much that falls from the sky is huge, and dead at once.
+        if !living && matches!(label, "Biggest brain" | "Heaviest") {
+            continue;
+        }
         let rest = format!(" ({before}), #{}{}", is.id, if living { "" } else { ", now dead" });
         beaten.push((outdone, Line { label, color: None, figure: text(is.value), rest, goes: living.then_some(Goes::Creature(is.id)) }));
     }
@@ -467,6 +486,8 @@ fn records(mark: &Mark, snap: &Snapshot) -> Vec<Line> {
 
 const TITLE: &str = "While you were away";
 const WIDTH: f32 = 430.0;
+/// Round the text of a line, which lights up under the mouse.
+const PAD: egui::Vec2 = egui::vec2(6.0, 2.5);
 
 /// The card, until it's closed. A line that leads somewhere goes there and folds the card out of
 /// the way, to be opened again for the next. It keeps out of a film being made.
@@ -486,9 +507,10 @@ pub fn card(
     };
     let mut window = theme::window(ctx, TITLE, Place::Middle, egui::vec2(WIDTH, 0.0));
     if director.active && !director.panels {
-        // Under the clock, which with the panels up is in the toolbar.
+        // Under the clock, which with the panels up is in the toolbar, and the paused notice.
         let left = ctx.content_rect().center().x - 0.5 * WIDTH - 13.0;
-        window = window.default_pos(egui::pos2(left.max(6.0), theme::below_clock(ctx)));
+        let paused = if snap.paused { 44.0 } else { 0.0 };
+        window = window.default_pos(egui::pos2(left.max(6.0), theme::below_clock(ctx) + paused));
     }
     let fold = |open: bool| {
         let mut state = CollapsingState::load_with_default_open(ctx, theme::window_id(ctx, TITLE).with("collapsing"), true);
@@ -500,7 +522,7 @@ pub fn card(
     }
     let mut open = true;
     let shown = window.open(&mut open).show(ctx, |ui| {
-        theme::note(ui, card.when.as_str());
+        aligned(ui, |ui| theme::note(ui, card.when.as_str()));
         let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0;
         egui::ScrollArea::vertical().max_height(room.max(80.0)).show(ui, |ui| lines(ui, card, snap)).inner
     });
@@ -512,7 +534,10 @@ pub fn card(
             director.toggle();
         }
         match goes {
-            Goes::Reports(metrics) => reports.show(metrics, card.span.0 as f64 / 3600.0, card.span.1 / 60.0),
+            // (Up to now: the card may have been open for hours.)
+            Goes::Reports(metrics) => {
+                reports.show(metrics, (record::now_wall() - card.since.0) as f64 / 3600.0, (snap.time - card.since.1) / 60.0);
+            }
             Goes::Species(_) | Goes::Creature(_) => {
                 link.cmd(Command::Select(whom(goes, snap)));
                 cam.follow = true;
@@ -543,7 +568,7 @@ fn lines(ui: &mut egui::Ui, card: &Card, snap: &Snapshot) -> Option<Goes> {
         if !part.title.is_empty() {
             ui.separator();
             ui.add_space(4.0);
-            theme::column_title(ui, &part.title);
+            aligned(ui, |ui| theme::column_title(ui, &part.title));
             ui.add_space(2.0);
         }
         for line in &part.lines {
@@ -559,12 +584,17 @@ fn lines(ui: &mut egui::Ui, card: &Card, snap: &Snapshot) -> Option<Goes> {
     went
 }
 
+/// Something that begins where the text of the lines does.
+fn aligned(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> egui::Response) {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: PAD.x as i8, ..Default::default() }).show(ui, add);
+}
+
 /// One line, the figure standing out. True when it's clicked, if it leads anywhere.
 fn row(ui: &mut egui::Ui, line: &Line, leads: Option<Goes>) -> bool {
     const LABEL: f32 = 104.0;
     const SWATCH: f32 = 18.0;
     const ARROW: f32 = 14.0;
-    let pad = egui::vec2(6.0, 2.5);
+    let pad = PAD;
     let font = egui::TextStyle::Body.resolve(ui.style());
     let width = ui.available_width();
     let left = pad.x + LABEL + if line.color.is_some() { SWATCH } else { 0.0 };
@@ -696,7 +726,7 @@ pub mod tests {
         frames(&mut a, 2, &later, 50 * MIN, true, true, false);
         assert!(a.card.is_none(), "not surely back yet, though the mouse moved");
         frames(&mut a, 1, &later, 50 * MIN, true, false, false);
-        assert_eq!(a.said()[..2], ["50 min by the clock, 1 h 6 min in the world: day 2 to 6".to_string(), "Alive  50 → 60, after a low of 39 on day 2".into()]);
+        assert_eq!(a.said()[..2], ["50 min by the clock, 1 h 6 min in the world: day 2 to 6".to_string(), "Alive  60, up from 50, after a low of 39 on day 2".into()]);
         // Being read, it stays as it is, and from now on there's nothing missed.
         frames(&mut a, 9, &world(61, 5060.0), 51 * MIN, true, true, false);
         assert_eq!(a.card.as_ref().unwrap().made, 50 * MIN);
@@ -709,7 +739,8 @@ pub mod tests {
         for (hidden, back) in [(10, 45), (46, 100)] {
             frames(&mut a, 3, &world(50, hidden as f64 * 60.0 + 1000.0), hidden * MIN, false, false, false);
             frames(&mut a, 9, &world(50, back as f64 * 60.0 + 1000.0), back * MIN, true, false, false);
-            assert_eq!(a.card.as_ref().unwrap().span, (back * MIN, back as f64 * 60.0));
+            let card = a.card.as_ref().unwrap();
+            assert_eq!((card.made, card.since), (back * MIN, (0, 1000.0)));
         }
     }
 
@@ -739,7 +770,7 @@ pub mod tests {
         assert!(a.card.is_none());
         frames(&mut a, 3, &world(50, 8000.0), 90 * MIN, false, false, true);
         frames(&mut a, 3, &world(50, 9000.0), 130 * MIN, true, false, true);
-        assert_eq!(a.card.as_ref().unwrap().span.0, 41 * MIN, "since it was last in sight");
+        assert_eq!(a.card.as_ref().unwrap().since.0, 89 * MIN, "since it was last in sight");
         frames(&mut a, 3, &world(50, 9000.0), 131 * MIN, true, false, true);
         assert_eq!(a.mark.as_ref().unwrap().wall, 89 * MIN, "nobody has seen the card yet, for all that's known");
     }
@@ -796,10 +827,10 @@ pub mod tests {
         snap.stats.max_generation = 131;
         mark.stats.max_generation = 118;
         assert_eq!(told(&mark, &snap)[1..], [
-            "Alive  742 → 760, after a low of 412 on day 2 and a high of 1,310 on day 2",
+            "Alive  760, up from 742, after a low of 412 on day 2 and a high of 1,310 on day 2",
             "Born  812, and 1,904 fell from the sky",
             "Died  2,698: 64% starved, 22% killed",
-            "Generation  118 → 131",
+            "Generation  131, up from 118",
         ]);
         let deaths = |starved, killed, other| {
             let mut s = snap.clone();
@@ -823,12 +854,20 @@ pub mod tests {
         snap.species = vec![kind(1, 210, 4, 0.1, 0.0), kind(3, 96, 6, 0.9, 0.0), kind(9, 60, 1, 0.1, 3000.0), kind(5, 14, 3, 0.1, 0.0)];
         let lines = species(&mark, &snap);
         let said: Vec<String> = lines.iter().map(|l| format!("{} {}{}", l.label, l.figure, l.rest)).collect();
-        assert_eq!(said, ["Gone all 88 omnivores with 2 limbs", "Risen 20 → 96 meat-eaters with 6 limbs", "New 60 plant-eaters with 1 limb, since day 4"]);
+        assert_eq!(said, ["Gone all 88 omnivores with 2 limbs", "Risen 96 meat-eaters with 6 limbs, up from 20", "New 60 plant-eaters with 1 limb, since day 4"]);
         assert_eq!(lines.iter().map(|l| l.goes).collect::<Vec<_>>(), [None, Some(Goes::Species(3)), Some(Goes::Species(9))]);
         // The omnivores grew into the meat-eaters: they aren't gone, and those haven't risen.
         let mut joined = snap.clone();
         joined.species[1].took_in = [2].into();
         assert_eq!(species(&mark, &joined).iter().map(|l| l.label).collect::<Vec<_>>(), ["New", "Risen"]);
+        // All on one day, which the card's first line gives.
+        let mut sudden = snap.clone();
+        (sudden.time, sudden.species[2].since) = (1010.0, 1005.0);
+        assert_eq!(species(&mark, &sudden)[2].rest, " plant-eaters with 1 limb");
+        // One left of a kind is one.
+        let mut fallen = snap.clone();
+        fallen.species[0].count = 1;
+        assert_eq!(species(&mark, &fallen)[0].rest, " plant-eater with 4 limbs, down from 100");
         // It leads to whoever is the best of it by the time it's clicked.
         assert_eq!((whom(Goes::Species(9), &snap), whom(Goes::Species(2), &snap)), (Some(9), None));
         snap.params.species_threshold *= 2.0;
@@ -847,6 +886,11 @@ pub mod tests {
         let said: Vec<String> = lines.iter().map(|l| format!("{} {}{}", l.label, l.figure, l.rest)).collect();
         assert_eq!(said, ["Most children 2 (none before), #8", "Most kills 9 (5 before), #99, now dead", "Oldest 41 min (33 min before), #7"]);
         assert_eq!((lines[0].goes, lines[1].goes), (Some(Goes::Creature(8)), None));
+        // What one was born with is told of the living only.
+        for (id, told) in [(5, true), (77, false)] {
+            snap.records.mass = best(900.0, id);
+            assert_eq!(records(&mark, &snap).iter().any(|l| l.label == "Heaviest"), told);
+        }
         assert_eq!(summary(&mark, &snap).last().unwrap().title, "New records");
         snap.records.since = Some(40_000.0);
         assert_eq!(summary(&mark, &snap).last().unwrap().title, "New records (kept since day 45)");
@@ -859,7 +903,7 @@ pub mod tests {
         let said = |snap: &Snapshot| settings(&mark, snap).map(|l| l.figure + &l.rest);
         assert_eq!(said(&snap), None);
         snap.params.lifespan = 800.0;
-        assert_eq!(said(&snap).unwrap(), "Lifespan 500 → 800");
+        assert_eq!(said(&snap).unwrap(), "Lifespan 800, was 500");
         snap.params.species_threshold = 0.4;
         assert!(said(&snap).unwrap().starts_with("2 changed: "));
         snap.params.plant_lifespan += 1.0;
@@ -873,21 +917,49 @@ pub mod tests {
         for cause in 0..5 {
             let mut s = snap.clone();
             let t = &mut s.stats;
-            (t.births, t.max_generation) = (1, 1);
+            (t.births, t.max_generation) = (1, 2);
             *[&mut t.deaths_starved, &mut t.deaths_killed, &mut t.deaths_old, &mut t.deaths_drowned, &mut t.deaths_thirst][cause] = 1;
             s.params.lifespan += 1.0;
             let parts = summary(&mark, &s);
             assert_eq!(parts[0].lines.len(), 5);
-            for l in &parts[0].lines {
+            for l in parts[0].lines.iter().filter(|l| l.label != "Settings") {
                 let Some(Goes::Reports(metrics)) = l.goes else { panic!("{l:?}") };
                 assert!(metrics.iter().all(|m| record::metric(m).is_some()), "{metrics:?}");
             }
         }
     }
 
+    /// Of what's missing in the font the screen shows an empty box.
+    #[test]
+    fn the_font_has_all_it_says() {
+        let mut snap = world(60, 9000.0);
+        let kind = |id, count, since| SpeciesInfo { id, count, since, ..SpeciesInfo::default() };
+        snap.species = vec![kind(1, 40, 0.0), kind(2, 20, 5000.0)];
+        let mut mark = Mark { time: 0.0, alive: 90, ..Mark::of(&snap, 0) };
+        mark.species = vec![kind(1, 4, 0.0), kind(3, 80, 0.0)];
+        mark.records.since = Some(100.0);
+        snap.records = Records { age: Best { value: 2460.0, id: 3, time: 1.0 }, mass: Best { value: 400.0, id: 99, time: 1.0 }, ..mark.records };
+        (snap.stats.births, snap.stats.rained, snap.stats.deaths_starved, snap.stats.max_generation) = (1200, 9, 70, 12);
+        snap.params.lifespan = 900.0;
+        let mut said = told(&mark, &snap);
+        assert!(said.len() > 11, "{said:?}");
+        snap.params.plant_lifespan += 1.0;
+        snap.params.day_length *= 2.0;
+        said.extend(told(&mark, &snap));
+        said.push(format!("{TITLE}›"));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let font = egui::FontId::proportional(14.0);
+        for s in said {
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, &s)), "{s}");
+        }
+        assert!(!ctx.fonts_mut(|f| f.has_glyphs(&font, "→")));
+    }
+
     #[test]
     fn spans_and_counts_read_well() {
-        assert_eq!([95.0, 500.0, 2460.0, 11_520.0, 190_800.0].map(span_text), ["95 s", "8 min 20 s", "41 min", "3 h 12 min", "2 days 5 h"]);
+        assert_eq!([95.0, 500.0, 2460.0, 11_520.0, 14_400.0, 190_800.0].map(span_text), ["95 s", "8 min 20 s", "41 min", "3 h 12 min", "4 h", "2 days 5 h"]);
         assert_eq!([0, 999, 1000, 26_981, 1_234_567].map(count_text), ["0", "999", "1,000", "26,981", "1,234,567"]);
         assert_eq!(when_text((11_520, 11_000.0), (41, 41)), "3 h 12 min, day 41");
         assert_eq!(when_text((11_520, 9660.0), (41, 44)), "3 h 12 min by the clock, 2 h 41 min in the world: day 41 to 44");

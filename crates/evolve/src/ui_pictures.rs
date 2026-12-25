@@ -281,7 +281,7 @@ fn every_window_at_every_size() {
     let after = (0..3).map(|_| look(true, 4 * 3600)).last().unwrap();
     println!("the card says {:#?}", away.said());
     for s in [&before, &after] {
-        let kinds: Vec<_> = s.species.iter().map(|k| (k.id, k.count, k.limbs, k.mean_diet, k.since)).collect();
+        let kinds: Vec<_> = s.species.iter().map(|k| (k.id, k.count, k.limbs, k.mean_diet, k.since, k.took_in.to_vec())).collect();
         println!("at {:.0} s, day {}: {} alive, {:?}\n{:?}\n{kinds:?}", s.time, s.day, s.creatures.len(), s.stats, s.records);
     }
     if alone > 5 {
@@ -323,6 +323,24 @@ fn every_window_at_every_size() {
     sc.run(6);
     let keys = KeysInUse::of(&sc.ctx);
     assert!(sc.cam.follow && !keys.dismissable && !keys.control && !keys.typing, "{keys:?}");
+    // A line of the card of what happened while nobody was here leads there, and folds the card.
+    for (line, creature) in [("Died", false), ("Oldest", true)] {
+        sc.fresh([1600, 831], 1.0);
+        sc.st.away = crate::away::Away::eventful(&sc.snap);
+        sc.run(2);
+        assert!(!sc.st.reports.open && !sc.cam.follow && sc.texts.iter().any(|t| t.0.starts_with("3 h 12 min")));
+        sc.click(line);
+        assert_eq!((sc.st.reports.open, sc.cam.follow), (!creature, creature), "{line}");
+        assert!(!sc.texts.iter().any(|t| t.0.starts_with("3 h 12 min")) && sc.texts.iter().any(|t| t.0 == "While you were away"));
+        let first = sc.snap.creatures[0].id;
+        if creature {
+            let followed = |s: &Snapshot| s.selected.as_ref().is_some_and(|d| d.id == first);
+            assert!((0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                followed(&sc.link.0.snapshot())
+            }));
+        }
+    }
     let only = std::env::var("EVOLVE_UI_ONLY").unwrap_or_default();
     let sizes: [(&str, [usize; 2], f32); 9] = [
         ("090", [1600, 831], 0.9),
