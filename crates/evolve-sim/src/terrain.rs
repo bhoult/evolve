@@ -121,9 +121,10 @@ const SLUMP_BUDGET: usize = 2_000_000;
 /// Less than this isn't worth sliding, m: a slide creeps to rest ever slower, and following it
 /// down to a hundredth of a millimeter took nearly twice as long.
 const SLIDE_LEAST: f32 = 2e-4;
-/// Blocks looked over in each go besides those that changed: every 3 minutes or so all of a
-/// terrain of 5000 points a side.
-const ROUND_BLOCKS: usize = 16;
+/// Blocks looked over in each go besides those that changed: all of a terrain of 5000 points a
+/// side in 50 s. (With 16 of them slopes grew too steep faster than they were found; with 64 a
+/// tenth as many are left as when one box was swept, for 3 ms a go.)
+const ROUND_BLOCKS: usize = 64;
 /// Grid points along a side of each block that `slump` settles on its own.
 const SLIDE_BLOCK: usize = 64;
 
