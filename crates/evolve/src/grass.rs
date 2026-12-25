@@ -4,7 +4,7 @@
 //! (grass.wgsl) from a small window of the terrain around the camera, so nothing here touches
 //! single blades. Tiles farther away are drawn with fewer of the same blades.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Aabb;
@@ -77,8 +77,9 @@ struct Grass {
     /// One per entry of `LEVELS`.
     meshes: Vec<Handle<Mesh>>,
     buffer: Buffer,
-    /// What the buffer holds: the terrain, the spot it's centered on, and when it was filled.
-    from: Option<(Arc<Terrain>, Vec2, f64)>,
+    /// What the buffer holds: the terrain (only to know it by: kept, an old copy of a big one is
+    /// 100s of MB) and its points a side, the spot it's centered on, and when it was filled.
+    from: Option<(Weak<Terrain>, usize, Vec2, f64)>,
     window: Window,
 }
 
@@ -302,18 +303,16 @@ fn update_grass(
             tile.square = None;
             vis.set_if_neq(Visibility::Hidden);
         }
-        // Not kept while there's nothing to draw from it: an old terrain can be 100s of MB.
-        grass.from = None;
         return;
     }
     let now = time.elapsed_secs_f64();
-    let stale = grass.from.as_ref().is_none_or(|(from, at, when)| {
-        at.distance(flat) > MARGIN * 0.7 || !Arc::ptr_eq(from, t) && (now - when > REFRESH || from.res != t.res)
+    let stale = grass.from.as_ref().is_none_or(|(from, res, at, when)| {
+        at.distance(flat) > MARGIN * 0.7 || from.as_ptr() != Arc::as_ptr(t) && (now - when > REFRESH || *res != t.res)
     });
     if stale {
         grass.window = window(t, flat);
         queue.write_buffer(&grass.buffer, 0, &grass.window.bytes());
-        grass.from = Some((t.clone(), flat, now));
+        grass.from = Some((Arc::downgrade(t), t.res, flat, now));
     }
     let at = (flat / TILE).floor().as_ivec2();
     for (mut tile, mut transform, mut vis, mut mesh, mut aabb) in &mut tiles {

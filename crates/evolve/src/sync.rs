@@ -2,7 +2,8 @@
 //! meat and obstacle, created as things are born and destroyed as they die (a dead creature
 //! fades out where it fell first).
 
-use std::collections::{HashMap, HashSet};
+// (Quicker to look things up in than the standard ones: a big world's 12,000 plants are, every frame.)
+use bevy::platform::collections::{HashMap, HashSet};
 
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::prelude::*;
@@ -381,7 +382,7 @@ fn sync_creatures(
     let gone: Vec<u64> = mirror
         .creatures
         .keys()
-        .filter(|id| !alive.contains(id))
+        .filter(|id| !alive.contains(*id))
         .copied()
         .collect();
     // A dead creature doesn't just vanish: its body stays where it fell, no longer clickable,
@@ -651,6 +652,7 @@ fn sync_trees(
     mut transforms: Query<&mut Transform>,
     mut hung: ResMut<HungFruit>,
 ) {
+    let _cost = crate::FrameCost::start("sync_trees");
     let snap = &snap.0;
     let mirror = &mut *mirror;
     let mut place = |map: &mut HashMap<u64, Entity>, id: u64, tf: Transform, spawn: &mut dyn FnMut(Transform) -> Entity| {
