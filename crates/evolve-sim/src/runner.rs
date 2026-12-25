@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::autosave::{Autosave, Policy, is_autosave};
 use crate::commands::Command;
 use crate::math::Vec3;
 use crate::zoo::{Offers, RainDraw, SharedZoo, Zoo, ZooMeta};
@@ -32,6 +33,12 @@ pub enum Control {
     /// The app is going down and nobody chose that: saves the world among the rescued ones in this
     /// folder if there's anything to lose, and answers once that's done.
     Rescue(PathBuf, Sender<()>),
+    /// Save the world on screen by itself every so often, on these terms; None (as it starts out)
+    /// for not at all.
+    Autosave(Option<Policy>),
+    /// Whether anybody sees the world (as it starts out). While nobody does, less is done for the
+    /// screen; the world goes on all the same.
+    Watched(bool),
     Load(PathBuf),
     /// Load a world, then set these parameters on it (by name, as `--set` gives them). For the
     /// start: the world it replaces only keeps the place, and is never saved if the load fails.
@@ -78,6 +85,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self { snapshot: Mutex::new(Arc::new(Snapshot::default())), busy: Mutex::new(None), stand_in: AtomicBool::new(false) }
+    }
+
     fn busy(&self, what: Option<&str>) {
         if let Ok(mut b) = self.busy.lock() {
             *b = what.map(|w| (w.to_string(), Instant::now()));
@@ -98,11 +109,7 @@ impl Runner {
 
     fn start_with(sim: Sim, zoo: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            snapshot: Mutex::new(Arc::new(Snapshot::default())),
-            busy: Mutex::new(None),
-            stand_in: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new());
         let s2 = shared.clone();
         let thread = std::thread::Builder::new()
             .name("evolve-sim".into())
@@ -149,14 +156,18 @@ impl Runner {
     pub fn alive(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
+
+    /// Ends the simulation, once a save under way is written. False if it had ended before, by a
+    /// panic.
+    pub fn stop(&mut self) -> bool {
+        let _ = self.tx.send(Control::Quit);
+        self.thread.take().is_none_or(|t| t.join().is_ok())
+    }
 }
 
 impl Drop for Runner {
     fn drop(&mut self) {
-        let _ = self.tx.send(Control::Quit);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.stop();
     }
 }
 
@@ -185,12 +196,16 @@ impl Caches {
 
     /// Takes fresh copies of what changed; returns how long copying the terrain took, ms, if it
     /// was copied.
-    fn refresh(&mut self, sim: &Sim) -> Option<f32> {
+    fn refresh(&mut self, sim: &Sim, watching: Watching) -> Option<f32> {
         // The screen's copy of the ground: four times a second, less often on a big terrain (a
         // second at 5000 a side). The copy shares its layers with the world's until the world
         // changes one, which then copies just that layer (`terrain::Layer`).
         let points = sim.terrain.heights.len() as f32;
-        let every = Duration::from_secs_f32((points / 25.0e6).max(0.25));
+        let every = match watching {
+            Watching::Yes => Duration::from_secs_f32((points / 25.0e6).max(0.25)),
+            Watching::No => UNSEEN_GROUND,
+            Watching::Again => Duration::ZERO,
+        };
         let mut copied = None;
         if sim.terrain.version != self.terrain_version && self.terrain_at.elapsed() >= every {
             let start = Instant::now();
@@ -209,6 +224,22 @@ impl Caches {
     }
 }
 
+/// Whether anybody sees the world, or does so again and mustn't see an old one.
+#[derive(Clone, Copy, PartialEq)]
+enum Watching {
+    Yes,
+    No,
+    Again,
+}
+
+/// How often the screen is told of a world nobody sees: about as often as its window is drawn
+/// (once a second), and for whoever asks for a picture over MCP.
+const UNSEEN: Duration = Duration::from_millis(500);
+/// And how often it gets the ground, which it wouldn't take in sooner (`HIDDEN_EVERY` in the app's
+/// scene.rs). Each copy costs a big world more than itself: the water copies every layer it
+/// changes that's still shared with the screen, 100 MB each at 5000 a side.
+const UNSEEN_GROUND: Duration = Duration::from_secs(10);
+
 /// How full GPU brain memory may get before it holds the brain price up like a busy GPU does (the
 /// price rises while memory is fuller than this, and falls more slowly as memory nears it).
 pub const MEMORY_TARGET: f32 = 0.9;
@@ -221,9 +252,13 @@ const WORTH_RESCUING: Duration = Duration::from_secs(60);
 struct Keeping {
     /// A save being compressed and written on other threads, and who asked for it (over MCP).
     saving: Option<(save::Saving, Option<Reply>)>,
+    /// The saves it makes by itself. Kept apart, as nobody waits for those.
+    autosave: Autosave,
     /// When the world was started or loaded, or last let go by a save that worked: what came after
     /// is only here.
     since: Instant,
+    /// The world's own time then, s.
+    since_time: f64,
     /// When somebody last changed it by hand.
     changed: Option<Instant>,
     /// The world only keeps the place of one that didn't load: saved, it would replace a real one.
@@ -231,14 +266,20 @@ struct Keeping {
 }
 
 impl Keeping {
-    fn new() -> Self {
-        Self { saving: None, since: Instant::now(), changed: None, stand_in: false }
+    fn new(sim: &Sim) -> Self {
+        Self { saving: None, autosave: Autosave::default(), since: Instant::now(), since_time: sim.time, changed: None, stand_in: false }
     }
 
-    /// Another world has taken the place of the last.
-    fn begin(&mut self, shared: &Shared, stand_in: bool) {
-        (self.since, self.changed, self.stand_in) = (Instant::now(), None, stand_in);
+    /// Another world has taken the place of the last: loaded from this file, or new.
+    fn begin(&mut self, shared: &Shared, sim: &Sim, from: Option<&Path>, stand_in: bool) {
+        (self.since, self.since_time, self.changed, self.stand_in) = (Instant::now(), sim.time, None, stand_in);
+        self.autosave.another_world(from.and_then(|p| p.metadata().ok()).map(|m| m.len()));
         shared.stand_in.store(stand_in, Ordering::Relaxed);
+    }
+
+    /// The world as it was then is on the disk.
+    fn kept(&mut self, let_go: Instant, time: f64) {
+        (self.since, self.since_time) = (let_go, time);
     }
 
     /// Turns the world into bytes for a save (it waits for that) and leaves them to be written on
@@ -250,7 +291,11 @@ impl Keeping {
             Err("this islet only stands in for the world that didn't load".to_string())
         } else if save::is_rescued(path) {
             Err(format!("worlds evolve rescues itself go by the name {}, pick another", path.file_stem().unwrap_or_default().display()))
+        } else if is_autosave(path) {
+            Err(format!("worlds evolve saves by itself go by the name {}, pick another", path.file_stem().unwrap_or_default().display()))
         } else {
+            // (It would hold the same world, a little older.)
+            self.autosave.drop_it();
             save::begin(sim, path)
         };
         match begun {
@@ -275,8 +320,9 @@ impl Keeping {
         let Some((saving, reply)) = self.saving.take() else {
             return true;
         };
-        let (held, let_go) = (saving.held, saving.let_go);
+        let (held, let_go, time) = (saving.held, saving.let_go, saving.time);
         let r = saving.wait().map(|(path, bytes)| {
+            self.autosave.takes(bytes);
             format!(
                 "{} ({:.1} MB; the world waited {:.1} s, writing took {:.1} s more)",
                 path.display(),
@@ -291,7 +337,7 @@ impl Keeping {
         }
         let saved = r.is_ok();
         if saved {
-            self.since = let_go;
+            self.kept(let_go, time);
         }
         if let Some(reply) = reply {
             let _ = reply.send(r.map(|m| format!("saved {m}")));
@@ -303,9 +349,48 @@ impl Keeping {
     /// said of it, which would go with the world. If it failed this world is nowhere else, so it
     /// had better stay.
     fn make_way(&mut self, sim: &mut Sim, events: &mut Vec<String>) -> Result<(), String> {
+        self.autosave.drop_it();
         let saved = self.finish(sim);
         events.append(&mut sim.events);
         if saved { Ok(()) } else { Err("the world on screen couldn't be saved first, so it stays".into()) }
+    }
+
+    /// Takes in an autosave that's been written, or waits for one that's under way.
+    fn autosaved(&mut self, sim: &mut Sim, wait: bool) {
+        match self.autosave.take(wait) {
+            // (Unless the world has been kept since, or it's of the one before.)
+            Some(Ok(done)) if done.let_go > self.since => {
+                self.autosave.kept(&done);
+                self.kept(done.let_go, done.time);
+            }
+            Some(Err(why)) => report(sim, why),
+            _ => {}
+        }
+    }
+
+    /// When the world was last kept, and the world's own time then. (What's changed by hand is
+    /// worth saving however little time has passed in it since: it may be paused.)
+    fn last_kept(&self) -> (Instant, f64) {
+        let by_hand = self.changed.is_some_and(|c| c > self.since);
+        (self.since, if by_hand { f64::NEG_INFINITY } else { self.since_time })
+    }
+
+    /// Saves the world by itself, if that's wanted and it's time.
+    fn save_by_itself(&mut self, sim: &mut Sim, watched: bool) {
+        if !self.stand_in
+            && self.saving.is_none()
+            && let Some(why) = self.autosave.start_if_due(sim, self.last_kept(), watched)
+        {
+            report(sim, why);
+        }
+    }
+
+    /// Finishes what's to be finished before the simulation ends.
+    fn end(&mut self, sim: &mut Sim) {
+        self.autosave.drop_it();
+        self.finish(sim);
+        // Its file is cleared away.
+        self.autosaved(sim, true);
     }
 
     /// Why the world isn't worth rescuing, if it isn't.
@@ -324,7 +409,18 @@ impl Keeping {
     fn rescue(&mut self, sim: &mut Sim, shared: &Shared, dir: &Path) {
         shared.busy(Some("Saving the world"));
         self.finish(sim);
-        match self.nothing_to_lose(Instant::now()) {
+        // Less is left to write of an autosave under way than there would be of a new save, so
+        // that's the quickest way to have the world safe. What has happened since is then judged
+        // like after any save, and rescued too if it's worth it and there's time.
+        self.autosave.hurry();
+        self.autosaved(sim, true);
+        let room = |bytes| save::room_to_rescue(dir, bytes, crate::machine::disk_free(dir));
+        let why_not = match self.nothing_to_lose(Instant::now()) {
+            Some(why) => Some(why.to_string()),
+            // (Not known before a new world's first save. Then it's tried.)
+            None => self.autosave.bytes().and_then(|bytes| room(bytes).err()),
+        };
+        match why_not {
             Some(why) => tell(&format!("the world isn't saved before closing: {why}")),
             None => {
                 tell("saving the world before closing (a big one takes a while)");
@@ -343,7 +439,7 @@ impl Keeping {
 
 /// A line in the app's log. (Not `eprintln!`, which panics when the terminal it goes to is gone:
 /// the world must outlive that.)
-fn tell(text: &str) {
+pub(crate) fn tell(text: &str) {
     let _ = writeln!(std::io::stderr(), "evolve: {text}");
 }
 
@@ -399,7 +495,8 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
     // world's best, and reading a new rain sample after.
     let mut zoo_offer: Option<JoinHandle<()>> = None;
     let mut rain_draw: Option<JoinHandle<(u64, Vec<(crate::genome::Genome, u32)>)>> = None;
-    let mut keeping = Keeping::new();
+    let mut keeping = Keeping::new(&sim);
+    let mut watching = Watching::Yes;
     // A world that hasn't started yet (not a loaded one) begins with zoo creatures.
     if sim.tick == 0 && sim.creatures.is_empty() {
         crate::zoo::seed_world(&zoo, &mut sim);
@@ -414,6 +511,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
         if keeping.saving.as_ref().is_some_and(|(s, _)| s.is_finished()) {
             keeping.finish(&mut sim);
         }
+        keeping.autosaved(&mut sim, false);
         // Background worlds must exist before commands that target them are handled.
         sync_workers(&mut workers, &sim, speed, paused, &board, &zoo);
         let mut reset_islands = false;
@@ -430,7 +528,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                     if let Some(h) = zoo_offer.take() {
                         let _ = h.join();
                     }
-                    keeping.finish(&mut sim);
+                    keeping.end(&mut sim);
                     crate::record::flush();
                     return;
                 }
@@ -461,13 +559,17 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                     keeping.rescue(&mut sim, &shared, &dir);
                     let _ = done.send(());
                 }
+                Ok(Control::Autosave(policy)) => keeping.autosave.policy = policy,
+                Ok(Control::Watched(true)) if watching == Watching::No => watching = Watching::Again,
+                Ok(Control::Watched(true)) => {}
+                Ok(Control::Watched(false)) => watching = Watching::No,
                 Ok(Control::Load(path)) => {
                     shared.busy(Some("Loading the world"));
                     // (A save still being written may be the one asked for.)
                     match keeping.make_way(&mut sim, &mut events).and_then(|()| save::load(&path)) {
                         Ok(loaded) => {
                             sim = loaded;
-                            keeping.begin(&shared, false);
+                            keeping.begin(&shared, &sim, Some(&path), false);
                             caches = Caches::new(&sim);
                             reset_islands = true;
                             sim.log(format!("Loaded {}", path.display()));
@@ -490,14 +592,14 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                             }
                             loaded.set_params(p);
                             sim = loaded;
-                            keeping.begin(&shared, false);
+                            keeping.begin(&shared, &sim, Some(&path), false);
                             caches = Caches::new(&sim);
                             reset_islands = true;
                             sim.log(format!("Loaded {}", path.display()));
                             sim.record_event(format!("loaded from {}", path.display()));
                         }
                         Err(e) => {
-                            keeping.begin(&shared, true);
+                            keeping.begin(&shared, &sim, None, true);
                             report(&mut sim, format!("Load failed: {e}"));
                         }
                     }
@@ -721,7 +823,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             match keeping.make_way(&mut sim, &mut events) {
                 Ok(()) => {
                     sim = Sim::new(*p);
-                    keeping.begin(&shared, false);
+                    keeping.begin(&shared, &sim, None, false);
                     crate::zoo::seed_world(&zoo, &mut sim);
                     caches = Caches::new(&sim);
                     reset_islands = true;
@@ -766,6 +868,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             }
         }
 
+        keeping.save_by_itself(&mut sim, watching != Watching::No);
         journal.mark("messages, loading and saving");
         if step_once {
             sim.step();
@@ -870,7 +973,13 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
         }
 
         // Slowed down in low priority mode, the screen is fed less often too (it draws less often).
-        if last_publish.elapsed() >= Duration::from_secs_f32(0.015 / share.max(crate::low_priority::FLOOR)) {
+        let every = Duration::from_secs_f32(0.015 / share.max(crate::low_priority::FLOOR));
+        let every = match watching {
+            Watching::Yes => every,
+            Watching::No => every.max(UNSEEN),
+            Watching::Again => Duration::ZERO,
+        };
+        if last_publish.elapsed() >= every {
             last_publish = Instant::now();
             events.append(&mut sim.events);
             if events.len() > 8 {
@@ -891,7 +1000,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                 highlights = Arc::new(h);
             }
             let publish = Instant::now();
-            if let Some(ms) = caches.refresh(&sim) {
+            if let Some(ms) = caches.refresh(&sim, watching) {
                 sim.perf.terrain_copy_ms += (ms - sim.perf.terrain_copy_ms) * 0.2;
             }
             journal.mark("copying the ground for the screen");
@@ -907,7 +1016,11 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                 && let Some(sel) = snap.selected.as_mut()
             {
                 let stale = wiring.as_ref().is_none_or(|(w, made_to, at, took)| {
-                    let every = if *made_to == limits { Duration::from_secs(1) } else { Duration::from_millis(200) };
+                    let every = match watching {
+                        Watching::No => UNSEEN_GROUND,
+                        _ if *made_to == limits => Duration::from_secs(1),
+                        _ => Duration::from_millis(200),
+                    };
                     w.creature != sel.id || at.elapsed() > every.max(*took * 10)
                 });
                 if stale && let Some(c) = sim.creature(sel.id) {
@@ -926,6 +1039,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             snap.steps_per_sec = steps_per_sec;
             snap.cpu_percent = cpu_percent;
             snap.low_priority = crate::low_priority::status();
+            snap.autosave = keeping.autosave.status(keeping.last_kept(), sim.time, paused, watching != Watching::No);
             snap.world_epoch = world_epoch;
             // Not waiting while the zoo is being written to: the list on screen catches up later.
             if let Ok(z) = zoo.try_lock()
@@ -946,6 +1060,9 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                 .collect();
             if let Ok(mut s) = shared.snapshot.lock() {
                 *s = Arc::new(snap);
+            }
+            if watching == Watching::Again {
+                watching = Watching::Yes;
             }
         }
         journal.mark("the screen");
@@ -973,18 +1090,204 @@ fn sync_workers(workers: &mut Vec<Worker>, sim: &Sim, speed: f32, paused: bool, 
 mod tests {
     use super::*;
 
+    fn islet() -> SimParams {
+        SimParams { world_size: 60.0, terrain_resolution: 33, min_population: 0, parallel_worlds: 0, ..SimParams::default() }
+    }
+
+    /// An empty folder of this test's own, and what's in it later.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("evolve-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut all: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+
+    /// Saves without a pause, as long as the world moves on.
+    fn eager(saves: &Path) -> Policy {
+        let none = Duration::ZERO;
+        Policy { soonest: none, latest: none, patience: none, moved_on: 0.01, keep_free: 0, memory: 0.0, ..Policy::new(crate::autosave::folder(saves)) }
+    }
+
+    /// Whatever somebody does with the world while an autosave is being written: they don't wait
+    /// for it (held up here, it would never end), and nothing is lost.
+    #[test]
+    fn an_autosave_is_in_nobodys_way() {
+        let saves = folder("autosave-way");
+        let autosaves = crate::autosave::folder(&saves);
+        std::fs::create_dir_all(&autosaves).unwrap();
+        let (quicksave, hold) = (saves.join("quicksave.evo"), autosaves.join("hold"));
+        let (mut sim, shared) = (Sim::new(islet()), Shared::new());
+        let mut k = Keeping::new(&sim);
+        k.autosave.policy = Some(eager(&saves));
+        std::fs::write(&hold, "").unwrap();
+        let begin = |k: &mut Keeping, sim: &mut Sim| {
+            (0..10).for_each(|_| sim.step());
+            k.save_by_itself(sim, true);
+            k.autosaved(sim, false);
+            let start = Instant::now();
+            while !files(&autosaves).iter().any(|f| f.ends_with(".tmp")) {
+                assert!(start.elapsed().as_secs() < 30, "none begun: {:?}", sim.events);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // Saved by hand: that's the one that counts.
+        begin(&mut k, &mut sim);
+        k.save(&mut sim, &shared, &quicksave, None);
+        assert!(k.saving.is_some() && k.finish(&mut sim) && k.since_time == sim.time);
+        k.autosaved(&mut sim, true);
+        assert_eq!((files(&autosaves), files(&saves)), (vec!["hold".to_string()], vec!["autosaves".to_string(), "quicksave.evo".into()]));
+        assert_eq!(sim.events.len(), 1, "a word on the save, none on the other: {:?}", sim.events);
+        // Another world loaded, or quit by choice.
+        begin(&mut k, &mut sim);
+        k.make_way(&mut sim, &mut Vec::new()).unwrap();
+        k.autosaved(&mut sim, true);
+        begin(&mut k, &mut sim);
+        k.end(&mut sim);
+        assert_eq!(files(&autosaves), ["hold"]);
+        // Ended by something else: it's finished, held up or not, and that's the world safe...
+        begin(&mut k, &mut sim);
+        k.rescue(&mut sim, &shared, &saves);
+        assert_eq!((files(&autosaves), files(&saves).len()), (vec!["autosave-1.evo".to_string(), "hold".into()], 2));
+        assert_eq!(save::load(&autosaves.join("autosave-1.evo")).unwrap().time, sim.time);
+        // ...but for what was done by hand since.
+        begin(&mut k, &mut sim);
+        sim.step();
+        k.changed = Some(Instant::now());
+        k.rescue(&mut sim, &shared, &saves);
+        assert_eq!(files(&autosaves), ["autosave-1.evo", "autosave-2.evo", "hold"]);
+        assert_eq!(save::load(&saves.join("rescued.evo")).unwrap().time, sim.time);
+        // A world that only stands in for another isn't saved, nor is one that's being saved.
+        (0..10).for_each(|_| sim.step());
+        k.stand_in = true;
+        k.save_by_itself(&mut sim, true);
+        k.stand_in = false;
+        k.save(&mut sim, &shared, &quicksave, None);
+        k.save_by_itself(&mut sim, true);
+        assert!(k.autosave.take(true).is_none());
+        // Nor can anybody take their names.
+        k.save(&mut sim, &shared, &autosaves.join("autosave-1.evo"), None);
+        assert!(sim.events.last().unwrap().starts_with("Save failed: worlds evolve saves by itself"), "{:?}", sim.events);
+        std::fs::remove_dir_all(&saves).unwrap();
+    }
+
+    #[test]
+    fn an_autosave_that_fails_costs_the_world_nothing() {
+        let saves = folder("autosave-fails");
+        let autosaves = crate::autosave::folder(&saves);
+        // It's written, but can't be put in its place.
+        std::fs::create_dir_all(autosaves.join("autosave-1.evo/x")).unwrap();
+        std::fs::create_dir_all(autosaves.join("autosave-2.evo/x")).unwrap();
+        let mut sim = Sim::new(islet());
+        let mut k = Keeping::new(&sim);
+        k.autosave.policy = Some(Policy { again: Duration::ZERO, ..eager(&saves) });
+        for _ in 0..3 {
+            (0..10).for_each(|_| sim.step());
+            k.save_by_itself(&mut sim, false);
+            k.autosaved(&mut sim, true);
+        }
+        // No room for one: it isn't begun.
+        k.autosave.policy = Some(Policy { again: Duration::ZERO, keep_free: u64::MAX, ..eager(&saves) });
+        for _ in 0..3 {
+            (0..10).for_each(|_| sim.step());
+            k.save_by_itself(&mut sim, false);
+            assert!(k.autosave.take(true).is_none());
+        }
+        assert_eq!(files(&autosaves), ["autosave-1.evo", "autosave-2.evo"]);
+        assert_eq!(k.since_time, 0.0, "nothing is kept");
+        assert!(sim.terrain.res == 33 && sim.shards.len() == Sim::new(islet()).shards.len());
+        let said: Vec<&str> = sim.events.iter().filter_map(|e| e.get(..15)).collect();
+        assert_eq!(said, ["Autosave failed", "Not autosaving:"], "{:?}", sim.events);
+        std::fs::remove_dir_all(&saves).unwrap();
+    }
+
+    /// The whole of it, on the runner's own thread.
+    #[test]
+    fn a_world_saves_itself_when_asked_to() {
+        let saves = folder("autosave-runner");
+        let autosaves = crate::autosave::folder(&saves);
+        let runner = Runner::start_with(Sim::new(islet()), saves.join("zoo"));
+        let wait = |ok: &dyn Fn(&Snapshot) -> bool| {
+            let start = Instant::now();
+            loop {
+                let s = runner.snapshot();
+                if ok(&s) {
+                    return s;
+                }
+                assert!(start.elapsed().as_secs() < 60, "{:?} {:?}", s.events, s.autosave);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&|s| s.time > 0.5);
+        assert!(!autosaves.exists() && !runner.snapshot().autosave.on, "nobody asked");
+        runner.send(Control::Autosave(Some(eager(&saves))));
+        let two = ["autosave-1.evo", "autosave-2.evo"];
+        wait(&|_| two.iter().all(|f| autosaves.join(f).exists()));
+        let s = wait(&|s| s.autosave.last.is_some());
+        assert!(s.autosave.on && s.autosave.bytes.is_some() && s.events.is_empty(), "done without a word: {:?}", s.events);
+        runner.send(Control::Autosave(None));
+        wait(&|s| !s.autosave.on && s.autosave.last.is_none());
+        drop(runner);
+        assert_eq!(files(&autosaves), two);
+        assert!(two.iter().all(|f| save::load(&autosaves.join(f)).unwrap().time > 0.0));
+        std::fs::remove_dir_all(&saves).unwrap();
+    }
+
+    #[test]
+    fn a_world_nobody_sees_is_told_of_less_often() {
+        let saves = folder("unseen");
+        let runner = Runner::start_with(Sim::new(islet()), saves.join("zoo"));
+        let told_in = |secs: u64| {
+            let (start, mut last, mut n) = (Instant::now(), runner.snapshot(), 0);
+            while start.elapsed().as_secs() < secs {
+                let s = runner.snapshot();
+                n += !Arc::ptr_eq(&s, &last) as usize;
+                last = s;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            n
+        };
+        assert!(told_in(2) > 10);
+        runner.send(Control::Watched(false));
+        std::thread::sleep(Duration::from_millis(300));
+        let n = told_in(3);
+        assert!((1..=7).contains(&n), "{n}");
+        runner.send(Control::Watched(true));
+        assert!(told_in(2) > 10);
+        drop(runner);
+        // The ground, which the screen gets as it is the moment somebody looks.
+        let mut sim = Sim::new(islet());
+        let mut c = Caches::new(&sim);
+        sim.terrain.version += 1;
+        c.terrain_at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        assert!(c.refresh(&sim, Watching::No).is_none());
+        assert!(c.refresh(&sim, Watching::Yes).is_some());
+        sim.terrain.version += 1;
+        assert!(c.refresh(&sim, Watching::Yes).is_none(), "just now");
+        assert!(c.refresh(&sim, Watching::Again).is_some());
+        std::fs::remove_dir_all(&saves).unwrap();
+    }
+
     #[test]
     fn a_world_is_rescued_once_there_is_something_to_lose() {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
-        let mut k = Keeping { since: at(100), ..Keeping::new() };
+        let sim = Sim::new(islet());
+        let mut k = Keeping { since: at(100), ..Keeping::new(&sim) };
         assert!(k.nothing_to_lose(at(130)).is_some());
         assert!(k.nothing_to_lose(at(160)).is_none());
         // Changed by hand, before it was last kept and after.
         k.changed = Some(at(90));
         assert!(k.nothing_to_lose(at(130)).is_some());
+        assert_eq!(k.last_kept(), (at(100), 0.0));
         k.changed = Some(at(110));
         assert!(k.nothing_to_lose(at(130)).is_none());
+        assert_eq!(k.last_kept(), (at(100), f64::NEG_INFINITY));
         k.stand_in = true;
         assert!(k.nothing_to_lose(at(9000)).is_some());
     }
@@ -998,7 +1301,7 @@ mod tests {
         // Written, but it can't be put in its place: there's a folder.
         let (good, bad) = (dir.join("good.evo"), dir.join("bad.evo"));
         std::fs::create_dir_all(&bad).unwrap();
-        let params = SimParams { world_size: 60.0, terrain_resolution: 33, min_population: 0, parallel_worlds: 0, ..SimParams::default() };
+        let params = islet();
         let runner = Runner::start_with(Sim::new(params.clone()), dir.join("zoo"));
         // Waits for these events, one right after another; returns which world it is by then.
         let said = |these: &[&str]| {

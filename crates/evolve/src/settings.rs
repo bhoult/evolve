@@ -50,6 +50,8 @@ pub struct AppSettings {
     pub vram_free_gb: f32,
     /// How big the interface is drawn: 1 is its usual size.
     pub interface_scale: f32,
+    /// The world saves itself every so often (session.rs).
+    pub autosave: bool,
 }
 
 impl Default for AppSettings {
@@ -61,6 +63,7 @@ impl Default for AppSettings {
             slowest: c.slowest,
             vram_free_gb: c.vram_free_mb / 1000.0,
             interface_scale: 1.0,
+            autosave: true,
         }
     }
 }

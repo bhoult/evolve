@@ -1,10 +1,12 @@
 //! What the machine is doing, this process and the rest: a sampler thread looks at the CPU and
 //! RAM (from /proc) and the GPU's time and memory (from nvidia-smi) every second or two, keeps the
 //! last couple of hours for the app's Load window, and steers low priority mode
-//! (low_priority.rs) with each look.
+//! (low_priority.rs) with each look. While nothing hangs on the GPU's figures they're asked for
+//! less often.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,6 +19,17 @@ static HISTORY: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 /// The world on screen's speed, × real time, as f32 bits.
 static SPEED: AtomicU32 = AtomicU32::new(0);
+
+/// Somebody is looking at the figures.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+/// How often the GPU is asked for its figures while nobody looks at them and low priority mode is
+/// off. Each time starts nvidia-smi three times: over 100,000 programs a day, asked at every look.
+const GPU_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether somebody is looking at the figures, who wants them fresh.
+pub fn watched(on: bool) {
+    WATCHED.store(on, Ordering::Relaxed);
+}
 
 /// Starts the sampler thread, once (later calls do nothing).
 pub fn start() {
@@ -111,15 +124,24 @@ impl Sample {
 fn sampler() {
     let mut cpu = CpuMeter::default();
     let mut last = Instant::now();
+    // When the GPU was last asked, and what it said.
+    let mut gpu: Option<(Instant, Load)> = None;
     loop {
-        // nvidia-smi's pmon itself takes about a second, so a look every second or two.
-        std::thread::sleep(Duration::from_millis(1000));
+        // nvidia-smi's pmon itself takes about a second, so a look about every two seconds, with
+        // it or without.
+        let closely = WATCHED.load(Ordering::Relaxed) || crate::low_priority::enabled();
+        std::thread::sleep(Duration::from_millis(if closely { 1000 } else { 2000 }));
         let Some((cpu_busy, cpu_ours)) = cpu.sample() else {
             continue;
         };
-        let mut load = Load { cpu_busy, cpu_ours, ..Load::default() };
+        let closely = WATCHED.load(Ordering::Relaxed) || crate::low_priority::enabled();
+        let known = gpu.filter(|(at, _)| !closely && at.elapsed() < GPU_EVERY).map(|g| g.1);
+        let mut load = Load { cpu_busy, cpu_ours, ..known.unwrap_or_default() };
         ram_sample(&mut load);
-        nvidia_sample(&mut load);
+        if known.is_none() {
+            nvidia_sample(&mut load);
+            gpu = Some((Instant::now(), load));
+        }
         let dt = last.elapsed().as_secs_f32().min(5.0);
         last = Instant::now();
         crate::low_priority::on_sample(&load, dt);
@@ -163,6 +185,31 @@ fn ram_sample(l: &mut Load) {
     if let Some(rss) = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| parse_rss_mb(&t)) {
         l.ram_ours_mb = rss;
     }
+}
+
+/// Bytes free (to this user) on the disk that holds `dir`, where that can be told.
+pub fn disk_free(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // Safe: only fills in `s`, which is plain numbers.
+        unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            (libc::statvfs(dir.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Bytes of memory programs can still have without swapping, where that can be told.
+pub fn memory_free() -> Option<u64> {
+    let (_, available) = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+    Some(available as u64 * 1_000_000)
 }
 
 /// (busy, total) clock ticks from /proc/stat's first line: busy is all but idle and iowait.

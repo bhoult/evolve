@@ -232,6 +232,8 @@ pub struct Snapshot {
     pub cpu_percent: f32,
     /// Low priority mode's share of the pace and its last look at the machine; `None` when off.
     pub low_priority: Option<crate::low_priority::Status>,
+    /// How the world is kept without anybody saving it.
+    pub autosave: crate::autosave::Status,
     pub events: Vec<String>,
     /// The latest highlights, oldest first.
     pub highlights: Arc<Vec<Highlight>>,
@@ -444,6 +446,7 @@ impl Sim {
             steps_per_sec: 0.0,
             cpu_percent: 0.0,
             low_priority: None,
+            autosave: Default::default(),
             events: Vec::new(),
             highlights: Arc::default(),
             worlds: Vec::new(),

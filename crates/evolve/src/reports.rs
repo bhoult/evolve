@@ -130,7 +130,8 @@ impl Reports {
 
     /// Rereads the record if the filters changed or it's been a while.
     fn read(&mut self, current_uid: u64, now: f64) {
-        if !self.dirty && now - self.read_at < REFRESH {
+        let unseen = crate::guard::UNSEEN.load(std::sync::atomic::Ordering::Relaxed);
+        if !self.dirty && (unseen || now - self.read_at < REFRESH) {
             return;
         }
         self.read_at = now;

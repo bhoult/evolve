@@ -21,6 +21,7 @@ use evolve_sim::snapshot::{CreatureDetail, Snapshot};
 use evolve_sim::stats::Sample;
 use evolve_sim::wiring::SketchLimits;
 use evolve_sim::zoo::ZooMeta;
+use evolve_sim::autosave::{self, is_autosave};
 use evolve_sim::save::{RESCUED, is_rescued};
 use evolve_sim::{Command, Control, SimParams, ZooTarget, save};
 
@@ -29,6 +30,7 @@ use crate::camera::OrbitCam;
 use crate::director::Director;
 use crate::env::{GraphicsSettings, ShadowQuality};
 use crate::news::{News, size_text, world_name};
+use crate::session::LastWorld;
 use crate::settings::{AppSettings, LowPriority};
 use crate::preview::{PREVIEW_SIZE, Sketch, ZooPreview, sketch};
 use crate::sync::{ColorMode, ViewSettings};
@@ -96,6 +98,11 @@ pub struct UiState {
     reports: crate::reports::Reports,
     news: News,
     pub(crate) away: crate::away::Away,
+    /// The world the last session left without anybody choosing to, until the question whether to
+    /// go on with it is answered.
+    last_world: Option<LastWorld>,
+    /// Why the world isn't saving itself, if it isn't meant to.
+    pub no_autosave: Option<&'static str>,
     /// The world has been seen, and a newcomer greeted.
     greeted: bool,
     /// Following with nothing selected: since when (real seconds), and how many times the world
@@ -283,12 +290,28 @@ impl Default for UiState {
             reports: Default::default(),
             news: News::default(),
             away: Default::default(),
+            last_world: None,
+            no_autosave: None,
             greeted: false,
             follow_lost: None,
             was_selected: (None, 0),
             quitting: None,
             in_view: 0.0,
         }
+    }
+}
+
+impl UiState {
+    /// evolve ended last time without anybody choosing to, with this world on screen: asks whether
+    /// to go on with it or, if it's not to `ask`, only says so. Whether that was all.
+    pub fn offer(&mut self, last: LastWorld, ask: bool, real: f64) -> bool {
+        self.greeted = true;
+        if ask {
+            self.last_world = Some(last);
+        } else {
+            self.news.rescued(&world_name(&last.path.to_string_lossy()), &ago(age(last.at)), real);
+        }
+        !ask
     }
 }
 
@@ -494,7 +517,7 @@ fn ask_before_quitting(
     _on_the_main_thread: NonSendMarker,
 ) {
     let real = time.elapsed_secs_f64();
-    if st.quitting != Some(Quitting::Asked) && st.confirm_load.is_none() {
+    if st.quitting != Some(Quitting::Asked) && st.confirm_load.is_none() && st.last_world.is_none() {
         st.in_view = 0.0;
     } else if shown.0 {
         // A tenth of a second a frame at most: a hidden window's frames take a second each, and
@@ -731,16 +754,12 @@ fn interface(
     st.news.follow_recorder(rec.fresh_notice(), real);
     if !st.greeted && !snap.creatures.is_empty() {
         st.greeted = true;
-        let saves = save::list(&save::default_dir());
-        if let Some((path, at)) = to_offer(&saves, &snap.events) {
-            let age = SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs());
-            st.news.rescued(&world_name(&path.to_string_lossy()), &ago(age), real);
-        } else if saves.is_empty() {
+        if save::list(&save::default_dir()).is_empty() {
             st.news.greet(real);
         }
     }
     mind_the_selected(snap, st, cam, link.0.busy().is_some(), real);
-    questions(ctx, link, st, real);
+    questions(ctx, snap, link, st, real);
 
     if director.active && !director.panels {
         director_overlay(ctx, director, sound, rec, now);
@@ -796,7 +815,7 @@ fn interface(
         }
     }
     st.brain.ask(link, brain_wants);
-    saves_window(ctx, link, st, real);
+    saves_window(ctx, snap, link, st, real);
     settings_window(ctx, snap, st.window_width, &mut st.show_settings, app_settings, gfx);
     crate::load_view::load_window(ctx, &mut st.load);
     zoo_window(ctx, snap, link, st, tools, preview);
@@ -841,14 +860,51 @@ fn mind_the_selected(snap: &Snapshot, st: &mut UiState, cam: &mut OrbitCam, busy
     }
 }
 
-/// The questions asked before a world is lost, over whatever is on screen.
-fn questions(ctx: &egui::Context, link: &SimLink, st: &mut UiState, real: f64) {
+/// Whether the world on screen can be had back, for the questions asked before it goes.
+fn kept_text(snap: &Snapshot, news: &News, real: f64) -> String {
+    let by_hand = news.kept_text(real);
+    match snap.autosave.last.map(age) {
+        Some(age) if (age as f64) < news.unsaved_for(real) => format!("{by_hand} It last saved itself {}.", ago(age)),
+        _ => by_hand,
+    }
+}
+
+/// What's asked about the world the last session left.
+fn last_world_text(snap: &Snapshot, news: &News, last: &LastWorld, real: f64) -> String {
+    let (name, size) = (world_name(&last.path.to_string_lossy()), size_text(last.bytes as f64 / 1e6));
+    let mut text = format!("evolve ended without being closed. Your world from {} ({size}) is kept as \"{name}\", under Save / Load.", ago(age(last.at)));
+    // The question may have waited for hours.
+    if news.unsaved_for(real) > LOSE_AT_MOST {
+        text += &format!(" The one on screen will be replaced. {}", kept_text(snap, news, real));
+    }
+    text
+}
+
+/// The questions asked before a world is lost, over whatever is on screen, and the one at the start
+/// about the last.
+fn questions(ctx: &egui::Context, snap: &Snapshot, link: &SimLink, st: &mut UiState, real: f64) {
+    let another = st.confirm_new_world || st.confirm_load.is_some() || st.quitting.is_some();
+    if let Some(last) = st.last_world.as_ref().filter(|_| !another) {
+        let text = last_world_text(snap, &st.news, last, real);
+        match confirm(ctx, "last world", "Go on with your last world?", &text, "Load it") {
+            Some(true) => {
+                link.0.send(Control::Load(last.path.clone()));
+                st.last_world = None;
+            }
+            // It comes up by itself: a click meant for the world behind it is no answer.
+            Some(false) if st.in_view >= READ_IN => {
+                st.last_world = None;
+                crate::session::heard();
+            }
+            _ => {}
+        }
+    }
     if st.confirm_new_world
         && let Some(yes) = confirm(
             ctx,
             "new world",
             "Start a new world?",
-            &format!("This world and everything living in it will be gone. {} The new one is made from the current parameters.", st.news.kept_text(real)),
+            &format!("This world and everything living in it will be gone. {} The new one is made from the current parameters.", kept_text(snap, &st.news, real)),
             "Start over",
         )
     {
@@ -861,11 +917,8 @@ fn questions(ctx: &egui::Context, link: &SimLink, st: &mut UiState, real: f64) {
         let quick = path == quicksave_path();
         let name = if quick { "the quick save".to_string() } else { world_name(&path.to_string_lossy()) };
         let from = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
-        let about = from.map_or(String::new(), |(at, size)| {
-            let age = SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs());
-            format!("It's from {} ({}). ", ago(age), size_text(size as f64 / 1e6))
-        });
-        let text = format!("{about}The world on screen will be replaced. {}", st.news.kept_text(real));
+        let about = from.map_or(String::new(), |(at, size)| format!("It's from {} ({}). ", ago(age(at)), size_text(size as f64 / 1e6)));
+        let text = format!("{about}The world on screen will be replaced. {}", kept_text(snap, &st.news, real));
         let yes = if quick { "Load (F9)" } else { "Load" };
         if let Some(yes) = confirm(ctx, "load world", &format!("Load {name}?"), &text, yes) {
             if yes {
@@ -876,7 +929,7 @@ fn questions(ctx: &egui::Context, link: &SimLink, st: &mut UiState, real: f64) {
     }
     if st.quitting == Some(Quitting::Asked) {
         let instead = if quicksave_path().exists() { ", in place of the last one" } else { "" };
-        let text = format!("The world on screen goes with it. {} Saving it here makes it the quick save (F5){instead}.", st.news.kept_text(real));
+        let text = format!("The world on screen goes with it. {} Saving it here makes it the quick save (F5){instead}.", kept_text(snap, &st.news, real));
         match ask(ctx, "quit", "Quit evolve?", &text, &["Save and quit", "Quit without saving"]) {
             Some(Some(0)) => {
                 save_world(link, &mut st.news, quicksave_path(), real);
@@ -1201,6 +1254,11 @@ fn ask(ctx: &egui::Context, id: &str, title: &str, text: &str, answers: &[&str])
         answer = Some(None);
     }
     answer
+}
+
+/// How many seconds ago that was.
+fn age(at: SystemTime) -> u64 {
+    SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs())
 }
 
 /// How long ago something was saved, from its age in seconds.
@@ -1542,8 +1600,13 @@ fn settings_window(ctx: &mut egui::Context, snap: &Snapshot, window_width: f32, 
             None => ui.weak("Off now"),
         };
         if ui.button("Defaults").on_hover_text("Set low priority mode back to its defaults").clicked() {
-            *s = AppSettings { interface_scale: s.interface_scale, ..AppSettings::default() };
+            let c = AppSettings::default();
+            (s.low_priority, s.give_way_below, s.slowest, s.vram_free_gb) = (c.low_priority, c.give_way_below, c.slowest, c.vram_free_gb);
         }
+        ui.separator();
+        theme::subheading(ui, "Saving");
+        ui.checkbox(&mut s.autosave, "The world saves itself");
+        theme::note(ui, autosave_note(&snap.autosave));
         ui.separator();
         theme::subheading(ui, "Interface");
         ui.horizontal(|ui| {
@@ -2010,21 +2073,49 @@ fn inspector(
     open
 }
 
-/// The world saved when evolve last ended unexpectedly, to be offered at the start: only while
-/// nothing has been saved since, and not when it's the one on screen.
-fn to_offer<'a>(saves: &'a [(PathBuf, SystemTime, u64)], events: &[String]) -> Option<(&'a PathBuf, SystemTime)> {
-    let (path, at, _) = saves.first().filter(|s| is_rescued(&s.0))?;
-    let on_screen = events.iter().any(|e| e.strip_prefix("Loaded ").is_some_and(|e| e.starts_with(&*path.to_string_lossy())));
-    (!on_screen).then_some((path, *at))
+/// How often the world saves itself, for the settings.
+fn autosave_note(a: &autosave::Status) -> String {
+    let how_often = match a.bytes {
+        Some(bytes) if a.on => {
+            let a_day = bytes as f64 * 86_400.0 / a.every.max(1.0) as f64;
+            format!("Every {:.0} minutes or so for one of this size, {} a day at most.", a.every / 60.0, size_text(a_day / 1e6))
+        }
+        _ => "Every 10 minutes for a small one, every hour for a big one.".to_string(),
+    };
+    format!("{how_often} The last two are kept, apart from your own saves, which are never touched. If evolve is cut off, it offers the last one at the next start.")
 }
 
-fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real: f64) {
+/// How it stands with the world saving itself, and whether that's trouble.
+fn autosave_text(a: &autosave::Status, off: Option<&str>) -> (String, bool) {
+    if let Some(why) = off {
+        return (why.to_string(), false);
+    }
+    if !a.on {
+        return ("This world doesn't save itself.".to_string(), false);
+    }
+    let last = a.last.map(|at| format!("This world last saved itself {}", ago(age(at))));
+    if let Some(why) = &a.trouble {
+        return (last.map_or(format!("{why}."), |l| format!("{why}. {l}.")), true);
+    }
+    let next = a.next_in.map(|s| if s < 90.0 { "soon".to_string() } else { format!("in about {:.0} min", s / 60.0) });
+    let text = match (last, next) {
+        (Some(last), Some(next)) => format!("{last}, and will again {next}."),
+        (Some(last), None) => format!("{last}, and hasn't moved on since."),
+        (None, Some(next)) => format!("This world saves itself {next}."),
+        (None, None) => "This world saves itself once it moves on.".to_string(),
+    };
+    (text, false)
+}
+
+fn saves_window(ctx: &mut egui::Context, snap: &Snapshot, link: &SimLink, st: &mut UiState, real: f64) {
     if !st.show_saves {
         return;
     }
     let dir = save::default_dir();
     if real - st.saves_refreshed > 2.0 {
         st.saves = save::list(&dir);
+        st.saves.extend(save::list(&autosave::folder(&dir)));
+        st.saves.sort_by_key(|s| std::cmp::Reverse(s.1));
         st.saves_refreshed = real;
     }
     let mut open = true;
@@ -2032,6 +2123,9 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real:
         .open(&mut open)
         .show(ctx, |ui| {
             theme::note(ui, format!("Worlds are kept in {}", dir.display()));
+            let (text, trouble) = autosave_text(&snap.autosave, st.no_autosave);
+            let color = if trouble { theme::CORAL } else { theme::DIM };
+            ui.add(egui::Label::new(egui::RichText::new(text).small().color(color)).wrap());
             ui.horizontal(|ui| {
                 ui.weak("Name");
                 ui.add(egui::TextEdit::singleline(&mut st.save_name).hint_text("world").desired_width(180.0));
@@ -2065,21 +2159,20 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real:
             // To the bottom of a small window at most.
             let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0;
             egui::ScrollArea::vertical().max_height(room.clamp(60.0, 320.0)).show(ui, |ui| {
-                for (path, modified, size) in &st.saves {
+                let first = st.saves.iter().position(|s| is_autosave(&s.0));
+                for (k, (path, modified, size)) in st.saves.iter().enumerate() {
                     ui.horizontal(|ui| {
                         if ui.button("Load…").on_hover_text("Replace the world on screen with this one (asks first)").clicked() {
                             st.confirm_load = Some(path.clone());
                         }
                         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                        let age = SystemTime::now()
-                            .duration_since(*modified)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
                         ui.label(name);
-                        ui.weak(format!("{}, {}", size_text(*size as f64 / 1e6), ago(age)));
+                        ui.weak(format!("{}, {}", size_text(*size as f64 / 1e6), ago(age(*modified))));
                     });
                     if is_rescued(path) {
-                        theme::note(ui, "Saved by evolve itself when it ended unexpectedly: load it to go on from there.");
+                        theme::note(ui, "Kept by evolve when it ended unexpectedly: load it to go on from there.");
+                    } else if first == Some(k) {
+                        theme::note(ui, "The world saved itself. The last two of these are kept.");
                     }
                 }
                 if st.saves.iter().filter(|s| is_rescued(&s.0)).count() >= RESCUED {
@@ -3031,19 +3124,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_rescued_world_is_offered_while_it_is_news() {
-        let at = |s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
-        let save = |name: &str, s| (PathBuf::from(format!("/s/{name}.evo")), at(s), 1);
-        let offered = |saves: &[(PathBuf, SystemTime, u64)], events: &[&str]| {
-            let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
-            to_offer(saves, &events).map(|(p, _)| world_name(&p.to_string_lossy()))
-        };
-        // (The newest is first in the list.)
-        assert_eq!(offered(&[save("rescued-2", 9), save("world", 5), save("rescued", 1)], &[]).as_deref(), Some("rescued-2"));
-        assert_eq!(offered(&[save("quicksave", 9), save("rescued", 5)], &[]), None, "saved since");
-        assert_eq!(offered(&[save("rescued", 5)], &["Loaded /s/rescued.evo"]), None, "it's on screen");
-        assert_eq!(offered(&[save("rescued by hand", 5)], &[]), None, "somebody's own");
-        assert_eq!(offered(&[], &[]), None);
+    fn it_is_told_how_the_world_saves_itself() {
+        let before = |secs| SystemTime::now().checked_sub(std::time::Duration::from_secs(secs));
+        let a = autosave::Status { on: true, last: before(725), next_in: Some(2770.0), every: 3500.0, bytes: Some(3_500_000_000), trouble: None };
+        let text = |a: &autosave::Status| autosave_text(a, None).0;
+        assert_eq!(text(&a), "This world last saved itself 12 min ago, and will again in about 46 min.");
+        assert_eq!(text(&autosave::Status { last: None, ..a.clone() }), "This world saves itself in about 46 min.");
+        assert_eq!(text(&autosave::Status { next_in: None, ..a.clone() }), "This world last saved itself 12 min ago, and hasn't moved on since.");
+        let trouble = autosave::Status { trouble: Some("Not autosaving: the disk has only 18 GB free. evolve leaves 20 GB free".into()), ..a.clone() };
+        let (said, coral) = autosave_text(&trouble, None);
+        assert!(coral && said == "Not autosaving: the disk has only 18 GB free. evolve leaves 20 GB free. This world last saved itself 12 min ago.", "{said}");
+        assert_eq!(autosave_text(&a, Some("Off.")), ("Off.".to_string(), false));
+        assert_eq!(text(&Default::default()), "This world doesn't save itself.");
+        assert!(autosave_note(&a).starts_with("Every 58 minutes or so for one of this size, 86.4 GB a day at most."), "{}", autosave_note(&a));
+        assert!(autosave_note(&Default::default()).starts_with("Every 10 minutes for a small one"));
+
+        // Before the world goes: when it last saved itself, unless somebody saved it since.
+        let mut snap = Snapshot::default();
+        let mut news = News::default();
+        assert_eq!(kept_text(&snap, &news, 3000.0), "It hasn't been saved.");
+        snap.autosave = a;
+        assert_eq!(kept_text(&snap, &news, 3000.0), "It hasn't been saved. It last saved itself 12 min ago.");
+        news.follow(&["Saved /s/quicksave.evo (3571.5 MB; the world waited 2.1 s, writing took 12.4 s more)".to_string()], 2900.0);
+        assert_eq!(kept_text(&snap, &news, 3000.0), "It was last saved 100 s ago, as quicksave.");
+
+        let last = LastWorld { path: "/s/rescued.evo".into(), at: before(1510).unwrap(), bytes: 3_600_000_000 };
+        assert_eq!(
+            last_world_text(&snap, &news, &last, 2910.0),
+            "evolve ended without being closed. Your world from 25 min ago (3.6 GB) is kept as \"rescued\", under Save / Load."
+        );
+        assert!(last_world_text(&snap, &news, &last, 3100.0).ends_with("The one on screen will be replaced. It was last saved 3 min ago, as quicksave."));
     }
 
     #[test]

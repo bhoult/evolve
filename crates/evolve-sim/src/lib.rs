@@ -2,6 +2,7 @@
 //! fast and can run (and be tested) without a window.
 
 pub mod acts;
+pub mod autosave;
 pub mod body;
 pub mod carry;
 pub mod brain;
