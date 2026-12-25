@@ -728,7 +728,7 @@ pub fn meat_meshes() -> Vec<Mesh> {
     cage.extend([-0.5, 0.5].map(|x| knob(Vec3::new(x, -0.09, -0.4), 0.07)));
     let ribs = merge(cage);
 
-    // A thick slice lying at a slant.
+    // A thick slice lying nearly flat (propped up at more of a slant, it hovered).
     let slab = bent(ball(4), |p| {
         let q = p * (1.0 + 0.1 * lumps(p * 0.8, 5.2));
         Vec3::new(q.x, (q.y * 1.3).clamp(-0.13, 0.13), q.z * 0.8)
@@ -741,7 +741,7 @@ pub fn meat_meshes() -> Vec<Mesh> {
         let meat = meat.lerp(fat, smooth(0.42, 0.45, r));
         bone.lerp(meat, smooth(0.075, 0.095, eye))
     });
-    let steak = slab.transformed_by(Transform::from_xyz(0.0, -0.04, 0.0).with_rotation(Quat::from_rotation_z(0.2)));
+    let steak = slab.transformed_by(Transform::from_xyz(0.0, MEAT_FLOOR + 0.12, 0.0).with_rotation(Quat::from_rotation_z(0.08)));
 
     vec![haunch, ribs, steak]
 }
@@ -896,6 +896,16 @@ mod tests {
             assert!((-0.45..-0.1).contains(&low), "{low}");
         }
         assert!(faces_out(&tube(&[Vec3::NEG_X, Vec3::X], |_| 0.1)));
+    }
+
+    #[test]
+    fn a_steak_touches_the_ground_on_every_side() {
+        // With one side propped up it seemed to hover.
+        let steak = points(&meat_meshes()[2]);
+        for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            let low = steak.iter().filter(|p| p.dot(side) > 0.2).map(|p| p.y).fold(f32::MAX, f32::min);
+            assert!(low < MEAT_FLOOR + 0.05, "{side}: {low}");
+        }
     }
 
     #[test]
