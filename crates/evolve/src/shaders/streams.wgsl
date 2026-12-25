@@ -148,6 +148,11 @@ fn stream_at(xz: vec2<f32>, px: f32) -> Stream {
         let k = i32(bit + 1u + select(0u, 1u, bit > 3u) + select(0u, 1u, bit > 27u));
         let a_at = here + vec2<i32>(k % 6, k / 6) - 2;
         let a = point(a_at.y * n + a_at.x);
+        // (Dried up since.)
+        let flow_a = point_flow(a, done);
+        if (flow_a <= 0.0) {
+            continue;
+        }
         let b_at = a_at + TO[a.x & 7u];
         let b = point(b_at.y * n + b_at.x);
         let on = (b.y & 0xffffu) != 0u;
@@ -162,7 +167,6 @@ fn stream_at(xz: vec2<f32>, px: f32) -> Stream {
         let begin = select((pa + pb) * 0.5, pa, springs);
         let end = (pb + pd) * 0.5;
         let middle = 0.25 * begin + 0.5 * pb + 0.25 * end;
-        let flow_a = point_flow(a, done);
         let flow_b = select(flow_a, max(point_flow(b, done), flow_a), on);
         let fall_a = point_fall(a, done);
         let fall_b = select(fall_a, point_fall(b, done), on);
