@@ -181,14 +181,14 @@ const LAND_LINGER: f32 = 0.25;
 struct Flight {
     from: Vec3,
     to: Vec3,
-    t0: f32,
+    t0: f64,
     /// A meteor's glow (a chunk of land has none).
     light: Option<Entity>,
     chunk: Option<Entity>,
     /// Whether the sim has been told it landed, and when it showed that it had: a slow world takes
     /// a while, and nothing may be missing meanwhile.
     landed: bool,
-    hit: Option<f32>,
+    hit: Option<f64>,
 }
 
 /// The longest a flight that has landed waits for the sim to show it, s; and how long a meteor's
@@ -215,7 +215,7 @@ struct Miracle {
     /// The creature's size (its bounding radius), m.
     size: f32,
     /// Wall time it began.
-    t0: f32,
+    t0: f64,
     /// Sparks owed to the emitters (fractions carried over between frames).
     owed: [f32; 3],
     /// Whether its opening burst has gone off.
@@ -522,20 +522,32 @@ struct Totem {
     /// Its pole, head and light.
     ents: [Entity; 3],
     /// When it came up, and when it was taken down.
-    born: f32,
-    razed: Option<f32>,
+    born: f64,
+    razed: Option<f64>,
 }
 
 impl Totem {
     /// How far it is in the ground, m, and how bright it glows (0..1).
-    fn state(&self, now: f32) -> (f32, f32) {
+    fn state(&self, now: f64) -> (f32, f32) {
         let all = HEAD + 1.4;
-        let left = 1.0 - ((now - self.born) / RAISE).clamp(0.0, 1.0);
-        let gone = self.razed.map_or(0.0, |t| ((now - t) / RAZE).clamp(0.0, 1.0));
+        let left = 1.0 - (since(now, self.born) / RAISE).clamp(0.0, 1.0);
+        let gone = self.razed.map_or(0.0, |t| (since(now, t) / RAZE).clamp(0.0, 1.0));
         // It gives way, then drops; its light goes out first.
         let sunk = (all * left * left).max(all * gone * gone);
         (sunk, (1.0 - left) * (1.0 - (gone / 0.7).min(1.0)))
     }
+}
+
+/// Seconds from one time of the app's clock to another. (The clock itself in f32 goes in steps you can
+/// see after a day.)
+fn since(now: f64, then: f64) -> f32 {
+    (now - then) as f32
+}
+
+/// What swaying and flickering go by: starts over where every whole number of tenths of a radian a
+/// second comes round.
+fn sway(now: f64) -> f32 {
+    (now % (20.0 * std::f64::consts::PI)) as f32
 }
 
 /// A totem's pole, its foot at 0 (and some more below, for slopes): three faces carved one above
@@ -833,7 +845,7 @@ fn watch(
                 Transform::from_translation(from).with_scale(Vec3::new(1.0, 0.75, 1.0) * evolve_sim::acts::LANDFALL_RADIUS),
             ))
             .id();
-        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: None, chunk: Some(chunk), landed: false, hit: None });
+        st.flights.push(Flight { from, to, t0: time.elapsed_secs_f64(), light: None, chunk: Some(chunk), landed: false, hit: None });
         sounds.write(PlaySound { sfx: Sfx::Whoosh, at: to, gain: 0.8, floor: 0.3 });
     }
     // A meteor called down: it comes in from beyond where it will land, as seen from the camera,
@@ -848,13 +860,13 @@ fn watch(
                 Transform::from_translation(from),
             ))
             .id();
-        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: Some(light), chunk: None, landed: false, hit: None });
+        st.flights.push(Flight { from, to, t0: time.elapsed_secs_f64(), light: Some(light), chunk: None, landed: false, hit: None });
         sounds.write(PlaySound { sfx: Sfx::Whoosh, at: to, gain: 1.0, floor: 0.35 });
     }
     if fresh {
         return;
     }
-    let now = time.elapsed_secs();
+    let now = time.elapsed_secs_f64();
     for h in snap.highlights.iter() {
         if h.seq <= st.last_seq {
             continue;
@@ -1022,12 +1034,12 @@ fn animate(
 ) {
     let snap = &*snap.0;
     let st = &mut *st;
-    let now = time.elapsed_secs();
+    let now = time.elapsed_secs_f64();
     let dt = time.delta_secs().min(0.1);
     // Meteors coming down, trailing fire and smoke; on arrival the sim does the rest.
     let mut flights = std::mem::take(&mut st.flights);
     flights.retain_mut(|f| {
-        let u = ((now - f.t0) / f.length()).clamp(0.0, 1.0);
+        let u = (since(now, f.t0) / f.length()).clamp(0.0, 1.0);
         if u >= 1.0 {
             if !std::mem::replace(&mut f.landed, true) {
                 link.cmd(match f.chunk {
@@ -1038,7 +1050,7 @@ fn animate(
             // It lies there until the sim has seen to it: the ground comes up in a chunk's place, and
             // a meteor's streak dies out.
             let linger = if f.chunk.is_some() { LAND_LINGER } else { STREAK };
-            if now < f.hit.map_or(f.t0 + f.length() + LAND_WAIT, |t| t + linger) {
+            if f.hit.map_or(since(now, f.t0) < f.length() + LAND_WAIT, |t| since(now, t) < linger) {
                 if let Some(Ok((mut light, _))) = f.light.map(|e| lights.get_mut(e))
                     && f.hit.is_some()
                 {
@@ -1131,7 +1143,7 @@ fn animate(
     st.flights = flights;
     let mut miracles = std::mem::take(&mut st.miracles);
     miracles.retain_mut(|m| {
-        let age = now - m.t0;
+        let age = since(now, m.t0);
         if age > m.kind.length() {
             if let Some(e) = m.light {
                 commands.entity(e).despawn();
@@ -1541,12 +1553,13 @@ fn animate(
     // so one stays put while the ground under it is raised or lowered.)
     let flat = |a: Vec3, b: Vec3| (a.x - b.x).hypot(a.z - b.z) < 0.5;
     let mut stirred: Vec<(Vec3, usize)> = Vec::new();
+    let sway = sway(now);
     st.totems.retain_mut(|t| {
         match snap.totems.iter().find(|&&(p, k)| k == t.kind && flat(Vec3::from_array(p), t.pos)) {
             Some(&(p, _)) => t.pos.y = p[1],
             None => t.razed = t.razed.or(Some(now)),
         }
-        if t.razed.is_some_and(|at| now - at >= RAZE) {
+        if t.razed.is_some_and(|at| since(now, at) >= RAZE) {
             for &e in &t.ents {
                 commands.entity(e).despawn();
             }
@@ -1554,18 +1567,18 @@ fn animate(
         }
         let (sunk, bright) = t.state(now);
         let foot = t.pos - Vec3::Y * sunk;
-        if now - t.born < RAISE || t.razed.is_some() {
+        if since(now, t.born) < RAISE || t.razed.is_some() {
             stirred.push((t.pos, (40.0 * dt).ceil() as usize));
         }
         // It shakes as it goes down.
-        let shake = t.razed.map_or(0.0, |at| 0.035 * ((now - at) * 6.0).min(1.0));
-        let lean = Quat::from_euler(EulerRot::XYZ, shake * (now * 31.0).sin(), 0.0, shake * (now * 37.0).cos());
+        let shake = t.razed.map_or(0.0, |at| 0.035 * (since(now, at) * 6.0).min(1.0));
+        let lean = Quat::from_euler(EulerRot::XYZ, shake * (sway * 31.0).sin(), 0.0, shake * (sway * 37.0).cos());
         if let Ok(mut tf) = chunks.get_mut(t.ents[0]) {
             (tf.translation, tf.rotation) = (foot, lean);
         }
         if let Ok(mut tf) = chunks.get_mut(t.ents[1]) {
             // Turning slowly, so its shape shows from every side.
-            *tf = Transform::from_translation(foot + lean * Vec3::Y * HEAD).with_rotation(lean * Quat::from_rotation_y(now * 0.7));
+            *tf = Transform::from_translation(foot + lean * Vec3::Y * HEAD).with_rotation(lean * Quat::from_rotation_y(sway * 0.7));
         }
         if let Ok((mut light, mut tf)) = lights.get_mut(t.ents[2]) {
             tf.translation = foot + Vec3::Y * (HEAD + 0.2);
@@ -1986,7 +1999,8 @@ fn draw(
         return;
     }
     let ground_at = |x: f32, z: f32| snap.0.terrain.height_at(x, z).max(snap.0.params.water_level);
-    let now = time.elapsed_secs();
+    let now = time.elapsed_secs_f64();
+    let sway = sway(now);
     let cam_pos = cam.translation;
     // Built around the camera, whose numbers are small there.
     tf.translation = cam_pos;
@@ -1995,12 +2009,12 @@ fn draw(
     let mut fires: Vec<(Vec3, Vec3, f32)> = st.miracles.iter().filter(|m| m.glow != Vec3::ZERO).map(|m| (m.at + Vec3::Y, m.glow, m.reach)).collect();
     // Each meteor's blazing head, and the streak it burns down the sky.
     for f in st.flights.iter().filter(|f| f.chunk.is_none()) {
-        let u = ((now - f.t0) / FALL).clamp(0.0, 1.0);
+        let u = (since(now, f.t0) / FALL).clamp(0.0, 1.0);
         let (pos, back) = (f.at(u), (f.from - f.to).normalize());
         let tail = 70.0f32.min(pos.distance(f.from));
-        let left = f.hit.map_or(1.0, |t| (1.0 - (now - t) / STREAK).clamp(0.0, 1.0));
-        buf.ribbon(pos, pos + back * tail, [2.4, 0.5], 0.004, Vec4::new(5.0, 1.9, 0.5, 0.8 * left), now * 3.0);
-        buf.ribbon(pos, pos + back * tail * 0.4, [1.5, 0.3], 0.003, Vec4::new(8.0, 6.0, 3.5, left), now * 5.0);
+        let left = f.hit.map_or(1.0, |t| (1.0 - since(now, t) / STREAK).clamp(0.0, 1.0));
+        buf.ribbon(pos, pos + back * tail, [2.4, 0.5], 0.004, Vec4::new(5.0, 1.9, 0.5, 0.8 * left), sway * 3.0);
+        buf.ribbon(pos, pos + back * tail * 0.4, [1.5, 0.3], 0.003, Vec4::new(8.0, 6.0, 3.5, left), sway * 5.0);
         if f.hit.is_some() {
             continue;
         }
@@ -2011,17 +2025,17 @@ fn draw(
     // Each totem's reach, a line of light over the ground, and the haze of light round its head.
     for t in &st.totems {
         let (pos, c) = (t.pos, totem_color(t.kind));
-        let age = now - t.born;
+        let age = since(now, t.born);
         let (sunk, bright) = t.state(now);
         let grown = 1.0 - (1.0 - (age / 1.6).min(1.0)).powi(3);
         let wide = (0.0022 * pos.distance(cam_pos)).max(0.28);
-        let beat = (0.34 + 0.1 * (now * 1.6).sin()) * bright;
+        let beat = (0.34 + 0.1 * (sway * 1.6).sin()) * bright;
         buf.ring(pos, evolve_sim::acts::TOTEM_REACH * grown, wide, (c * 1.3).extend(beat), 0.0, &ground_at);
         let head = pos + Vec3::Y * (HEAD - sunk);
         buf.sprite(Look::Glow, head, 1.7, 1.7, (c * 0.9).extend(0.5 * bright), 0.5, 0.0, 0.0, Vec3::ZERO);
     }
     for m in &st.miracles {
-        let age = now - m.t0;
+        let age = since(now, m.t0);
         // A ring over the ground: how far out, how wide, its color and how much of it is dust.
         let spread = |secs: f32, to: f32| {
             let t = (age / secs).clamp(0.0, 1.0);
@@ -2098,7 +2112,7 @@ fn draw(
             // Widening and fading on its way up. (Manna's size is the spread of its food; its shaft
             // is narrower.)
             let w = if m.kind == Kind::Manna { 3.2 } else { m.size * 1.6 + 0.8 };
-            buf.ribbon(foot, foot + Vec3::Y * height, [w, w * 2.5], 0.011, color.extend(shaft), now * 0.25);
+            buf.ribbon(foot, foot + Vec3::Y * height, [w, w * 2.5], 0.011, color.extend(shaft), (now % 3600.0) as f32 * 0.25);
         }
     }
     // Everything in the air, and the whirlwinds' funnels, farthest first.
@@ -2110,7 +2124,7 @@ fn draw(
         let r = funnel(p.height) * p.out;
         // The funnel leans and snakes as it goes.
         let bend = p.height * 0.05;
-        let (bx, bz) = ((now * 1.1 + p.height * 0.13).sin() * bend, (now * 0.9 + p.height * 0.11).cos() * bend);
+        let (bx, bz) = ((sway * 1.1 + p.height * 0.13).sin() * bend, (sway * 0.9 + p.height * 0.11).cos() * bend);
         let pos = Vec3::new(x + bx + p.angle.cos() * r, ground_at(x, z) + p.height, z + bz + p.angle.sin() * r);
         order.push(((pos - cam_pos).dot(ahead), Flying::Swirl(p, pos, s)));
     }
@@ -2333,7 +2347,7 @@ mod tests {
         assert_eq!(t.state(12.0), (0.0, 1.0));
         t.razed = Some(20.0);
         assert_eq!(t.state(20.0), (0.0, 1.0), "and goes from where it stood");
-        let (sunk, bright) = t.state(20.0 + RAZE);
+        let (sunk, bright) = t.state(20.0 + RAZE as f64);
         assert!(sunk > HEAD + 0.8 && bright == 0.0);
     }
 

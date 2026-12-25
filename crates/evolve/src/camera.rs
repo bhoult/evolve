@@ -620,7 +620,7 @@ pub fn apply_camera(
     // A shake jolts the eye more than what it looks at, so the view jars rather than slides.
     let mut focus = cam.focus;
     if cam.shake > 0.001 {
-        let t = time.elapsed_secs();
+        let t = time.elapsed_secs_wrapped();
         let jolt = Vec3::new((t * 53.0).sin(), (t * 67.0 + 1.0).sin(), (t * 71.0 + 2.0).sin()) * cam.shake;
         pos += jolt;
         focus += jolt * 0.3;

@@ -114,8 +114,8 @@ fn daylight(n: vec3<f32>, open: f32) -> vec3<f32> {
         + vec3<f32>(0.75, 0.8, 1.0) * env.ambient.w * 0.5;
 }
 
-/// Whether the land hides this point where it is cut off at the edge of the map: no ground is
-/// drawn on that side (water.wgsl paints it on the sea), so nothing else would hide it.
+/// Whether the land hides this point where it is cut off at the edge of the map: until its wall is
+/// there (cut.rs) nothing else would hide it.
 fn behind_cut(p: vec3<f32>) -> bool {
     let eye = view.world_position;
     let half = env.world.y * 0.5 - 0.01;

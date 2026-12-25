@@ -47,8 +47,7 @@ struct Env {
     // The shade of what stands on the ground (shade.rs; read it with `standing` in ground.wgsl).
     // The near map: its low corner (x, z), texels to the meter, how much it counts.
     shade_near: vec4<f32>,
-    // The far map: its low corner (x and z alike), texels along a side, texels to the meter, 1 if
-    // crowns cast shadows.
+    // The far map: its low corner (x and z alike), texels along a side, texels to the meter, unused.
     shade_far: vec4<f32>,
     // How dark the ground gets at most: under crowns, beside low things, in the crowns' shadows;
     // and how much of it under trees is leaf litter.

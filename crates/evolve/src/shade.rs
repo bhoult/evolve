@@ -29,7 +29,7 @@ use evolve_sim::snapshot::{Snapshot, TreeView};
 use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
-use crate::env::{Env, EnvGpu, EnvSystems, GraphicsSettings, ShadowQuality};
+use crate::env::{Env, EnvGpu, EnvSystems};
 use crate::Snap;
 use crate::playback::{Playback, Pose, play};
 use crate::sync::Lying;
@@ -387,7 +387,6 @@ fn update_shade(
     snap: Res<Snap>,
     playback: Res<Playback>,
     env: Res<Env>,
-    settings: Res<GraphicsSettings>,
     gpu: Res<EnvGpu>,
     queue: Res<RenderQueue>,
     mut shade: ResMut<Shade>,
@@ -416,10 +415,9 @@ fn update_shade(
     let height = eye.y - t.height_at(eye.x, eye.z);
     let weight = 1.0 - ((height - 0.7 * TOO_HIGH) / (0.3 * TOO_HIGH)).clamp(0.0, 1.0);
     let (n, fine) = (shade.far_n, far_size(t.size).1);
-    let sunlit = if settings.shadows == ShadowQuality::Off { 0.0 } else { 1.0 };
     let deep = DEEP;
     let head = |low: Vec2| -> [f32; 12] {
-        [low.x, low.y, NEAR_FINE, weight, -t.half(), n as f32, fine, sunlit, deep[0], deep[1], deep[2], deep[3]]
+        [low.x, low.y, NEAR_FINE, weight, -t.half(), n as f32, fine, 0.0, deep[0], deep[1], deep[2], deep[3]]
     };
     if weight <= 0.0 {
         shade.from = None;

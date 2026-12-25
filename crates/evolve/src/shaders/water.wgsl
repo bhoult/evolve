@@ -273,7 +273,9 @@ fn whitecaps(xz: vec2<f32>, shore: f32, t: f32, sea: f32) -> f32 {
     let ragged = (vnoise(xz * 0.26) - 0.5) * 1.1 + (vnoise(xz * 0.8 + 3.1) - 0.5) * 0.5 + (vnoise(xz * 2.7 + 9.4) - 0.5) * 0.26;
     var cover = 0.0;
     for (var i = 0u; i < 4u; i++) {
-        if (amp(i) < 0.35 * tallest) {
+        // (Faded, not cut: the wind's turning takes waves out and in again.)
+        let stands = smoothstep(0.35, 0.5, amp(i) / max(tallest, 1e-4));
+        if (stands <= 0.0) {
             continue;
         }
         let gone = fract((1.5707963 + SPILL + ragged - turn[i]) / TAU);
@@ -289,7 +291,7 @@ fn whitecaps(xz: vec2<f32>, shore: f32, t: f32, sea: f32) -> f32 {
         // Torn at the very front, white just behind it, thinning fast and then slowly, gone
         // before the next.
         let left = (0.62 * exp(-age * 6.5) + 0.24 * exp(-age * 1.5) + 0.26 * exp(-age * 0.4)) * (0.55 + 0.45 * smoothstep(0.0, 0.14, age)) * (1.0 - smoothstep(0.7, 1.0, gone));
-        cover = max(cover, broke * left);
+        cover = max(cover, broke * left * stands);
     }
     return cover;
 }
@@ -360,8 +362,8 @@ fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: 
     return out;
 }
 
-/// The earth on the side of the map, where the land is cut off above the sea. Nothing is drawn
-/// there, so the sea would show through under the land; instead what is seen of it that way is
+/// The earth on the side of the map, where the land is cut off above the sea. Until its wall is there
+/// (cut.rs) the sea would show through under the land; instead what is seen of it that way is
 /// painted as the cut: soil on top, layers of rock under it, wet at the bottom. `to` is from the
 /// eye to the sea. Returns alpha 0 where the view doesn't pass under the land.
 fn cut_side(eye: vec3<f32>, to: vec3<f32>, half: f32) -> vec4<f32> {
@@ -501,12 +503,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let detail = (0.035 + 0.06 * sea) * (0.35 + 1.1 * gusts);
     if (fw_least < 0.9) {
         let small = short_waves(xz, way, t, px_x, px_y, detail * 0.8, 3);
-        relief = wavelets(xz, way, t, px_x, px_y) * (0.45 + 0.75 * gusts);
+        relief = wavelets(xz, way, t, px_x, px_y) * (0.45 + 0.75 * gusts) * (1.0 - smoothstep(0.5, 0.9, fw_least));
         g += small.xy + relief * (0.05 + 0.09 * sea);
         relief += small.xy * 2.5 * (1.0 - smoothstep(0.015, 0.05, fw));
         rough += small.z;
     } else {
-        rough += 3.9 * detail * detail;
+        // What `short_waves` comes to with every one of them too fine to draw.
+        rough += 1.52 * detail * detail;
     }
     g *= 1.0 - 0.55 * smoothstep(0.2, 2.0, fw);
     let rain = rain_rings(xz, t, fw);
