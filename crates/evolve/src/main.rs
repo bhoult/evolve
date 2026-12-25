@@ -3,6 +3,7 @@
 
 mod aim;
 mod audio;
+mod away;
 mod brain3d;
 mod camera;
 mod corpse;
@@ -335,6 +336,7 @@ fn main() -> AppExit {
             cut::CutPlugin,
             settings::SettingsPlugin,
             skin::SkinPlugin,
+            away::AwayPlugin,
         ))
         .add_systems(PreUpdate, refresh_snapshot)
         .add_systems(Update, (auto_screenshot, load_after))

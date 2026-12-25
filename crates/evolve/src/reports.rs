@@ -112,6 +112,22 @@ fn clock_mark(wall: f64) -> String {
 }
 
 impl Reports {
+    /// Opens on these graphs of the world on screen, back over the last `hours` at least, in which
+    /// it went on for `minutes` of its own time.
+    pub fn show(&mut self, metrics: &[&'static str], hours: f64, minutes: f64) {
+        self.open = true;
+        self.world = None;
+        self.by_clock = true;
+        self.metrics = metrics.to_vec();
+        if !self.groups.contains(&"all") {
+            self.groups.insert(0, "all");
+        }
+        self.range = RANGES.iter().position(|r| r.0.is_none_or(|h| h >= hours)).unwrap_or(RANGES.len() - 1);
+        // As smooth as leaves a dozen points to see what happened by.
+        self.bucket = BUCKETS.iter().rposition(|b| minutes / b.0 >= 12.0).unwrap_or(0);
+        self.dirty = true;
+    }
+
     /// Rereads the record if the filters changed or it's been a while.
     fn read(&mut self, current_uid: u64, now: f64) {
         if !self.dirty && now - self.read_at < REFRESH {
@@ -347,6 +363,17 @@ fn filters_and_graphs(ui: &mut egui::Ui, st: &mut Reports) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_opens_on_what_was_asked_for() {
+        let mut r = Reports { world: Some(3), groups: vec!["born"], by_clock: false, dirty: false, ..Reports::default() };
+        for (hours, minutes, range, bucket) in [(0.7, 30.0, "6 h", "5 min"), (9.4, 540.0, "24 h", "30 min"), (45.0, 7000.0, "48 h", "2 h"), (300.0, 9000.0, "All", "2 h")] {
+            r.show(&["deaths", "starved"], hours, minutes);
+            assert_eq!((RANGES[r.range].1, BUCKETS[r.bucket].1), (range, bucket), "{hours} h");
+        }
+        assert!(r.open && r.dirty && r.by_clock && r.world.is_none());
+        assert_eq!((r.metrics, r.groups), (vec!["deaths", "starved"], vec!["all", "born"]));
+    }
 
     #[test]
     fn clock_axis_marks_round_times_and_few() {

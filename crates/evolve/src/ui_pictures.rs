@@ -116,6 +116,7 @@ struct Screen {
     gfx: GraphicsSettings,
     settings: AppSettings,
     rec: crate::recording::Recorder,
+    away: crate::away::Away,
 }
 
 impl Screen {
@@ -256,8 +257,37 @@ fn every_window_at_every_size() {
     link.cmd(Command::Select(Some(best)));
     link.0.send(Control::BrainView(Some(Default::default())));
     wait("zoo", &|s| s.zoo.len() > 4 && s.selected.is_some() && s.events.iter().any(|e| e.starts_with("Saved") && e.contains("world")));
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    // Left alone at full speed for as long as EVOLVE_UI_AWAY says (s), for the card that tells of it.
+    let alone: u64 = std::env::var("EVOLVE_UI_AWAY").map_or(5, |s| s.parse().unwrap());
+    let mut away = crate::away::Away::trying();
+    let mut look = |shown: bool, wall: i64| {
+        let (snap, frame) = (link.0.snapshot(), if shown { 0.01 } else { 1.0 });
+        away.look(crate::away::Look { snap: &snap, wall, shown, frame, touched: false, directed: false });
+        snap
+    };
+    let before = look(true, 0);
+    if alone > 5 {
+        link.0.send(Control::Speed(0.0));
+    }
+    for _ in 0..alone * 10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        look(false, 1);
+    }
+    link.0.send(Control::Speed(1.0));
     link.0.send(Control::Pause(true));
+    while !link.0.snapshot().paused {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let after = (0..3).map(|_| look(true, 4 * 3600)).last().unwrap();
+    println!("the card says {:#?}", away.said());
+    for s in [&before, &after] {
+        let kinds: Vec<_> = s.species.iter().map(|k| (k.id, k.count, k.limbs, k.mean_diet, k.since)).collect();
+        println!("at {:.0} s, day {}: {} alive, {:?}\n{:?}\n{kinds:?}", s.time, s.day, s.creatures.len(), s.stats, s.records);
+    }
+    if alone > 5 {
+        // Whoever was selected may be long dead.
+        link.cmd(Command::Select(after.creatures.iter().max_by_key(|c| c.neurons).map(|c| c.id)));
+    }
     let selected = wait("pause", &|s| s.paused && s.selected.is_some());
     link.cmd(Command::Select(None));
     let nobody = wait("nobody", &|s| s.selected.is_none());
@@ -283,6 +313,7 @@ fn every_window_at_every_size() {
         gfx: GraphicsSettings::default(),
         settings: AppSettings::default(),
         rec: Default::default(),
+        away,
     };
     // Following somebody from the list of species leaves the keys to the world: Esc lets go at once.
     sc.fresh([1600, 831], 1.0);
@@ -305,7 +336,7 @@ fn every_window_at_every_size() {
         ("tall", [1600, 2600], 1.0),
     ];
     type Act = fn(&mut Screen);
-    let scenes: [(&str, bool, Act); 18] = [
+    let scenes: [(&str, bool, Act); 22] = [
         ("start", false, |s| s.run(4)),
         ("creature", true, |s| s.cam.follow = true),
         ("genome", true, |s| s.st.show_genome = true),
@@ -333,6 +364,13 @@ fn every_window_at_every_size() {
             s.st.news.greet(now)
         }),
         ("director", false, |s| s.director.toggle()),
+        ("away", false, |s| s.st.away = crate::away::Away::eventful(&s.snap)),
+        ("away-little", false, |s| s.st.away = crate::away::Away::uneventful(&s.snap)),
+        ("away-truly", false, |s| s.st.away = s.away.clone()),
+        ("away-director", false, |s| {
+            s.director.toggle();
+            s.st.away = crate::away::Away::eventful(&s.snap)
+        }),
         ("tool", false, |s| {
             s.tools.tool = Tool::Creature;
             s.tools.zoo_place = Some((1, "Nagato g44".into(), 10));
