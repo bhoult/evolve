@@ -336,15 +336,15 @@ fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: 
     let aside = (vnoise(p * 1.15 + 6.2) - 0.5) * 1.1 + (vnoise(p * 3.1 + 1.4) - 0.5) * 0.35;
     let coming = turn + 0.64 * sqrt(max(depth + aside * steep, 0.0)) * (1.0 / (0.12 * SWASH));
     let age = fract(coming) * SWASH;
-    let breaks_at = (0.45 + 1.1 * sea) * (0.4 + 0.6 * facing);
-    let strength = (0.5 + 0.5 * cell_rand(vec2<i32>(i32(floor(coming)), 3)).x) * (0.6 + 0.4 * facing)
+    let breaks_at = (0.7 + 0.85 * sea) * (0.5 + 0.5 * facing);
+    let strength = (0.5 + 0.5 * cell_rand(vec2<i32>(i32(floor(coming)), 3)).x) * (0.75 + 0.25 * facing)
         * (1.0 - smoothstep(breaks_at * 0.55, breaks_at * 1.25, depth));
-    let cover = strength * (0.6 * exp(-age * 2.6) + (0.5 + 0.1 * sea) * exp(-age * 0.42)) * (1.0 - smoothstep(0.75, 1.0, age / SWASH))
+    let cover = strength * (0.6 * exp(-age * 2.6) + (0.74 - 0.14 * sea) * exp(-age * (0.3 + 0.12 * sea))) * (1.0 - smoothstep(0.75, 1.0, age / SWASH))
         * smoothstep(0.0, 0.22, age);
     // The edge of the water: white as it runs up, a thread as it draws back.
     let from_edge = max(high, 0.0) / max(steep, 0.03);
     let rushing = 1.0 - smoothstep(RUN_UP * 0.8, RUN_UP * 1.7, since);
-    let edge = exp(-from_edge / (0.14 + (0.3 + 0.5 * sea) * rushing * facing + 0.4 * fw)) * mix(0.32, 0.95, rushing * facing);
+    let edge = exp(-from_edge / (0.2 + (0.5 + 0.3 * sea) * rushing * facing + 0.4 * fw)) * mix(0.32, 0.95, rushing * facing);
     // The lace rides in and out with the water.
     let ride = up * (min(tallest * run / max(steep, 0.03), 4.0) * exp(-max(depth, 0.0) * 4.0));
     out.foam = max(lace(p - ride, cover, fw), froth(p - ride, edge, fw)) * out.film;
@@ -429,7 +429,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     beach.film = 1.0;
     var over = 9.0;
     // The depth no wave breaks beyond; it's a lot of work, so no farther out than that.
-    let band = 0.62 + 1.4 * sea;
+    let band = 0.95 + 1.1 * sea;
     if (beyond > 0.0) {
         // Against the side of the map, where the land there stands out of the water.
         if (beyond < 8.0 && bed_depth < 0.0) {
