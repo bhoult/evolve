@@ -1,8 +1,6 @@
 //! The ocean: one camera-centered polar grid out to the horizon, displaced by Gerstner waves and
 //! shaded against the terrain heightfield for depth color, transparency and surf.
 
-use std::sync::Arc;
-
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
@@ -18,7 +16,7 @@ use evolve_sim::terrain::Terrain;
 
 use crate::Snap;
 use crate::camera::MainCamera;
-use crate::env::{EnvGpu, EnvSystems, heights_buffer, heights_bytes, shader};
+use crate::env::{EnvGpu, EnvSystems, heights_buffer, shader};
 
 pub struct WaterPlugin;
 
@@ -30,7 +28,6 @@ pub struct WaterSystems;
 #[derive(Resource)]
 pub struct Heights {
     pub buffer: Buffer,
-    from: Option<Arc<Terrain>>,
 }
 
 /// Where creatures are stirring the surface, written each frame by splash.rs.
@@ -101,7 +98,6 @@ impl Plugin for WaterPlugin {
 fn create_heights(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueue>) {
     commands.insert_resource(Heights {
         buffer: heights_buffer(&device, &Terrain::default()),
-        from: None,
     });
     let ripples = device.create_buffer(&BufferDescriptor {
         label: Some("evolve ripples"),
@@ -163,44 +159,21 @@ fn polar_grid() -> Mesh {
         .with_inserted_indices(Indices::U32(indices))
 }
 
-/// Copies changed heights into the buffer (only the rows that changed, for the same world: a
-/// terrain can be 100 MB of heights), or makes a new buffer (and tells the materials) when the
-/// terrain changes size.
+/// Makes a new buffer (and tells the materials) when the terrain changes size. scene.rs, which looks
+/// for what changed in the ground, keeps what's in it current.
 fn update_heights(
     snap: Res<Snap>,
     device: Res<RenderDevice>,
-    queue: Res<RenderQueue>,
     mut heights: ResMut<Heights>,
     ocean: Single<&Ocean>,
     mut materials: ResMut<Assets<WaterMaterial>>,
 ) {
     let _cost = crate::FrameCost::start("update_heights");
     let t = &snap.0.terrain;
-    if t.res < 3 || heights.from.as_ref().is_some_and(|f| Arc::ptr_eq(f, t)) {
-        return;
-    }
-    let n = t.res;
-    if let Some(old) = heights.from.clone().filter(|o| o.res == n && o.heights.len() == t.heights.len())
-        && heights.buffer.size() == (n * n * 4) as u64
-    {
-        let h = heights.bypass_change_detection();
-        let (was, now) = (&old.heights, &t.heights);
-        for (start, end) in crate::scene::changed_rows(n, |i| was[i * n..(i + 1) * n] != now[i * n..(i + 1) * n]) {
-            queue.write_buffer(&h.buffer, (start * n * 4) as u64, bytemuck::cast_slice(&t.heights[start * n..end * n]));
-        }
-        h.from = Some(t.clone());
-        return;
-    }
-    let bytes = heights_bytes(t);
-    if heights.buffer.size() == bytes.len() as u64 {
-        // Same buffer, so nothing that binds it needs to hear about it.
-        let h = heights.bypass_change_detection();
-        queue.write_buffer(&h.buffer, 0, &bytes);
-        h.from = Some(t.clone());
+    if t.res < 3 || heights.buffer.size() == (t.res * t.res * 4) as u64 {
         return;
     }
     heights.buffer = heights_buffer(&device, t);
-    heights.from = Some(t.clone());
     if let Some(m) = materials.get_mut(&ocean.0) {
         m.heights = heights.buffer.clone();
     }
