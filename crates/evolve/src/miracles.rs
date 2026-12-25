@@ -20,11 +20,14 @@ use bevy::render::render_resource::{
 use bevy::render::view::{ColorGrading, ColorGradingGlobal};
 use bevy::shader::ShaderRef;
 use evolve_sim::acts::TotemKind;
+use evolve_sim::body::PartShape;
 use evolve_sim::snapshot::HighlightKind;
+use evolve_sim::terrain::Terrain;
 
 use crate::audio::{PlaySound, Sfx};
 use crate::camera::{MainCamera, OrbitCam};
 use crate::env::{Env, EnvGpu, EnvSystems, shader};
+use crate::playback::{Playback, Pose};
 use crate::tools::{Tool, ToolState};
 use crate::water::{Heights, WaterSystems};
 use crate::weather_fx::CallLightning;
@@ -37,7 +40,7 @@ impl Plugin for MiraclesPlugin {
         embedded_asset!(app, "shaders/miracle.wgsl");
         app.add_plugins(MaterialPlugin::<MiracleMaterial>::default())
             .add_systems(Startup, setup)
-            .add_systems(Update, (watch, animate, draw).chain().after(EnvSystems))
+            .add_systems(Update, (watch, animate, kick_up, draw).chain().after(EnvSystems))
             .add_systems(Update, follow_heights.after(WaterSystems))
             .add_systems(Update, scripted);
     }
@@ -143,8 +146,11 @@ impl Kind {
 
 /// A bit of a whirlwind's funnel: dust (or a scrap of debris) circling its axis and rising.
 struct Swirl {
-    /// The whirlwind it belongs to (its seed).
+    /// The whirlwind it belongs to (its seed), where that is and how strong: still where it was
+    /// when it's over, for its last dust to fall back.
     whirl: u32,
+    axis: [f32; 2],
+    strength: f32,
     angle: f32,
     height: f32,
     /// Its distance from the axis, relative to the funnel's width at its height.
@@ -179,9 +185,16 @@ struct Flight {
     /// A meteor's glow (a chunk of land has none).
     light: Option<Entity>,
     chunk: Option<Entity>,
-    /// Whether the sim has been told it landed.
+    /// Whether the sim has been told it landed, and when it showed that it had: a slow world takes
+    /// a while, and nothing may be missing meanwhile.
     landed: bool,
+    hit: Option<f32>,
 }
+
+/// The longest a flight that has landed waits for the sim to show it, s; and how long a meteor's
+/// streak takes to die out in the sky.
+const LAND_WAIT: f32 = 2.0;
+const STREAK: f32 = 0.35;
 
 impl Flight {
     fn length(&self) -> f32 {
@@ -297,11 +310,11 @@ struct Miracles {
     chunk: (Handle<Mesh>, Handle<StandardMaterial>),
     /// Bubbles owed to the springs, carried between frames.
     spring_owed: f32,
-    /// The tsunami's wall of water (shaped once; moved, turned and scaled to the wave each frame).
+    /// The tsunami's wall of water (shaped as it comes up; moved, turned and scaled each frame).
     wave: Option<Entity>,
-    wave_look: (Handle<Mesh>, Handle<MiracleMaterial>),
-    /// The totems standing: where, what kind, their pole, head and light, and when they came up.
-    totems: Vec<(Vec3, TotemKind, [Entity; 3], f32)>,
+    wave_look: Handle<MiracleMaterial>,
+    /// The totems standing, and those going down.
+    totems: Vec<Totem>,
     /// Pole and its paint, then a head and its glow for each kind (love, war, fear).
     totem_look: (Handle<Mesh>, Handle<StandardMaterial>, [(Handle<Mesh>, Handle<StandardMaterial>); 3]),
 }
@@ -346,8 +359,8 @@ impl Miracles {
                 commands.entity(e).despawn();
             }
         }
-        for (_, _, ents, _) in self.totems.drain(..) {
-            for e in ents {
+        for t in self.totems.drain(..) {
+            for e in t.ents {
                 commands.entity(e).despawn();
             }
         }
@@ -427,23 +440,26 @@ impl Miracles {
 #[derive(Component)]
 struct MiracleMesh;
 
-/// How long the wall of water is across its front, m (more than the world's diagonal).
-const WAVE_SPAN: f32 = 420.0;
+/// How long the wall of water is across its front, m, in a world of this size: more than its
+/// diagonal, as it runs right across the island.
+fn wave_span(world: f32) -> f32 {
+    (world * 1.7).max(420.0)
+}
 
 /// The tsunami's water as a sheet, in its own frame: x along its crest, z the way it travels
 /// (0 at the crest), y its height at full strength; its normals hold only its slope. Close rows on
 /// the face, ever wider ones over the flood behind.
-fn wave_mesh() -> Mesh {
+fn wave_mesh(span: f32) -> Mesh {
     use evolve_sim::acts::{TSUNAMI_BACK, TSUNAMI_HEIGHT, tsunami_profile};
-    let cols = 180;
+    let cols = (span / 2.4).min(1200.0) as usize;
     let behind = (0..=22).map(|k| -TSUNAMI_BACK * (1.0 - k as f32 / 22.0).powf(2.4));
     let rows: Vec<f32> = behind.chain((1..=12).map(|k| k as f32 * 0.5)).collect();
     let mut buf = Buf::default();
     for &q in &rows {
         let slope = TSUNAMI_HEIGHT * (tsunami_profile((q + 0.4).min(6.0)) - tsunami_profile(q - 0.4)) / 0.8;
         for i in 0..=cols {
-            let x = (i as f32 / cols as f32 - 0.5) * WAVE_SPAN;
-            buf.vertex(Vec3::new(x, TSUNAMI_HEIGHT * tsunami_profile(q), q), Vec4::ONE, [x, q], [Look::Wave as i32 as f32, 0.0, 0.0, 0.0], Vec3::X * slope);
+            let x = (i as f32 / cols as f32 - 0.5) * span;
+            buf.vertex(Vec3::new(x, TSUNAMI_HEIGHT * tsunami_profile(q), q), Vec4::splat(span * 0.5), [x, q], [Look::Wave as i32 as f32, 0.0, 0.0, 0.0], Vec3::X * slope);
         }
     }
     buf.grid(0, rows.len() as u32, cols as u32 + 1);
@@ -494,10 +510,32 @@ const HEAD: f32 = 4.65;
 /// Seconds a totem takes to rise out of the ground.
 const RAISE: f32 = 1.1;
 
-/// How far a totem still has to rise, m.
-fn sunk(age: f32) -> f32 {
-    let left = 1.0 - (age / RAISE).clamp(0.0, 1.0);
-    (HEAD + 0.8) * left * left
+/// Seconds a totem taken down takes to go.
+const RAZE: f32 = 1.3;
+
+/// A totem's light at its full.
+const TOTEM_LIGHT: f32 = 250_000.0;
+
+struct Totem {
+    pos: Vec3,
+    kind: TotemKind,
+    /// Its pole, head and light.
+    ents: [Entity; 3],
+    /// When it came up, and when it was taken down.
+    born: f32,
+    razed: Option<f32>,
+}
+
+impl Totem {
+    /// How far it is in the ground, m, and how bright it glows (0..1).
+    fn state(&self, now: f32) -> (f32, f32) {
+        let all = HEAD + 1.4;
+        let left = 1.0 - ((now - self.born) / RAISE).clamp(0.0, 1.0);
+        let gone = self.razed.map_or(0.0, |t| ((now - t) / RAZE).clamp(0.0, 1.0));
+        // It gives way, then drops; its light goes out first.
+        let sunk = (all * left * left).max(all * gone * gone);
+        (sunk, (1.0 - left) * (1.0 - (gone / 0.7).min(1.0)))
+    }
 }
 
 /// A totem's pole, its foot at 0 (and some more below, for slopes): three faces carved one above
@@ -642,7 +680,7 @@ fn setup(
     heights: Res<Heights>,
 ) {
     let look = MiracleMaterial { env: gpu.buffer.clone(), heights: heights.buffer.clone(), noise: images.add(noise_image()), over: 3000.0 };
-    let wave_look = (meshes.add(wave_mesh()), miracle_materials.add(MiracleMaterial { over: 1000.0, ..look.clone() }));
+    let wave_look = miracle_materials.add(MiracleMaterial { over: 1000.0, ..look.clone() });
     let material = miracle_materials.add(look);
     let mesh = meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
     commands.spawn((
@@ -696,7 +734,7 @@ fn follow_heights(heights: Res<Heights>, st: Res<Miracles>, mut materials: ResMu
     if !heights.is_changed() {
         return;
     }
-    for h in [&st.material, &st.wave_look.1] {
+    for h in [&st.material, &st.wave_look] {
         if let Some(m) = materials.get_mut(h) {
             m.heights = heights.buffer.clone();
         }
@@ -795,7 +833,7 @@ fn watch(
                 Transform::from_translation(from).with_scale(Vec3::new(1.0, 0.75, 1.0) * evolve_sim::acts::LANDFALL_RADIUS),
             ))
             .id();
-        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: None, chunk: Some(chunk), landed: false });
+        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: None, chunk: Some(chunk), landed: false, hit: None });
         sounds.write(PlaySound { sfx: Sfx::Whoosh, at: to, gain: 0.8, floor: 0.3 });
     }
     // A meteor called down: it comes in from beyond where it will land, as seen from the camera,
@@ -810,7 +848,7 @@ fn watch(
                 Transform::from_translation(from),
             ))
             .id();
-        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: Some(light), chunk: None, landed: false });
+        st.flights.push(Flight { from, to, t0: time.elapsed_secs(), light: Some(light), chunk: None, landed: false, hit: None });
         sounds.write(PlaySound { sfx: Sfx::Whoosh, at: to, gain: 1.0, floor: 0.35 });
     }
     if fresh {
@@ -832,6 +870,12 @@ fn watch(
             _ => continue,
         };
         let at = Vec3::from_array(h.pos);
+        let falls = |f: &&mut Flight| f.landed && f.hit.is_none() && f.chunk.is_some() == (kind == Kind::Landfall);
+        if matches!(kind, Kind::Impact | Kind::Landfall)
+            && let Some(f) = st.flights.iter_mut().find(falls)
+        {
+            f.hit = Some(now);
+        }
         if kind == Kind::Smite {
             lightning.write(CallLightning { at });
         }
@@ -973,6 +1017,8 @@ fn animate(
     mut chunks: Query<&mut Transform, Without<PointLight>>,
     grading: Single<&ColorGrading, With<MainCamera>>,
     mut cam: ResMut<OrbitCam>,
+    playback: Res<Playback>,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let snap = &*snap.0;
     let st = &mut *st;
@@ -989,7 +1035,16 @@ fn animate(
                     None => evolve_sim::Command::Meteor { at: f.to.to_array() },
                 });
             }
-            if f.chunk.is_some() && now - f.t0 < f.length() + LAND_LINGER {
+            // It lies there until the sim has seen to it: the ground comes up in a chunk's place, and
+            // a meteor's streak dies out.
+            let linger = if f.chunk.is_some() { LAND_LINGER } else { STREAK };
+            if now < f.hit.map_or(f.t0 + f.length() + LAND_WAIT, |t| t + linger) {
+                if let Some(Ok((mut light, _))) = f.light.map(|e| lights.get_mut(e))
+                    && f.hit.is_some()
+                {
+                    // (The impact's own light takes over.)
+                    light.intensity = 0.0;
+                }
                 return true;
             }
             for e in f.light.into_iter().chain(f.chunk) {
@@ -1085,11 +1140,9 @@ fn animate(
         }
         // The burst that opens it, once.
         let first = !std::mem::replace(&mut m.burst, true);
-        // A blessing stays with its creature.
-        if let Some(c) = snap.creatures.iter().find(|c| c.id == m.subject)
-            && let Some(p) = c.parts.first()
-        {
-            m.at = Vec3::from_array(p.pos);
+        // A blessing stays with its creature, where that is drawn.
+        if let Some(at) = playback.torso(m.subject) {
+            m.at = at;
         }
         let (s, at) = (m.size, m.at);
         let emit = |m: &mut Miracle, k: usize, rate: f32| -> usize {
@@ -1488,30 +1541,35 @@ fn animate(
     // so one stays put while the ground under it is raised or lowered.)
     let flat = |a: Vec3, b: Vec3| (a.x - b.x).hypot(a.z - b.z) < 0.5;
     let mut stirred: Vec<(Vec3, usize)> = Vec::new();
-    st.totems.retain_mut(|(pos, kind, ents, born)| {
-        let Some(&(p, _)) = snap.totems.iter().find(|&&(p, k)| k == *kind && flat(Vec3::from_array(p), *pos)) else {
-            for &e in ents.iter() {
+    st.totems.retain_mut(|t| {
+        match snap.totems.iter().find(|&&(p, k)| k == t.kind && flat(Vec3::from_array(p), t.pos)) {
+            Some(&(p, _)) => t.pos.y = p[1],
+            None => t.razed = t.razed.or(Some(now)),
+        }
+        if t.razed.is_some_and(|at| now - at >= RAZE) {
+            for &e in &t.ents {
                 commands.entity(e).despawn();
             }
-            // It goes in a cloud of dust.
-            stirred.extend((0..5).map(|k| (*pos + Vec3::Y * k as f32, 5)));
             return false;
-        };
-        pos.y = p[1];
-        let age = now - *born;
-        let foot = *pos - Vec3::Y * sunk(age);
-        if age < RAISE {
-            stirred.push((*pos, (40.0 * dt).ceil() as usize));
         }
-        if let Ok(mut tf) = chunks.get_mut(ents[0]) {
-            tf.translation = foot;
+        let (sunk, bright) = t.state(now);
+        let foot = t.pos - Vec3::Y * sunk;
+        if now - t.born < RAISE || t.razed.is_some() {
+            stirred.push((t.pos, (40.0 * dt).ceil() as usize));
         }
-        if let Ok(mut tf) = chunks.get_mut(ents[1]) {
+        // It shakes as it goes down.
+        let shake = t.razed.map_or(0.0, |at| 0.035 * ((now - at) * 6.0).min(1.0));
+        let lean = Quat::from_euler(EulerRot::XYZ, shake * (now * 31.0).sin(), 0.0, shake * (now * 37.0).cos());
+        if let Ok(mut tf) = chunks.get_mut(t.ents[0]) {
+            (tf.translation, tf.rotation) = (foot, lean);
+        }
+        if let Ok(mut tf) = chunks.get_mut(t.ents[1]) {
             // Turning slowly, so its shape shows from every side.
-            *tf = Transform::from_translation(foot + Vec3::Y * HEAD).with_rotation(Quat::from_rotation_y(now * 0.7));
+            *tf = Transform::from_translation(foot + lean * Vec3::Y * HEAD).with_rotation(lean * Quat::from_rotation_y(now * 0.7));
         }
-        if let Ok((_, mut tf)) = lights.get_mut(ents[2]) {
+        if let Ok((mut light, mut tf)) = lights.get_mut(t.ents[2]) {
             tf.translation = foot + Vec3::Y * (HEAD + 0.2);
+            light.intensity = TOTEM_LIGHT * bright;
         }
         true
     });
@@ -1532,26 +1590,26 @@ fn animate(
     }
     for &(p, kind) in &snap.totems {
         let pos = Vec3::from_array(p);
-        if st.totems.iter().any(|&(q, k, _, _)| k == kind && flat(q, pos)) {
+        if st.totems.iter().any(|t| t.kind == kind && t.razed.is_none() && flat(t.pos, pos)) {
             continue;
         }
         let (pole, wood, heads) = st.totem_look.clone();
         let (head, glow) = heads[kind as usize].clone();
         let c = totem_color(kind);
-        let foot = pos - Vec3::Y * sunk(0.0);
+        let foot = pos - Vec3::Y * (HEAD + 1.4);
         let ents = [
             commands.spawn((Mesh3d(pole), MeshMaterial3d(wood), Transform::from_translation(foot))).id(),
             commands.spawn((Mesh3d(head), MeshMaterial3d(glow), Transform::from_translation(foot + Vec3::Y * HEAD))).id(),
             commands
                 .spawn((
-                    PointLight { color: Color::srgb(c.x, c.y, c.z), intensity: 250_000.0, range: 25.0, shadows_enabled: false, ..default() },
+                    PointLight { color: Color::srgb(c.x, c.y, c.z), intensity: 0.0, range: 25.0, shadows_enabled: false, ..default() },
                     Transform::from_translation(foot + Vec3::Y * (HEAD + 0.2)),
                 ))
                 .id(),
         ];
-        st.totems.push((pos, kind, ents, now));
+        st.totems.push(Totem { pos, kind, ents, born: now, razed: None });
     }
-    let totems: Vec<(Vec3, TotemKind)> = st.totems.iter().map(|&(p, k, _, _)| (p, k)).collect();
+    let totems: Vec<(Vec3, TotemKind)> = st.totems.iter().filter(|t| t.razed.is_none()).map(|t| (t.pos, t.kind)).collect();
     for (pos, kind) in totems {
         let c = totem_color(kind);
         let head = pos + Vec3::Y * HEAD;
@@ -1622,7 +1680,7 @@ fn animate(
                     }
                 }
                 None => {
-                    let (mesh, material) = st.wave_look.clone();
+                    let (mesh, material) = (meshes.add(wave_mesh(wave_span(snap.terrain.size))), st.wave_look.clone());
                     st.wave = Some(commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), place, NotShadowCaster)).id());
                 }
             }
@@ -1719,6 +1777,8 @@ fn animate(
             };
             let swirl = Swirl {
                 whirl: seed,
+                axis: [x, z],
+                strength: s,
                 angle: st.range(0.0, std::f32::consts::TAU),
                 height,
                 out: if debris { st.range(0.6, 1.6) } else { st.range(0.75, 1.1) },
@@ -1754,16 +1814,152 @@ fn animate(
             st.spark(spark);
         }
     }
-    let live: std::collections::HashSet<u32> = snap.whirlwinds.iter().map(|w| w.2).collect();
-    st.swirl_owed.retain(|k, _| live.contains(k));
+    let live: std::collections::HashMap<u32, ([f32; 2], f32)> = snap.whirlwinds.iter().map(|w| (w.2, (w.0, w.1))).collect();
+    st.swirl_owed.retain(|k, _| live.contains_key(k));
     for p in &mut st.swirls {
+        let whirl = live.get(&p.whirl);
+        if let Some(&(at, s)) = whirl {
+            (p.axis, p.strength) = (at, s);
+        }
         // Spinning fastest low down, where the funnel is narrow; a whirlwind gone, it fades fast.
         let r = funnel(p.height) * p.out;
         p.angle += (22.0 / r.max(1.0)).min(9.0) * dt;
         p.height += p.rise * dt;
-        p.age += dt * if live.contains(&p.whirl) { 1.0 } else { 4.0 };
+        p.age += dt * if whirl.is_some() { 1.0 } else { 4.0 };
     }
     st.swirls.retain(|p| p.age < p.life && p.height < 40.0);
+}
+
+/// How near the camera bodies raise dust, m, how many of them at most, and with how many sprites
+/// in the air at most.
+const DUST_NEAR: f32 = 45.0;
+const DUST_BODIES: usize = 24;
+const DUST_SPARKS: usize = 700;
+
+/// How dusty the ground is at a spot, 0..1: sand and trodden earth are, turf hardly, and wet ground
+/// not at all.
+fn dusty(t: &Terrain, sea: f32, x: f32, z: f32) -> f32 {
+    let k = t.nearest_point(x, z);
+    let over = t.heights[k] - sea;
+    if over < 0.2 || t.water_at(x, z) > 0.005 {
+        return 0.0;
+    }
+    let beach = 1.0 - ((over - 0.6) / 1.2).clamp(0.0, 1.0);
+    let wet = t.moisture.get(k).copied().unwrap_or(0.0);
+    (0.2 + 0.8 * t.worn(k).max(beach)) * (1.0 - ((wet - 0.5) / 0.35).clamp(0.0, 1.0))
+}
+
+/// The lowest point of a part.
+pub fn lowest(shape: PartShape, (pos, rot): Pose) -> Vec3 {
+    let down = |axis: Vec3, half: f32| {
+        let a = rot * axis * half;
+        if a.y > 0.0 { -a } else { a }
+    };
+    match shape {
+        PartShape::Capsule { half_height, radius } => pos + down(Vec3::Y, half_height) - Vec3::Y * radius,
+        PartShape::Box { half } => pos + down(Vec3::X, half[0]) + down(Vec3::Y, half[1]) + down(Vec3::Z, half[2]),
+    }
+}
+
+/// Dust where a body near the eye drags or scrapes over dry ground, and where it comes down.
+fn kick_up(
+    snap: Res<Snap>,
+    playback: Res<Playback>,
+    time: Res<Time>,
+    env: Res<Env>,
+    cam: Single<&Transform, CameraView>,
+    mut st: ResMut<Miracles>,
+    mut falls: Local<Vec<(f64, Vec3, f32)>>,
+    mut seen: Local<(u64, u64)>,
+) {
+    let _cost = crate::FrameCost::start("kick_up");
+    let snap = &*snap.0;
+    let last = snap.highlights.last().map_or(0, |h| h.seq);
+    if seen.0 != snap.world_epoch {
+        *seen = (snap.world_epoch, last);
+        falls.clear();
+    }
+    let eye = cam.translation;
+    let near = |p: Vec3| p.distance_squared(eye) < DUST_NEAR * DUST_NEAR;
+    for h in snap.highlights.iter().filter(|h| h.seq > seen.1 && h.kind == HighlightKind::Impact) {
+        let at = Vec3::from_array(h.pos);
+        if near(at) {
+            falls.push((snap.time, at, h.strength));
+        }
+    }
+    seen.1 = last.max(seen.1);
+    let t = &snap.terrain;
+    let dry = 1.0 - env.wetness;
+    if t.res < 3 || snap.paused || dry < 0.05 {
+        falls.clear();
+        return;
+    }
+    let st = &mut *st;
+    let (sea, dt) = (snap.params.water_level, time.delta_secs().min(0.1));
+    let puff = |st: &mut Miracles, at: Vec3, vel: Vec3, size: f32, thick: f32| {
+        if thick < 0.03 || st.sparks.len() > DUST_SPARKS {
+            return;
+        }
+        let size = size * st.range(0.7, 1.3);
+        let spark = Spark {
+            pos: at + Vec3::Y * size * 0.3,
+            vel,
+            lift: 0.15,
+            drag: 0.12,
+            life: st.range(0.7, 1.5),
+            size: [size, size * 2.8],
+            color: dust(thick),
+            ..SMOKE
+        };
+        st.spark(spark);
+    };
+    // Those that landed, once the time drawn has come to it.
+    falls.retain(|&(at, pos, strength)| {
+        if playback.time() < at {
+            return true;
+        }
+        let strength = strength.min(1.5);
+        let thick = 0.6 * strength.sqrt().min(1.0) * dry * dusty(t, sea, pos.x, pos.z);
+        let foot = Vec3::new(pos.x, t.height_at(pos.x, pos.z), pos.z);
+        for _ in 0..(3.0 + 10.0 * strength) as usize {
+            let out = st.outward();
+            let vel = out * st.range(0.6, 2.4) * (0.3 + strength) + Vec3::Y * st.range(0.1, 0.8);
+            puff(st, foot + out * 0.15, vel, 0.12 + 0.12 * strength, thick);
+        }
+        false
+    });
+    let mut bodies: Vec<(f32, &evolve_sim::snapshot::CreatureView)> = snap
+        .creatures
+        .iter()
+        .filter(|c| c.in_water < 0.5)
+        .filter_map(|c| Some((Vec3::from_array(c.parts.first()?.pos).distance_squared(eye), c)))
+        .filter(|b| b.0 < DUST_NEAR * DUST_NEAR)
+        .collect();
+    if bodies.len() > DUST_BODIES {
+        bodies.select_nth_unstable_by(DUST_BODIES, |a, b| a.0.total_cmp(&b.0));
+        bodies.truncate(DUST_BODIES);
+    }
+    for (_, c) in bodies {
+        let Some(poses) = playback.creature(c.id, c.parts.len()) else { continue };
+        for (k, part) in c.parts.iter().enumerate() {
+            let pose = poses.part(k);
+            let low = lowest(part.shape, pose);
+            if low.y > t.collision_height_at(low.x, low.z) + 0.05 {
+                continue;
+            }
+            let (vel, turn) = poses.motion(k);
+            let slip = (vel + turn.cross(low - pose.0)).with_y(0.0);
+            let hard = ((slip.length() - 0.7) / 2.5).clamp(0.0, 1.0);
+            if hard == 0.0 {
+                continue;
+            }
+            for _ in 0..st.count(3.0 + 9.0 * hard, dt) {
+                let thick = 0.5 * dry * (0.4 + 0.6 * hard) * dusty(t, sea, low.x, low.z);
+                let vel = slip * st.range(0.1, 0.35) + st.outward() * 0.3 + Vec3::Y * st.range(0.1, 0.5);
+                puff(st, low, vel, 0.08 + 0.1 * hard, thick);
+            }
+        }
+    }
 }
 
 type CameraView = (With<MainCamera>, Without<MiracleMesh>);
@@ -1802,22 +1998,27 @@ fn draw(
         let u = ((now - f.t0) / FALL).clamp(0.0, 1.0);
         let (pos, back) = (f.at(u), (f.from - f.to).normalize());
         let tail = 70.0f32.min(pos.distance(f.from));
-        buf.ribbon(pos, pos + back * tail, [2.4, 0.5], 0.004, Vec4::new(5.0, 1.9, 0.5, 0.8), now * 3.0);
-        buf.ribbon(pos, pos + back * tail * 0.4, [1.5, 0.3], 0.003, Vec4::new(8.0, 6.0, 3.5, 1.0), now * 5.0);
+        let left = f.hit.map_or(1.0, |t| (1.0 - (now - t) / STREAK).clamp(0.0, 1.0));
+        buf.ribbon(pos, pos + back * tail, [2.4, 0.5], 0.004, Vec4::new(5.0, 1.9, 0.5, 0.8 * left), now * 3.0);
+        buf.ribbon(pos, pos + back * tail * 0.4, [1.5, 0.3], 0.003, Vec4::new(8.0, 6.0, 3.5, left), now * 5.0);
+        if f.hit.is_some() {
+            continue;
+        }
         buf.sprite(Look::Glow, pos, 2.6, 2.6, Vec4::new(10.0, 8.0, 5.5, 1.0), 0.5, 0.0, 0.0, Vec3::ZERO);
         buf.sprite(Look::Glow, pos, 9.0, 9.0, Vec4::new(3.0, 1.5, 0.5, 0.45), 0.5, 0.0, 0.0, Vec3::ZERO);
         fires.push((pos, Vec3::new(3.0, 1.4, 0.5), 6.0));
     }
     // Each totem's reach, a line of light over the ground, and the haze of light round its head.
-    for &(pos, kind, _, born) in &st.totems {
-        let c = totem_color(kind);
-        let age = now - born;
+    for t in &st.totems {
+        let (pos, c) = (t.pos, totem_color(t.kind));
+        let age = now - t.born;
+        let (sunk, bright) = t.state(now);
         let grown = 1.0 - (1.0 - (age / 1.6).min(1.0)).powi(3);
         let wide = (0.0022 * pos.distance(cam_pos)).max(0.28);
-        let beat = 0.34 + 0.1 * (now * 1.6).sin();
+        let beat = (0.34 + 0.1 * (now * 1.6).sin()) * bright;
         buf.ring(pos, evolve_sim::acts::TOTEM_REACH * grown, wide, (c * 1.3).extend(beat), 0.0, &ground_at);
-        let head = pos + Vec3::Y * (HEAD - sunk(age));
-        buf.sprite(Look::Glow, head, 1.7, 1.7, (c * 0.9).extend(0.5), 0.5, 0.0, 0.0, Vec3::ZERO);
+        let head = pos + Vec3::Y * (HEAD - sunk);
+        buf.sprite(Look::Glow, head, 1.7, 1.7, (c * 0.9).extend(0.5 * bright), 0.5, 0.0, 0.0, Vec3::ZERO);
     }
     for m in &st.miracles {
         let age = now - m.t0;
@@ -1871,7 +2072,7 @@ fn draw(
                 let (r, a) = spread(1.8, m.size + 3.0);
                 buf.ring(foot + Vec3::Y * m.size, r, 1.4 + 0.2 * r, Vec4::new(2.4, 1.6, 0.5, 0.7 * a), 0.0, &ground_at);
                 // A pool of light over the spot.
-                buf.ring(foot + Vec3::Y * m.size, m.size * 0.55, m.size * 0.8, Vec4::new(1.6, 1.1, 0.4, 0.3 * e), 0.0, &ground_at);
+                buf.ring(foot + Vec3::Y * m.size, m.size * 0.7, m.size * 0.7, Vec4::new(1.6, 1.1, 0.4, 0.3 * e), -1.0, &ground_at);
                 (e * 0.85, 0.0, Vec3::new(2.4, 1.7, 0.6), 120.0)
             }
             // The flash of the impact, a moment wide, and its shock racing out over the ground.
@@ -1905,9 +2106,7 @@ fn draw(
     let mut order: Vec<(f32, Flying)> = Vec::with_capacity(st.sparks.len() + st.swirls.len());
     order.extend(st.sparks.iter().map(|p| ((p.pos - cam_pos).dot(ahead), Flying::Spark(p))));
     for p in &st.swirls {
-        let Some(&([x, z], s, _)) = snap.0.whirlwinds.iter().find(|w| w.2 == p.whirl) else {
-            continue;
-        };
+        let ([x, z], s) = (p.axis, p.strength);
         let r = funnel(p.height) * p.out;
         // The funnel leans and snakes as it goes.
         let bend = p.height * 0.05;
@@ -2063,7 +2262,7 @@ impl Buf {
             // A little soft at the very start.
             let c = color.truncate().extend(color.w * (1.0 - f).powf(1.5) * (f * 12.0).clamp(0.35, 1.0));
             for x in [-1.0, 1.0] {
-                self.vertex(p + side * x, c, [x, f], [Look::Shaft as i32 as f32 + 0.5, clock, 0.0, w], Vec3::ZERO);
+                self.vertex(p + side * x, c, [x, f], [Look::Shaft as i32 as f32 + 0.5, clock, 1.0, w], Vec3::ZERO);
             }
         }
         self.grid(start, ROWS + 1, 2);
@@ -2086,6 +2285,7 @@ impl Buf {
 
     /// A ring lying over the ground around `at`, its front `r` out and `wide` across. `dust` is how
     /// much of it is dust (the rest is light).
+    /// Below zero, it is a pool of light instead, filled in from the middle to `r + wide`.
     fn ring(&mut self, at: Vec3, r: f32, wide: f32, color: Vec4, dust: f32, ground: &dyn Fn(f32, f32) -> f32) {
         if color.w < 0.004 {
             return;
@@ -2117,5 +2317,40 @@ impl Buf {
         m.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
         m.insert_attribute(Mesh::ATTRIBUTE_TANGENT, self.more);
         m.insert_indices(Indices::U32(self.indices));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_totem_comes_up_and_goes_down_out_of_sight() {
+        let e = Entity::PLACEHOLDER;
+        let mut t = Totem { pos: Vec3::ZERO, kind: TotemKind::Love, ents: [e; 3], born: 10.0, razed: None };
+        let (sunk, bright) = t.state(10.0);
+        assert!(sunk > HEAD + 0.8 && bright == 0.0, "it starts below the ground, dark");
+        assert_eq!(t.state(12.0), (0.0, 1.0));
+        t.razed = Some(20.0);
+        assert_eq!(t.state(20.0), (0.0, 1.0), "and goes from where it stood");
+        let (sunk, bright) = t.state(20.0 + RAZE);
+        assert!(sunk > HEAD + 0.8 && bright == 0.0);
+    }
+
+    #[test]
+    fn the_wave_is_wider_than_the_world_is_across() {
+        for world in [220.0, 490.0, 800.0] {
+            // Up to where its ends begin to sink away.
+            assert!(wave_span(world) * 0.6 > world, "{world}");
+        }
+    }
+
+    #[test]
+    fn a_part_touches_the_ground_with_its_lowest_end() {
+        let turned = (Vec3::Y, Quat::from_rotation_z(0.5));
+        let low = lowest(PartShape::Capsule { half_height: 0.4, radius: 0.1 }, turned);
+        assert!((low.y - (1.0 - 0.4 * 0.5f32.cos() - 0.1)).abs() < 1e-5 && low.x > 0.1, "{low}");
+        let low = lowest(PartShape::Box { half: [0.3, 0.1, 0.1] }, (Vec3::Y, Quat::IDENTITY));
+        assert!((low.y - 0.9).abs() < 1e-5);
     }
 }
