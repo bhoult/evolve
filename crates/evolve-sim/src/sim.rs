@@ -733,6 +733,7 @@ impl Sim {
         self.perf = Perf::default();
         self.events.clear();
         self.refresh_weather();
+        self.terrain.runs = crate::hydro::runs_now(&self.terrain, &self.params, self.weather.rain, self.soak);
         self.init_brains();
         // (Also gives worlds loaded from a save their threads.)
         self.resize_shards();

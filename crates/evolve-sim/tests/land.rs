@@ -706,6 +706,52 @@ fn water_worked_out_on_another_thread_is_the_same_every_time() {
     assert!(a.water.iter().any(|&w| w > 0.05), "streams formed");
     assert!(a.water.iter().zip(b.water.iter()).all(|(x, y)| x == y), "the same water");
     assert!(a.heights.iter().zip(b.heights.iter()).all(|(x, y)| x == y), "the same erosion");
+    assert!(a.runs.is_some() && a.runs == b.runs, "and the same course for it");
+}
+
+/// How the water runs, handed to the screen, is what the depths come from: a stream where enough
+/// flows, a pond's level where it stands. Worked out afresh for a loaded world it's the same, and
+/// leaves the world as it was.
+#[test]
+fn how_the_water_runs_matches_the_water() {
+    for terrain_resolution in [121, 481] {
+        let p = SimParams { world_size: 120.0, terrain_resolution, ..SimParams::default() };
+        let mut t = Terrain::generate(&p, 1);
+        for _ in 0..12 {
+            hydro::update(&mut t, &p, 1.0, 1.0, 30.0, None);
+        }
+        let runs = t.runs.clone().expect("how it runs");
+        assert_eq!((runs.res, runs.flow.len(), runs.order.len()), (121, 121 * 121, 121 * 121));
+        let (mut streams, mut ponds) = (0, 0);
+        for k in 0..runs.flow.len() {
+            let r = runs.receiver[k];
+            if r != hydro::NONE {
+                assert!(runs.flow[r as usize] >= runs.flow[k], "what runs in runs on");
+            }
+            if terrain_resolution == 121 {
+                let (h, w) = (t.heights[k], t.water[k]);
+                if runs.level[k] > f32::MIN {
+                    ponds += 1;
+                    assert!((runs.level[k] - h - t.pooled[k]).abs() < 1e-4);
+                } else if h > p.water_level {
+                    streams += (w > 0.0) as usize;
+                    assert!((w - (0.01 * runs.flow[k].sqrt() - 0.02).clamp(0.0, 0.8)).abs() < 1e-4, "{w} m from {}", runs.flow[k]);
+                }
+            }
+        }
+        assert!(terrain_resolution != 121 || streams > 50 && ponds > 0, "{streams} points of stream, {ponds} of pond");
+
+        let (before, as_it_was) = (t.version, [&t.heights, &t.water, &t.pooled, &t.moisture].map(|l| l.clone()));
+        let again = hydro::runs_now(&t, &p, 1.0, 1.0).expect("how it runs");
+        assert!(t.version == before && [&t.heights, &t.water, &t.pooled, &t.moisture].iter().zip(&as_it_was).all(|(a, b)| a.same(b)));
+        assert_eq!((again.res, again.rain), (runs.res, runs.rain));
+        // (Sampled off the fine ground its water differs by millimetres, which moves a stream here and there.)
+        let alike = (0..runs.flow.len()).filter(|&k| (again.flow[k] - runs.flow[k]).abs() <= 0.01 * runs.flow[k]).count();
+        let share = alike as f32 / runs.flow.len() as f32;
+        assert!(share > if terrain_resolution == 121 { 0.9999 } else { 0.95 }, "{share} of the points alike");
+        // Switched off, there's nothing to hand over.
+        assert!(hydro::runs_now(&t, &SimParams { hydrology: false, ..p }, 1.0, 1.0).is_none());
+    }
 }
 
 /// The screen's copy of a fine terrain keeps sharing the ground's shape until water has cut it:

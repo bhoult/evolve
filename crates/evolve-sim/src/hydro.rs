@@ -70,7 +70,7 @@ impl Ord for Entry {
     }
 }
 
-const NONE: u32 = u32::MAX;
+pub const NONE: u32 = u32::MAX;
 
 /// How the island drains: for every grid point the neighbour its water goes to (NONE for the
 /// sea and the edge of the world), the order points were reached from the sea (each after its
@@ -117,6 +117,39 @@ pub fn drainage(t: &Terrain, water_level: f32) -> Drainage {
         }
     }
     Drainage { receiver, order, filled }
+}
+
+/// How water ran over the land at the last update, on the grid it's worked out on, for whoever draws
+/// it: a stream is far narrower than that grid's cells, so its depths alone show where it is only to
+/// a metre or two. Nothing in the world goes by this, and it isn't saved (`runs_now` makes it again).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Runs {
+    /// Points along a side.
+    pub res: usize,
+    /// The neighbour each point's water goes to (`NONE` for the sea and the edge of the world), and
+    /// the points in the order water is reached from the sea: each after its receiver.
+    pub receiver: Vec<u32>,
+    pub order: Vec<u32>,
+    /// What flows through each point, in m² of hillside in steady rain.
+    pub flow: Vec<f32>,
+    /// What each m² of land adds to that just now, by the rain. Flow beyond what the land uphill
+    /// adds comes from a spring.
+    pub rain: f32,
+    /// How high the water of a pond or lake stands at each point, m; `f32::MIN` where there's none.
+    pub level: Vec<f32>,
+}
+
+/// How water runs over the land as it is, without moving anything on: for a world just loaded, whose
+/// next update may be long in coming (it may be paused).
+pub fn runs_now(t: &Terrain, p: &SimParams, rain: f32, soak: f32) -> Option<Arc<Runs>> {
+    if !p.hydrology || t.water.len() != t.heights.len() {
+        return None;
+    }
+    let res = grid_res(t);
+    // On a copy, and no time passes, so nothing rains, dries up, fills or wears.
+    let mut c = if res == t.res { t.clone() } else { t.resampled(res) };
+    update_grid(&mut c, p, rain, soak, 0.0, None);
+    c.runs
 }
 
 const NEIGHBOURS: [(isize, isize); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)];
@@ -169,6 +202,7 @@ pub fn update(t: &mut Terrain, p: &SimParams, rain: f32, soak: f32, dt: f32, ero
     let (budget, mut c) = match done {
         Some(Coarse { grid, budget, heights, eroded }) if grid.res == res && grid.size == t.size => {
             spread_back(t, &grid, &heights, &eroded, budget.reshaped, p, dt);
+            t.runs = grid.runs.clone();
             t.version += 1;
             (budget, grid)
         }
@@ -407,6 +441,9 @@ fn update_grid(t: &mut Terrain, p: &SimParams, rain: f32, soak: f32, dt: f32, er
     {
         budget.reshaped = erode_channels(t, p, &d, &flow, edt);
     }
+    let level = (0..count).map(|k| if t.pooled[k] > FILM { t.heights[k] + t.pooled[k] } else { f32::MIN }).collect();
+    let rain = rain.max(BASE_FLOW * soak) * p.runoff;
+    t.runs = Some(Arc::new(Runs { res: n, receiver: d.receiver, order: d.order, flow, rain, level }));
     t.version += 1;
     budget
 }

@@ -772,17 +772,21 @@ makings of walls, piles, caches and gardens, if evolution finds a use for them.
   (`trampling`). Busy ground turns to bare earth, then to slick mud with puddles when wet. Plants
   grow poorly on it, and nothing grows in a stream. Left alone, worn ground grows back, halfway in
   `wear_recovery` (60) minutes.
-- *Looks:* soaked soil stays dark after rain; shallow streams and puddles are painted on the
-  ground. Water deeper than 10 cm gets a surface of its own: lakes lie level and deep streams
-  follow their beds, reflecting the sky over a body that darkens with depth, see-through at the
-  shore. The shader reads the water's depth and the soil's wetness from a buffer and interpolates
-  them smoothly between grid points (bicubic) for every pixel. Interpolated across the triangles
-  of the mesh, as until 2026-10-25, stream banks zigzagged into hexagons. Flecks of foam (up to
-  3,000, near what the camera looks at) ride running water down the slope of its surface, faster
-  where it's deeper and steeper, and gather toward the middle of a channel (`flowing water` in
-  Graphics turns them off). Each is a lacy patch of foam, one of nine made from noise with soft
-  edges, of its own size, stretch, angle to the flow and faintness (12-42% opaque): drawn as plain
-  flat streaks they looked like little white rectangles.
+- *Looks:* soaked soil stays dark after rain. Streams are drawn from how the water runs, not from
+  its depths (streams.rs, streams.wgsl): curves from point to point of the drainage network, as wide
+  as what runs in them, over a bed of gravel and between worn banks, wherever water gathers in a
+  valley. A stream deeper than about 15 cm has a surface of its own to float in, lying level from
+  bank to bank. (Until 2026-12-25 they were drawn from the depths of the 1 m water grid: all two
+  cells wide and cut off along its lines, like slabs of glass on the hillside.) To the creatures a
+  stream still counts as about 2 m wide, however thin it looks: that far they can drink from it, and
+  plants drown. Lakes and ponds lie level, clear at the edge, and end where the ground rises over
+  them. Only water that joins the sea has the sea's swell, surf and wet sand; closed ponds are calm,
+  and a bay behind a narrow neck nearly so. The shaders read the soil's wetness and the ponds'
+  depths from a buffer and interpolate them smoothly between grid points (bicubic) for every pixel.
+  Flecks of foam (up to 3,000, near what the camera looks at) ride down the streams' curves, faster
+  where they're steeper (`flowing water` in Graphics turns them off). Each is a lacy patch of foam,
+  one of nine made from noise with soft edges, of its own size, stretch, angle to the flow and
+  faintness.
 - *Drawing a big terrain:* the ground is drawn as squares of 128 by 128 cells. On terrains of more
   than 513 points a side, a square farther from the camera is drawn with every 2nd, 4th, 8th or
   16th point, and a skirt hanging from its edges hides the cracks against a neighbour drawn at

@@ -974,6 +974,7 @@ impl Sim {
             self.terrain.heal(EROSION_EVERY, self.params.earth_recovery * 60.0, self.params.earth_rest * 60.0);
         }
         if !self.params.hydrology {
+            self.terrain.runs = None;
             if self.terrain.water.iter().chain(&self.terrain.pooled).any(|&w| w > 0.0) {
                 self.terrain.water.fill(0.0);
                 self.terrain.pooled.fill(0.0);

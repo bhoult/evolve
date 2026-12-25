@@ -199,10 +199,11 @@ impl Default for Env {
 
 impl Env {
     /// Height of the sea surface above the water level at a point in water `depth` m deep, as the
-    /// ocean shader moves it (vertically; the sideways chop is left out).
-    pub fn wave_height(&self, xz: Vec2, depth: f32) -> f32 {
+    /// ocean shader moves it (vertically; the sideways chop is left out). `open` is how much of the
+    /// open sea's waves gets there (`streams::Net::open_at`).
+    pub fn wave_height(&self, xz: Vec2, depth: f32, open: f32) -> f32 {
         // Waves die down in the shallows, as in water.wgsl.
-        let shore = 0.2 + 0.8 * smoothstep(0.0, 5.0, depth);
+        let shore = (0.2 + 0.8 * smoothstep(0.0, 5.0, depth)) * open;
         let mut y = 0.0;
         for (w, a) in self.waves.iter().zip(&self.wave_amps) {
             y += a * shore * (w.z * Vec2::new(w.x, w.y).dot(xz) - w.w).sin();
@@ -250,6 +251,7 @@ impl Plugin for EnvPlugin {
         load_shader_library!(app, "shaders/heights.wgsl");
         load_shader_library!(app, "shaders/ground.wgsl");
         load_shader_library!(app, "shaders/inland.wgsl");
+        load_shader_library!(app, "shaders/streams.wgsl");
         embedded_asset!(app, "shaders/grass.wgsl");
         embedded_asset!(app, "shaders/sky.wgsl");
         embedded_asset!(app, "shaders/water.wgsl");

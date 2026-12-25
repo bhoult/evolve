@@ -34,6 +34,7 @@ mod shade;
 mod skin;
 mod sky;
 mod splash;
+mod streams;
 mod sync;
 mod theme;
 mod tools;
@@ -338,6 +339,7 @@ fn main() -> AppExit {
             recording::RecordingPlugin,
         ))
         .add_plugins((
+            streams::StreamsPlugin,
             miracles::MiraclesPlugin,
             observatory::ObservatoryPlugin,
             flow::FlowPlugin,

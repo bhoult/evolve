@@ -1,38 +1,46 @@
-//! Flecks of foam riding the streams, so running water looks like it runs: a few thousand small
-//! streaks lying on the water, carried down the slope of its surface (faster where it's deeper and
-//! falls more steeply) and pulled toward the middle of the channel. They're born where water is
-//! running near what the camera looks at, and fade out where it pools, runs dry or they've had
-//! their few seconds. Drawn as one mesh rebuilt every frame.
+//! Flecks of foam riding the streams, so running water looks like it runs: up to a few thousand
+//! small streaks lying on the water, carried down the streams as they're drawn (streams.rs), faster
+//! where it's deeper and falls more steeply. They're born on streams near what the camera looks at,
+//! and fade out where the water pools, runs dry or they've had their few seconds. Drawn as one mesh
+//! rebuilt every frame.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use evolve_sim::terrain::Terrain;
 
 use crate::Snap;
 use crate::camera::OrbitCam;
 use crate::env::GraphicsSettings;
+use crate::streams::{self, Net, Stretch, Streams};
 
 pub struct FlowPlugin;
 
 /// Most flecks at once.
 const MAX_FLECKS: usize = 3000;
-/// Water shallower than this carries no flecks, m.
-const MIN_DEPTH: f32 = 0.02;
+/// Streams with less flowing in them than this carry no flecks, m² of hillside.
+const MIN_FLOW: f32 = 30.0;
 /// Water whose surface falls less steeply than this (m per m) is still: a pond or a lake.
 const MIN_FALL: f32 = 0.004;
-/// Places tried per frame to find running water for new flecks.
-const TRIES: usize = 2500;
+/// Flecks to the meter of stream: where it hardly falls, and how many more where it tumbles.
+const CALM: f32 = 0.5;
+const TUMBLING: f32 = 1.6;
 /// Manning's roughness of a stream bed: speed = depth^(2/3) * sqrt(fall) / this, m/s.
 const ROUGHNESS: f32 = 0.035;
 /// Fastest a fleck goes, m/s.
 const TOP_SPEED: f32 = 3.0;
 
 struct Fleck {
-    pos: Vec2,
-    vel: Vec2,
+    /// The point whose stretch of stream it's on, how far down that it is (0 to 1), and how far to
+    /// the side of the middle (-1 to 1, the edges).
+    on: u32,
+    along: f32,
+    lane: f32,
+    speed: f32,
     age: f32,
     life: f32,
     /// Its width, m (flecks vary).
@@ -101,6 +109,13 @@ struct Flow {
     rng: u64,
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// The stretches of stream around the camera, each with how many flecks all up to and with it
+    /// are to have; and the network, spot and radius they were looked up for.
+    near: Vec<(u32, f32)>,
+    near_for: Option<(Arc<Net>, Vec2, f32)>,
+    /// How high the water stands along the stretches that flecks have come by since: working it out
+    /// afresh for every fleck in every frame would take milliseconds.
+    stands: HashMap<u32, Option<[f32; streams::ALONG + 1]>>,
 }
 
 impl Flow {
@@ -153,22 +168,10 @@ fn spawn_flow(
         rng: 0x9E37_79B9_7F4A_7C15,
         mesh,
         entity,
+        near: Vec::new(),
+        near_for: None,
+        stands: HashMap::new(),
     });
-}
-
-/// The water at a spot: how deep it is, which way and how steeply its surface falls (m per m,
-/// pointing downhill), and which way it gets deeper (toward the middle of a channel).
-fn water_here(t: &Terrain, p: Vec2) -> (f32, Vec2, Vec2) {
-    let e = t.cell() * 0.75;
-    let surface = |x: f32, z: f32| t.height_at(x, z) + t.water_at(x, z);
-    let fall = Vec2::new(surface(p.x - e, p.y) - surface(p.x + e, p.y), surface(p.x, p.y - e) - surface(p.x, p.y + e)) / (2.0 * e);
-    let deeper = Vec2::new(t.water_at(p.x + e, p.y) - t.water_at(p.x - e, p.y), t.water_at(p.x, p.y + e) - t.water_at(p.x, p.y - e)) / (2.0 * e);
-    (t.water_at(p.x, p.y), fall, deeper)
-}
-
-/// Whether water stands here (a pond or lake, which pools in a hollow) rather than runs.
-fn still(t: &Terrain, p: Vec2) -> bool {
-    t.pooled.len() == t.heights.len() && t.sample(&t.pooled, p.x, p.y).1 > 0.02
 }
 
 /// How fast running water `depth` m deep goes down a surface falling `fall` m per m.
@@ -176,10 +179,18 @@ fn stream_speed(depth: f32, fall: f32) -> f32 {
     (depth.max(0.0).powf(2.0 / 3.0) * fall.max(0.0).sqrt() / ROUGHNESS).min(TOP_SPEED)
 }
 
+/// How fast a stream runs partway down a stretch of it, m/s, and whether it falls enough to.
+fn speed_on(s: &Stretch, along: f32) -> (f32, bool) {
+    let mix = |v: [f32; 2]| v[0] + (v[1] - v[0]) * along;
+    let fall = mix(s.fall);
+    (stream_speed(streams::stream_depth(mix(s.flow)).max(0.004), fall), fall > MIN_FALL)
+}
+
 fn update_flow(
     time: Res<Time>,
     snap: Res<Snap>,
     settings: Res<GraphicsSettings>,
+    streams: Res<Streams>,
     cam: Res<OrbitCam>,
     mut flow: ResMut<Flow>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -199,52 +210,66 @@ fn update_flow(
         return;
     }
     let dt = time.delta_secs().min(0.1);
-    let half = t.half();
-    let sea = snap.0.params.water_level;
+    let flow = &mut *flow;
+    let net = &streams.net;
 
-    // Carry the flecks along; let them go where the water stops running.
+    // Carry the flecks along; let them go where the stream ends or stops falling.
     let k = 1.0 - (-dt / 0.3).exp();
     flow.flecks.retain_mut(|f| {
-        let (depth, fall, deeper) = water_here(t, f.pos);
-        let steep = fall.length();
-        // Only a falling surface drives the water: the pull toward a channel's middle goes with
-        // it, so on a pond (flat, or pooled) a fleck just slows and fades instead of circling
-        // the deepest point forever.
-        let running = if still(t, f.pos) { 0.0 } else { steep / (steep + 4.0 * MIN_FALL) };
-        let target = (fall.normalize_or_zero() * stream_speed(depth, steep) + deeper.clamp_length_max(1.0) * 0.8) * running;
-        f.vel += (target - f.vel) * k;
-        f.pos += f.vel * dt;
-        // Still water lets them go sooner.
-        f.age += dt * if running < 0.5 { 3.0 } else { 1.0 };
-        f.age < f.life && depth >= MIN_DEPTH && f.pos.x.abs() < half && f.pos.y.abs() < half
+        let Some(s) = net.stretch(f.on) else {
+            return false;
+        };
+        let (speed, falls) = speed_on(&s, f.along);
+        f.speed += (speed - f.speed) * k;
+        f.along += f.speed * dt / s.way(f.along).length().max(0.05);
+        let mut stops = !falls;
+        if f.along >= 1.0 {
+            match net.next(f.on) {
+                Some(next) => (f.on, f.along) = (next, (f.along - 1.0).min(0.9)),
+                None => (f.along, stops) = (1.0, true),
+            }
+        }
+        f.age += dt * if stops { 4.0 } else { 1.0 };
+        f.age < f.life
     });
 
-    // New ones where water runs, near where the camera looks.
+    // New ones on the streams near where the camera looks.
     let radius = (cam.distance * 1.2).clamp(25.0, 250.0);
     let center = Vec2::new(cam.focus.x, cam.focus.z);
-    for _ in 0..TRIES {
-        if flow.flecks.len() >= MAX_FLECKS {
-            break;
+    let current = flow.near_for.as_ref().is_some_and(|(n, at, r)| {
+        Arc::ptr_eq(n, net) && at.distance(center) < radius * 0.1 && (r / radius - 1.0).abs() < 0.1
+    });
+    if !current {
+        flow.near.clear();
+        flow.stands.clear();
+        let mut sum = 0.0;
+        for &c in &net.channels {
+            let Some(s) = net.stretch(c).filter(|s| s.flow[1] > MIN_FLOW && s.by.distance(center) < radius) else { continue };
+            let (speed, falls) = speed_on(&s, 0.5);
+            if falls {
+                sum += s.from.distance(s.to) * (CALM + TUMBLING * smoothstep(0.4, 2.0, speed));
+                flow.near.push((c, sum));
+            }
         }
-        let (a, r) = (flow.rand() * std::f32::consts::TAU, radius * flow.rand().sqrt());
-        let pos = center + Vec2::new(a.cos(), a.sin()) * r;
-        // Is there water at all, first: mostly there's none, and every look at a big terrain is a
-        // trip to memory.
-        if pos.x.abs() >= half || pos.y.abs() >= half || t.water_at(pos.x, pos.y) < MIN_DEPTH * 1.5 || t.height_at(pos.x, pos.y) <= sea {
-            continue;
-        }
-        let (depth, fall, _) = water_here(t, pos);
-        if fall.length() < MIN_FALL || still(t, pos) {
-            continue;
-        }
+        flow.near_for = Some((net.clone(), center, radius));
+    }
+    let all = flow.near.last().map_or(0.0, |n| n.1);
+    // (A few at a time, or they'd all fade out together.)
+    let missing = (all.min(MAX_FLECKS as f32) - flow.flecks.len() as f32).max(0.0) * dt / 1.5;
+    let births = missing.floor() as usize + (flow.rand() < missing.fract()) as usize;
+    for _ in 0..births {
+        let pick = flow.rand() * all;
+        let on = flow.near[flow.near.partition_point(|n| n.1 < pick).min(flow.near.len() - 1)].0;
+        let Some(s) = net.stretch(on) else { continue };
+        let along = flow.rand();
+        let lane = (flow.rand() + flow.rand() - 1.0) * 0.75;
         let life = 4.0 + 5.0 * flow.rand();
         let width = 0.08 + 0.22 * flow.rand() * flow.rand();
-        let stretch = 1.0 + 1.5 * flow.rand();
-        let turn = (flow.rand() - 0.5) * 1.2;
+        let stretch = 1.2 + 1.8 * flow.rand();
+        let turn = (flow.rand() - 0.5) * 0.35;
         let opacity = 0.12 + 0.3 * flow.rand() * flow.rand();
         let kind = ((flow.rand() * (FOAM_GRID * FOAM_GRID) as f32) as u32).min(FOAM_GRID * FOAM_GRID - 1);
-        let vel = fall.normalize_or_zero() * stream_speed(depth, fall.length());
-        flow.flecks.push(Fleck { pos, vel, age: 0.0, life, width, stretch, turn, opacity, kind });
+        flow.flecks.push(Fleck { on, along, lane, speed: speed_on(&s, along).0, age: 0.0, life, width, stretch, turn, opacity, kind });
     }
 
     // Each a streak lying on the water along its way, raised a little at both ends to follow the
@@ -253,22 +278,34 @@ fn update_flow(
     let mut colors = Vec::with_capacity(flow.flecks.len() * 4);
     let mut uvs = Vec::with_capacity(flow.flecks.len() * 4);
     let mut indices = Vec::with_capacity(flow.flecks.len() * 6);
-    let surface = |p: Vec2| t.height_at(p.x, p.y) + t.water_at(p.x, p.y) + 0.015;
     for f in &flow.flecks {
-        let speed = f.vel.length();
-        let way = if speed > 1e-3 { f.vel / speed } else { Vec2::X };
+        let Some(s) = net.stretch(f.on) else { continue };
+        let speed = f.speed;
+        let way = s.way(f.along).normalize_or(Vec2::X);
+        let mix = |v: [f32; 2]| v[0] + (v[1] - v[0]) * f.along;
+        let (half, deep) = (mix(s.half), mix(s.flow));
+        let pos = streams::drawn_at(s.at(f.along) + way.perp() * f.lane * half);
+        // On the stream's own surface, where it's deep enough to have one.
+        let stands = *flow.stands.entry(f.on).or_insert_with(|| streams::surface(t, &s));
+        let stands = stands.map_or(0.0, |up| {
+            let row = (f.along * streams::ALONG as f32) as usize;
+            let row = row.min(streams::ALONG - 1);
+            up[row] + (up[row + 1] - up[row]) * (f.along * streams::ALONG as f32 - row as f32)
+        });
+        let over = stands * (1.0 - 0.5 * f.lane * f.lane) + 0.02;
+        let width = f.width.min(half * 0.7);
         // Drawn turned a little from the way it drifts, and stretched more the faster it goes.
         let along = Vec2::from_angle(f.turn).rotate(way);
         let side = Vec2::new(-along.y, along.x);
-        let len = f.width * f.stretch * (1.0 + 0.5 * speed.min(2.0));
+        let len = width * f.stretch * (1.0 + 0.5 * speed.min(2.0));
         let fade = smoothstep(0.0, 1.0, f.age) * (1.0 - smoothstep(f.life - 1.5, f.life, f.age));
-        let alpha = f.opacity * fade * (t.water_at(f.pos.x, f.pos.y) / 0.05).clamp(0.0, 1.0);
+        let alpha = f.opacity * fade * smoothstep(MIN_FLOW * 0.5, MIN_FLOW * 2.0, deep);
         let base = positions.len() as u32;
         let cell = 1.0 / FOAM_GRID as f32;
         let (u0, v0) = ((f.kind % FOAM_GRID) as f32 * cell, (f.kind / FOAM_GRID) as f32 * cell);
         for (u, v) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
-            let p = f.pos + along * len * u + side * f.width * v;
-            positions.push([p.x, surface(p), p.y]);
+            let p = pos + along * len * u + side * width * v;
+            positions.push([p.x, t.height_at(p.x, p.y) + over, p.y]);
             colors.push([1.0, 1.0, 1.0, alpha]);
             uvs.push([u0 + (u + 0.5) * cell, v0 + (v + 0.5) * cell]);
         }
