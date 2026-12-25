@@ -1228,3 +1228,73 @@ fn coarser_physics_ground_while_running_keeps_going_with_rebuilds_owed() {
         sim.step();
     }
 }
+
+/// Species and records only look on: a world looked at far more often goes the same way.
+#[test]
+fn telling_species_apart_changes_nothing_in_the_world() {
+    let params = SimParams { min_population: 24, max_population: 40, rain_fill_time: 2.0, ..quiet_params() };
+    let run = |looks: u64| {
+        let mut sim = Sim::new(params.clone());
+        for k in 0..900 {
+            sim.step();
+            if looks > 0 && k % (60 / looks) == 0 {
+                sim.sample_history();
+            }
+        }
+        let creatures: Vec<_> = sim
+            .creatures
+            .iter()
+            .map(|c| {
+                let t = sim.torso_of(c).unwrap().translation();
+                (c.id, c.energy.to_bits(), [t.x.to_bits(), t.y.to_bits(), t.z.to_bits()])
+            })
+            .collect();
+        (creatures, sim.rng.next_u64())
+    };
+    let (seldom, often) = (run(0), run(6));
+    assert!(seldom.0.len() >= 20, "a world full of creatures: {}", seldom.0.len());
+    assert_eq!(seldom, often);
+}
+
+/// The records against what each creature had reached at every step, the dead with the living; and
+/// they go with the world into its save.
+#[test]
+fn records_are_the_most_any_creature_has_reached() {
+    let mut sim = Sim::new(SimParams { min_population: 24, max_population: 40, rain_fill_time: 2.0, lifespan: 20.0, ..quiet_params() });
+    let at = sim.random_land_point(10.0);
+    let blessed = sim.rain_creature(Some(at));
+    sim.creature_mut(blessed).unwrap().heaven = Some(f64::MAX);
+    let mut most = [0.0f32; 5];
+    let mut alive = 0;
+    while sim.time < 60.0 {
+        sim.step();
+        alive = alive.max(sim.creatures.len());
+        for c in sim.creatures.iter().filter(|c| c.id != blessed) {
+            for (m, v) in most.iter_mut().zip([c.age, c.life.children as f32, c.life.distance, c.genome.brain.h as f32, c.mass]) {
+                *m = m.max(v);
+            }
+        }
+    }
+    sim.sample_history();
+    let r = sim.records;
+    assert_eq!(r.since, Some(0.0));
+    assert!(sim.stats.deaths_old > 0 && alive >= 20);
+    // (The last step of a life isn't seen from here.)
+    assert!((r.age.value - most[0]).abs() < 0.1, "{} against {}", r.age.value, most[0]);
+    assert!(r.age.value < 21.0 && sim.creature(blessed).unwrap().age > 50.0, "the blessed don't count");
+    assert_eq!([r.children.value, r.neurons.value, r.mass.value], [most[1], most[3], most[4]]);
+    assert!(r.distance.value >= most[2] && r.distance.value < most[2] + 20.0, "{} against {}", r.distance.value, most[2]);
+    assert!(r.mass.id != 0 && r.age.time <= sim.time);
+
+    let dir = std::env::temp_dir().join(format!("evolve-records-{}", std::process::id()));
+    let path = dir.join("records.evo");
+    save::save(&mut sim, &path).expect("save");
+    let mut loaded = save::load(&path).expect("load");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(loaded.records, r);
+    assert!(!loaded.species.is_empty());
+    // As a save from before there were records loads: they begin then.
+    loaded.records = Records::default();
+    loaded.sample_history();
+    assert_eq!(loaded.records.since, Some(loaded.time));
+}

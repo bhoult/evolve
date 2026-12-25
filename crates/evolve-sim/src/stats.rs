@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::genome::Genome;
 use crate::params::SimParams;
 use crate::rng::Rng;
+use crate::sim::Creature;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stats {
@@ -66,6 +67,54 @@ impl Stats {
             + self.deaths_drowned
             + self.deaths_thirst
             + self.deaths_other
+    }
+}
+
+/// The most any creature has reached, in the ways that make one stand out. Those under the blessing
+/// of heaven don't count: they can't die.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Records {
+    /// World time they've been kept since: 0, or when a save from before they were was loaded.
+    pub since: Option<f64>,
+    /// Seconds lived.
+    pub age: Best,
+    pub children: Best,
+    pub kills: Best,
+    /// Net distance travelled, m.
+    pub distance: Best,
+    pub neurons: Best,
+    /// kg.
+    pub mass: Best,
+}
+
+/// A record: how much, whose, and when it got there (world time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Best {
+    pub value: f32,
+    pub id: u64,
+    pub time: f64,
+}
+
+impl Records {
+    /// Takes in how far a creature has got by `now`.
+    pub fn note(&mut self, c: &Creature, now: f64) {
+        self.since.get_or_insert(now);
+        if c.heaven.is_some() {
+            return;
+        }
+        for (best, value) in [
+            (&mut self.age, c.age),
+            (&mut self.children, c.life.children as f32),
+            (&mut self.kills, c.life.kills as f32),
+            (&mut self.distance, c.life.distance),
+            (&mut self.neurons, c.genome.brain.h as f32),
+            (&mut self.mass, c.mass),
+        ] {
+            if value > best.value {
+                *best = Best { value, id: c.id, time: now };
+            }
+        }
     }
 }
 
