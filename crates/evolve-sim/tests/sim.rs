@@ -3,6 +3,7 @@ use evolve_sim::genome::Genome;
 use evolve_sim::math::Vec3;
 use evolve_sim::rng::Rng;
 use evolve_sim::sim::DeathCause;
+use evolve_sim::stats::Records;
 use evolve_sim::{Sim, SimParams, save};
 
 fn quiet_params() -> SimParams {
