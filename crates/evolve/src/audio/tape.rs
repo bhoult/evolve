@@ -83,9 +83,16 @@ impl Soundtrack {
     pub const RATE: u32 = 48_000;
     /// How much stays within reach of `seek`, seconds: pictures arrive a little after the sound.
     const REACH: usize = 4;
+    /// How long after it happened a thing is told of at the very latest.
+    const LATE: Duration = Duration::from_millis(100);
 
     /// Waits a moment for something new and makes the sound up to it. False once the app has no
     /// more to tell.
+    ///
+    /// Without anything new (its world is still loading, or it has said its last) the sound goes
+    /// on by the clock, which no picture is ahead of. ffmpeg takes pictures only as far as it has
+    /// sound for them: if the sound stopped short of the last one, ffmpeg would wait for sound,
+    /// the pictures for ffmpeg, and the sound to be told where the pictures end, for ever.
     pub fn listen(&mut self) -> bool {
         let note = match self.next.take() {
             Some(n) => Ok(n),
@@ -93,8 +100,10 @@ impl Soundtrack {
         };
         match note {
             Ok((at, heard)) => self.hear(frame(at.saturating_duration_since(self.began)), heard),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(e) => {
+                self.render(frame(self.began.elapsed().saturating_sub(Self::LATE)));
+                return e == RecvTimeoutError::Timeout;
+            }
         }
         true
     }
@@ -174,4 +183,30 @@ pub fn still_air_note(tape: &Tape, at: Instant) {
 pub fn explosion_note(tape: &Tape, at: Instant) {
     let e = SoundEvent { sfx: super::Sfx::Explosion, gain: 1.0, pan: 0.0, dist: 0.0, under: false, pitch: 1.0, voice: [0.0; 4], size: 1.0, wait: 0.0 };
     tape.note(at, Heard::Sound(e));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sound_goes_on_while_the_app_has_nothing_to_say() {
+        let mut tape = Tape::default();
+        // The recording began two seconds ago, and the world is still loading.
+        let mut sound = tape.start(Instant::now() - Duration::from_secs(2));
+        assert!(sound.listen());
+        let made = sound.take(None).len() as f32 / 96_000.0;
+        assert!((1.8..2.5).contains(&made), "{made} s of sound");
+        // Then there is something to hear, from here on (and there's sound past the last of it).
+        still_air_note(&tape, Instant::now());
+        explosion_note(&tape, Instant::now());
+        while sound.next.is_some() || sound.take(None).iter().all(|x| x.abs() < 0.05) {
+            assert!(sound.listen() && sound.began.elapsed() < Duration::from_secs(8), "the bang never came");
+        }
+        tape.stop();
+        while sound.listen() {}
+        let made = sound.made;
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!sound.listen() && sound.made > made + 4800, "the last pictures would wait for ever");
+    }
 }
