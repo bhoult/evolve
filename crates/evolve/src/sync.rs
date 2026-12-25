@@ -50,6 +50,10 @@ pub struct MeatOf(pub u64);
 #[derive(Component)]
 pub struct ObstacleOf(pub u64);
 
+/// A part of a dead creature's body, lying there till it has sunk away (for its shade, see shade.rs).
+#[derive(Component)]
+pub struct Lying(pub PartShape);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ColorMode {
     #[default]
@@ -611,6 +615,9 @@ fn sync_creatures(
         if let Some(ent) = mirror.creatures.remove(&id) {
             for &e in &ent.tagged {
                 commands.entity(e).remove::<PartOf>();
+            }
+            for (&e, &shape) in ent.parts.iter().zip(&ent.shapes) {
+                commands.entity(e).insert(Lying(shape));
             }
             let rest: Vec<Pose> =
                 ent.parts.iter().map(|&e| transforms.get(e).map_or((Vec3::ZERO, Quat::IDENTITY), |t| (t.translation, t.rotation))).collect();

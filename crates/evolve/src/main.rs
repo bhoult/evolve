@@ -6,6 +6,7 @@ mod audio;
 mod brain3d;
 mod camera;
 mod corpse;
+mod cut;
 mod director;
 mod env;
 mod flow;
@@ -26,6 +27,7 @@ mod recording;
 mod reports;
 mod scene;
 mod settings;
+mod shade;
 mod skin;
 mod sky;
 mod splash;
@@ -329,6 +331,8 @@ fn main() -> AppExit {
             observatory::ObservatoryPlugin,
             flow::FlowPlugin,
             grass::GrassPlugin,
+            shade::ShadePlugin,
+            cut::CutPlugin,
             settings::SettingsPlugin,
             skin::SkinPlugin,
         ))
