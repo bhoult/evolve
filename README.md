@@ -73,7 +73,7 @@ cargo run --release -p evolve-sim --bin evolve-headless -- --minutes 120 --repor
 | Left click | use the tool. With Select, click a creature to inspect it, or hold and drag to carry it, or a boulder (scroll lifts it). What a click would take is ringed and named under the cursor; within about 9 pixels of a creature (on a screen 900 high) is close enough |
 | Space twice, Space, `.` | pause (one press only asks: Space is easy to hit by mistake), run again, single step |
 | + / - | speed (¼× up to Max) |
-| F5 / F9 | quick save / quick load (it asks first, and says how old the save is; F9 again says yes) |
+| F5 / F9 | quick save / quick load (it asks first, and says how old the save is; F9 again says yes, once the question has been in view for a second and a half) |
 | F12 | save a picture of the window |
 | R or F10 | start / stop recording a video (also the Record button, in the toolbar and in the director's bar) |
 | H | help: a guide to the controls and to every dynamic of the world |
@@ -139,8 +139,8 @@ places, laid out for the new size.
 - *Balance:* every sound has a target loudness, measured by a test with the broadcast loudness
   standard (ITU BS.1770, LUFS) and kept within 1.5 dB. Explosions are loudest (−10), then
   close thunder (−12), kills and bites (about −16), hard landings (−19), splashes (−20), and a gale (−22).
-  Heavy rain sits under them at −27 and streams at −26, and a fair day's breeze under everything.
-  When too much sounds at once the quietest gives way, and a limiter keeps the sum from clipping.
+  Streams sit under them at −26 and heavy rain at −27. When too much sounds at once the quietest
+  gives way, and a limiter keeps the sum from clipping.
 - *Device:* plays through PipeWire or PulseAudio when available, so it follows the desktop's
   choice of speakers, and reconnects by itself if the device reports an error, or stops asking for
   sound for 4 seconds after it had started. A device that opens and never plays is given up after
