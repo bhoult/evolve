@@ -7,7 +7,7 @@
 //! reference these kernels must match.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
@@ -391,11 +391,25 @@ pub struct GpuBrains {
     pub budget_bytes: u64,
 }
 
+/// The link to the graphics driver: one for every world, opened by the first (the world on screen,
+/// before the background worlds' threads start and before the app opens its window's) and never
+/// closed. Each world used to open its own, and when several did at once the system's Vulkan
+/// loader could jump through a null pointer (`vkEnumerateInstanceExtensionProperties`), which
+/// ends the program without a word.
+fn driver() -> &'static wgpu::Instance {
+    static DRIVER: OnceLock<wgpu::Instance> = OnceLock::new();
+    DRIVER.get_or_init(|| wgpu::Instance::new(&wgpu::InstanceDescriptor::default()))
+}
+
+/// Held by the world that's asking the driver for a GPU: one at a time, as wgpu panics when two
+/// threads use the OpenGL part of the same link at once.
+static ASKING: Mutex<()> = Mutex::new(());
+
 impl GpuBrains {
     /// Opens the most powerful GPU. Returns an error string if there is none to use.
     pub fn new() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
+        let adapter = block_on(driver().request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
@@ -416,6 +430,7 @@ impl GpuBrains {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| format!("GPU device: {e}"))?;
+        drop(asking);
         device.on_uncaptured_error(Arc::new(|e| eprintln!("evolve: GPU error: {e}")));
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
