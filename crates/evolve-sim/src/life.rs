@@ -550,6 +550,8 @@ impl Sim {
             let n = self.terrain.tiles();
             self.terrain.worn_tiles.extend(tiles.drain(TILES_PER_SETTLE..).map(|(ti, tj)| ti * n + tj));
         }
+        // What stands on worn or healed ground must follow it too, piece by piece as it is rebuilt.
+        let sunk: Vec<(usize, usize)> = tiles.iter().copied().filter(|&(ti, tj)| worn.contains(&(ti * n + tj))).collect();
         let rebuilding = std::time::Instant::now();
         for (ti, tj) in tiles {
             let (_, shape) = self.terrain.tile_shape(ti, tj);
@@ -562,8 +564,13 @@ impl Sim {
         let rebuilt = ms(rebuilding);
         let (n, size) = ((self.terrain.res - 1) as f32, self.terrain.size);
         let at = |k: usize| (k as f32 / n - 0.5) * size;
-        let areas: Vec<(f32, f32, f32, f32)> =
-            patches.iter().map(|&(i0, i1, j0, j1)| (at(j0) - 1.0, at(j1) + 1.0, at(i0) - 1.0, at(i1) + 1.0)).collect();
+        let cells = self.terrain.tile_cells();
+        let areas: Vec<(f32, f32, f32, f32)> = patches
+            .iter()
+            .copied()
+            .chain(sunk.iter().map(|&(ti, tj)| (ti * cells, (ti + 1) * cells, tj * cells, (tj + 1) * cells)))
+            .map(|(i0, i1, j0, j1)| (at(j0) - 1.0, at(j1) + 1.0, at(i0) - 1.0, at(i1) + 1.0))
+            .collect();
         // The changed areas on a map of 2 m squares, so checking a spot costs the same however
         // many patches there are (with hundreds of creatures digging, testing every plant and
         // body part against every patch was most of the work).
@@ -591,8 +598,8 @@ impl Sim {
                 f.pos.y = self.terrain.height_at(f.pos.x, f.pos.z);
             }
         }
-        for &area in &areas {
-            self.reseat_trees(Some(area));
+        if !areas.is_empty() {
+            self.reseat_trees(Some(&areas));
         }
         // Loose stones resting on changed ground wake, to fall or roll (what the ground rose over
         // is set back on top by `unbury`, right after).

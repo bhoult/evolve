@@ -739,6 +739,8 @@ impl Sim {
         self.init_brains();
         // (Also gives worlds loaded from a save their threads.)
         self.resize_shards();
+        // Trees left behind by ground that wore away under them, in saves from before they followed it.
+        self.reseat_trees(None);
         // A world saved before trees grows its forest now, rather than over hours from seedlings.
         if !self.forest_planted {
             self.plant_forest();
@@ -1113,6 +1115,8 @@ impl Sim {
             Self::place_ground(&tiles, self.params.ground_friction, shard);
             Self::build_walls(&self.terrain, shard);
         }
+        // (A save from before trees is loaded into a new world, whose forest grew on other ground.)
+        self.reseat_trees(None);
     }
 
     pub(crate) fn translate_creature(&mut self, ci: usize, delta: Vec3) {

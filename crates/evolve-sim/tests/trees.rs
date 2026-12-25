@@ -355,3 +355,38 @@ fn striking_a_tree_shakes_its_fruit_down() {
     sim.knock_with(&[blow(4.5)]);
     assert_eq!(hanging(&sim), after, "not again straight away");
 }
+
+/// How far the trees are from the ground under them at most, m.
+fn off_the_ground(sim: &Sim) -> f32 {
+    sim.trees.iter().map(|t| (t.pos.y - sim.terrain.height_at(t.pos.x, t.pos.z)).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn trees_stand_on_ground_put_in_under_them() {
+    let mut sim = Sim::new(SimParams { tree_max_count: 80, ..bare_params() });
+    assert!(sim.trees.len() > 10 && off_the_ground(&sim) < 0.02);
+    // As when a save from before trees is loaded into a new world: other ground, the same trees.
+    let mut other = sim.terrain.clone();
+    for h in other.heights.iter_mut() {
+        *h += 3.0;
+    }
+    sim.install_terrain(other);
+    assert!(off_the_ground(&sim) < 0.02, "{}", off_the_ground(&sim));
+}
+
+#[test]
+fn trees_follow_the_ground_as_it_wears_in_a_world_of_many_pieces() {
+    let params = SimParams { world_size: 400.0, terrain_resolution: 801, tree_max_count: 80, erosion_rate: 0.0, ..bare_params() };
+    let mut sim = Sim::new(params);
+    let n = sim.terrain.tiles();
+    assert!(n > 1 && sim.trees.len() > 10);
+    // Half a meter worn away everywhere, told of as water and healing tell of it: by pieces alone.
+    for h in sim.terrain.heights.iter_mut() {
+        *h -= 0.5;
+    }
+    sim.terrain.ground = sim.terrain.heights.clone();
+    sim.terrain.worn_tiles = (0..n * n).collect();
+    run(&mut sim, 1.0 + 0.6 * (n * n).div_ceil(32) as f32);
+    assert!(sim.terrain.worn_tiles.is_empty());
+    assert!(off_the_ground(&sim) < 0.02, "{}", off_the_ground(&sim));
+}

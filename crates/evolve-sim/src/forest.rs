@@ -279,9 +279,11 @@ impl Sim {
     }
 
     /// Puts trees and fallen fruit back on the ground after it changed (everywhere, or within
-    /// `area` = (x0, x1, z0, z1)).
-    pub(crate) fn reseat_trees(&mut self, area: Option<(f32, f32, f32, f32)>) {
-        let inside = |pos: Vec3| area.is_none_or(|(x0, x1, z0, z1)| pos.x >= x0 && pos.x <= x1 && pos.z >= z0 && pos.z <= z1);
+    /// any of `areas`, each (x0, x1, z0, z1)).
+    pub(crate) fn reseat_trees(&mut self, areas: Option<&[(f32, f32, f32, f32)]>) {
+        let inside = |pos: Vec3| {
+            areas.is_none_or(|a| a.iter().any(|&(x0, x1, z0, z1)| pos.x >= x0 && pos.x <= x1 && pos.z >= z0 && pos.z <= z1))
+        };
         let terrain = &self.terrain;
         self.trees.retain(|t| terrain.contains(t.pos.x, t.pos.z, 0.5));
         for t in self.trees.iter_mut().filter(|t| inside(t.pos)) {
