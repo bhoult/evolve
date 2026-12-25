@@ -2531,6 +2531,7 @@ dependencies = [
  "bevy_egui",
  "bytemuck",
  "cpal",
+ "ctrlc",
  "egui_plot",
  "evolve-sim",
  "half",

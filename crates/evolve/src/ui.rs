@@ -19,13 +19,13 @@ use evolve_sim::snapshot::{CreatureDetail, Snapshot};
 use evolve_sim::stats::Sample;
 use evolve_sim::wiring::SketchLimits;
 use evolve_sim::zoo::ZooMeta;
+use evolve_sim::save::{RESCUED, is_rescued};
 use evolve_sim::{Command, Control, SimParams, ZooTarget, save};
 
 use crate::audio::SoundSettings;
 use crate::camera::OrbitCam;
 use crate::director::Director;
 use crate::env::{GraphicsSettings, ShadowQuality};
-use crate::guard::{RESCUED, is_rescued};
 use crate::news::{News, size_text, world_name};
 use crate::settings::{AppSettings, LowPriority};
 use crate::preview::{PREVIEW_SIZE, Sketch, ZooPreview, sketch};
@@ -449,14 +449,12 @@ fn ask_before_quitting(
     let real = time.elapsed_secs_f64();
     if asked.read().any(|a| window.contains(a.window)) {
         let loading = link.0.busy().is_some_and(|(what, _)| what.starts_with("Loading"));
-        let nothing_lost = args.no_ui || loading || !link.0.alive() || st.news.unsaved_for(real) < LOSE_AT_MOST;
+        let nothing_lost = args.no_ui || loading || !link.0.alive() || link.0.stand_in() || st.news.unsaved_for(real) < LOSE_AT_MOST;
         st.quitting = Some(if nothing_lost || st.quitting.is_some() { Quitting::Now } else { Quitting::Asked });
     }
     match st.quitting {
         // (The simulation finishes writing a save before it stops.)
-        Some(Quitting::Now) => {
-            exit.write(AppExit::Success);
-        }
+        Some(Quitting::Now) => crate::guard::leave(&mut exit),
         Some(Quitting::WhenSaved) if !st.news.is_saving(real) => {
             // Written, or it failed: then the world is still here, and the news says why.
             st.quitting = (st.news.unsaved_for(real) < LOSE_AT_MOST).then_some(Quitting::Now);
@@ -1923,7 +1921,7 @@ fn inspector(
     open
 }
 
-/// The world a crash saved, to be offered at the start: only while nothing has been saved since,
+/// The world saved when evolve last ended unexpectedly, to be offered at the start: only while nothing has been saved since,
 /// and not when it's the one on screen.
 fn to_offer<'a>(saves: &'a [(PathBuf, SystemTime, u64)], events: &[String]) -> Option<(&'a PathBuf, SystemTime)> {
     let (path, at, _) = saves.first().filter(|s| is_rescued(&s.0))?;
@@ -1992,11 +1990,11 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real:
                         ui.weak(format!("{}, {}", size_text(*size as f64 / 1e6), ago(age)));
                     });
                     if is_rescued(path) {
-                        theme::note(ui, "Saved by evolve itself when it crashed: load it to go on from there.");
+                        theme::note(ui, "Saved by evolve itself when it ended unexpectedly: load it to go on from there.");
                     }
                 }
                 if st.saves.iter().filter(|s| is_rescued(&s.0)).count() >= RESCUED {
-                    theme::note(ui, format!("There are {RESCUED} of those: another crash saves nothing until one is deleted from the folder above."));
+                    theme::note(ui, format!("evolve keeps the last {RESCUED} of those: load one and save it under a name of your own to keep it for good."));
                 }
             });
         });

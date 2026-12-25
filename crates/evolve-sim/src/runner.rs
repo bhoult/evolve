@@ -1,7 +1,9 @@
 //! Runs the simulation on its own thread. The UI sends `Control`s in and reads the latest
 //! `Snapshot` out, so a slow frame never stalls the world and a fast world never stalls the UI.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -27,8 +29,12 @@ pub enum Control {
     Speed(f32),
     StepOnce,
     Save(PathBuf),
+    /// The app is going down and nobody chose that: saves the world among the rescued ones in this
+    /// folder if there's anything to lose, and answers once that's done.
+    Rescue(PathBuf, Sender<()>),
     Load(PathBuf),
-    /// Load a world, then set these parameters on it (by name, as `--set` gives them).
+    /// Load a world, then set these parameters on it (by name, as `--set` gives them). For the
+    /// start: the world it replaces only keeps the place, and is never saved if the load fails.
     LoadWith(PathBuf, Vec<(String, String)>),
     NewWorld(Box<SimParams>),
     /// Put a living creature of this world in the zoo (pinned).
@@ -67,6 +73,8 @@ struct Shared {
     /// What the world is doing that holds it up (saving, loading), and since when, so the screen
     /// can say so rather than look frozen.
     busy: Mutex<Option<(String, Instant)>>,
+    /// See `Keeping::stand_in`.
+    stand_in: AtomicBool,
 }
 
 impl Shared {
@@ -85,15 +93,20 @@ pub struct Runner {
 
 impl Runner {
     pub fn start(sim: Sim) -> Self {
+        Self::start_with(sim, Zoo::default_dir())
+    }
+
+    fn start_with(sim: Sim, zoo: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             snapshot: Mutex::new(Arc::new(Snapshot::default())),
             busy: Mutex::new(None),
+            stand_in: AtomicBool::new(false),
         });
         let s2 = shared.clone();
         let thread = std::thread::Builder::new()
             .name("evolve-sim".into())
-            .spawn(move || run(sim, rx, s2, Zoo::shared(Zoo::default_dir())))
+            .spawn(move || run(sim, rx, s2, Zoo::shared(zoo)))
             .expect("spawn sim thread");
         Self {
             tx,
@@ -118,6 +131,11 @@ impl Runner {
     /// What holds the world up just now (saving, loading), and for how long so far.
     pub fn busy(&self) -> Option<(String, Duration)> {
         self.shared.busy.lock().ok()?.as_ref().map(|(w, t)| (w.clone(), t.elapsed()))
+    }
+
+    /// Whether the world on screen only keeps the place of one that didn't load.
+    pub fn stand_in(&self) -> bool {
+        self.shared.stand_in.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -198,43 +216,140 @@ const SLOW_PASS_MS: u64 = 120;
 /// price rises while memory is fuller than this, and falls more slowly as memory nears it).
 pub const MEMORY_TARGET: f32 = 0.9;
 
-/// Turns the world into bytes for a save (it waits for that) and leaves them to be written on
-/// other threads. A save still being written finishes first.
-fn start_save(sim: &mut Sim, shared: &Shared, saving: &mut Option<(save::Saving, Option<Reply>)>, path: &std::path::Path, reply: Option<Reply>) {
-    shared.busy(Some("Saving the world"));
-    if let Some(s) = saving.take() {
-        finish_save(sim, s);
-    }
-    match save::begin(sim, path) {
-        Ok(s) => *saving = Some((s, reply)),
-        Err(e) => {
-            sim.log(format!("Save failed: {e}"));
-            if let Some(r) = reply {
-                let _ = r.send(Err(e));
-            }
-        }
-    }
-    shared.busy(None);
+/// How much of a world may be lost with the app before it's worth rescuing: a save of a big one is
+/// gigabytes, and one just started or loaded is as easily had again.
+const WORTH_RESCUING: Duration = Duration::from_secs(60);
+
+/// What becomes of the world on the disk.
+struct Keeping {
+    /// A save being compressed and written on other threads, and who asked for it (over MCP).
+    saving: Option<(save::Saving, Option<Reply>)>,
+    /// When the world was started or loaded, or last let go by a save that worked: what came after
+    /// is only here.
+    since: Instant,
+    /// When somebody last changed it by hand.
+    changed: Option<Instant>,
+    /// The world only keeps the place of one that didn't load: saved, it would replace a real one.
+    stand_in: bool,
 }
 
-/// Waits for a save to be written, and says so in the log and to whoever asked for it.
-fn finish_save(sim: &mut Sim, (saving, reply): (save::Saving, Option<Reply>)) {
-    let (path, held, let_go) = (saving.path().display().to_string(), saving.held, saving.let_go);
-    let r = saving.wait().map(|bytes| {
-        format!(
-            "{path} ({:.1} MB; the world waited {:.1} s, writing took {:.1} s more)",
-            bytes as f64 / 1e6,
-            held.as_secs_f32(),
-            let_go.elapsed().as_secs_f32()
-        )
-    });
-    match &r {
-        Ok(m) => sim.log(format!("Saved {m}")),
-        Err(e) => sim.log(format!("Save failed: {e}")),
+impl Keeping {
+    fn new() -> Self {
+        Self { saving: None, since: Instant::now(), changed: None, stand_in: false }
     }
-    if let Some(reply) = reply {
-        let _ = reply.send(r.map(|m| format!("saved {m}")));
+
+    /// Another world has taken the place of the last.
+    fn begin(&mut self, shared: &Shared, stand_in: bool) {
+        (self.since, self.changed, self.stand_in) = (Instant::now(), None, stand_in);
+        shared.stand_in.store(stand_in, Ordering::Relaxed);
     }
+
+    /// Turns the world into bytes for a save (it waits for that) and leaves them to be written on
+    /// other threads. A save still being written finishes first.
+    fn save(&mut self, sim: &mut Sim, shared: &Shared, path: &Path, reply: Option<Reply>) {
+        shared.busy(Some("Saving the world"));
+        self.finish(sim);
+        let begun = if self.stand_in {
+            Err("this is no world of yours, only what's here while the one asked for didn't load".to_string())
+        } else if save::is_rescued(path) {
+            Err(format!("worlds evolve rescues itself go by the name {}, pick another", path.file_stem().unwrap_or_default().display()))
+        } else {
+            save::begin(sim, path)
+        };
+        match begun {
+            Ok(s) => self.saving = Some((s, reply)),
+            Err(e) => {
+                report(sim, format!("Save failed: {e}"));
+                if let Some(r) = reply {
+                    let _ = r.send(Err(e));
+                }
+            }
+        }
+        shared.busy(None);
+    }
+
+    /// Waits for a save under way to be written, and says so in the log and to whoever asked for
+    /// it. False if it failed.
+    fn finish(&mut self, sim: &mut Sim) -> bool {
+        let Some((saving, reply)) = self.saving.take() else {
+            return true;
+        };
+        let (held, let_go) = (saving.held, saving.let_go);
+        let r = saving.wait().map(|(path, bytes)| {
+            format!(
+                "{} ({:.1} MB; the world waited {:.1} s, writing took {:.1} s more)",
+                path.display(),
+                bytes as f64 / 1e6,
+                held.as_secs_f32(),
+                let_go.elapsed().as_secs_f32()
+            )
+        });
+        match &r {
+            Ok(m) => report(sim, format!("Saved {m}")),
+            Err(e) => report(sim, format!("Save failed: {e}")),
+        }
+        let saved = r.is_ok();
+        if saved {
+            self.since = let_go;
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(r.map(|m| format!("saved {m}")));
+        }
+        saved
+    }
+
+    /// Before another world takes this one's place: finishes a save under way, and keeps what was
+    /// said of it, which would go with the world. If it failed this world is nowhere else, so it
+    /// had better stay.
+    fn make_way(&mut self, sim: &mut Sim, events: &mut Vec<String>) -> Result<(), String> {
+        let saved = self.finish(sim);
+        events.append(&mut sim.events);
+        if saved { Ok(()) } else { Err("the world on screen couldn't be saved first, so it stays".into()) }
+    }
+
+    /// Why the world isn't worth rescuing, if it isn't.
+    fn nothing_to_lose(&self, now: Instant) -> Option<&'static str> {
+        if self.stand_in {
+            Some("the one asked for hadn't loaded")
+        } else if now.saturating_duration_since(self.since) < WORTH_RESCUING && self.changed.is_none_or(|c| c < self.since) {
+            Some("it was started, loaded or saved less than a minute ago")
+        } else {
+            None
+        }
+    }
+
+    /// Saves the world among the rescued ones in `dir`, unless there's nothing to lose, and waits
+    /// for it: the app is going down.
+    fn rescue(&mut self, sim: &mut Sim, shared: &Shared, dir: &Path) {
+        shared.busy(Some("Saving the world"));
+        self.finish(sim);
+        match self.nothing_to_lose(Instant::now()) {
+            Some(why) => tell(&format!("the world isn't saved before closing: {why}")),
+            None => {
+                tell("saving the world before closing (a big one takes a while)");
+                match save::begin_rescue(sim, dir) {
+                    Ok(s) => {
+                        self.saving = Some((s, None));
+                        self.finish(sim);
+                    }
+                    Err(e) => report(sim, format!("Save failed: {e}")),
+                }
+            }
+        }
+        shared.busy(None);
+    }
+}
+
+/// A line in the app's log. (Not `eprintln!`, which panics when the terminal it goes to is gone:
+/// the world must outlive that.)
+fn tell(text: &str) {
+    let _ = writeln!(std::io::stderr(), "evolve: {text}");
+}
+
+/// Says how a save went, on the screen and in the log.
+fn report(sim: &mut Sim, text: String) {
+    tell(&text);
+    sim.log(text);
 }
 
 /// Moves a brain price on by `error` (how far over its GPU target, negative when under) for
@@ -285,8 +400,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
     // world's best, and reading a new rain sample after.
     let mut zoo_offer: Option<JoinHandle<()>> = None;
     let mut rain_draw: Option<JoinHandle<(u64, Vec<(crate::genome::Genome, u32)>)>> = None;
-    // A save being compressed and written on other threads, and who asked for it (over MCP).
-    let mut saving: Option<(save::Saving, Option<Reply>)> = None;
+    let mut keeping = Keeping::new();
     // A world that hasn't started yet (not a loaded one) begins with zoo creatures.
     if sim.tick == 0 && sim.creatures.is_empty() {
         crate::zoo::seed_world(&zoo, &mut sim);
@@ -296,8 +410,8 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
     let mut reported_stopped: Vec<usize> = Vec::new();
     loop {
         let pass = Instant::now();
-        if saving.as_ref().is_some_and(|(s, _)| s.is_finished()) {
-            finish_save(&mut sim, saving.take().expect("just looked"));
+        if keeping.saving.as_ref().is_some_and(|(s, _)| s.is_finished()) {
+            keeping.finish(&mut sim);
         }
         // Background worlds must exist before commands that target them are handled.
         sync_workers(&mut workers, &sim, speed, paused, &board, &zoo);
@@ -315,13 +429,14 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                     if let Some(h) = zoo_offer.take() {
                         let _ = h.join();
                     }
-                    if let Some(s) = saving.take() {
-                        finish_save(&mut sim, s);
-                    }
+                    keeping.finish(&mut sim);
                     crate::record::flush();
                     return;
                 }
                 Ok(Control::Sim(c)) => {
+                    if !matches!(c, Command::Select(_)) {
+                        keeping.changed = Some(Instant::now());
+                    }
                     if let Command::SetParams(p) = &c {
                         for w in &workers {
                             w.send(WorkerCtl::Params(p.clone()));
@@ -340,16 +455,18 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                 }
                 Ok(Control::StepOnce) => step_once = true,
                 Ok(Control::BrainView(limits)) => brain_view = limits,
-                Ok(Control::Save(path)) => start_save(&mut sim, &shared, &mut saving, &path, None),
+                Ok(Control::Save(path)) => keeping.save(&mut sim, &shared, &path, None),
+                Ok(Control::Rescue(dir, done)) => {
+                    keeping.rescue(&mut sim, &shared, &dir);
+                    let _ = done.send(());
+                }
                 Ok(Control::Load(path)) => {
                     shared.busy(Some("Loading the world"));
-                    // A save still being written finishes first (it may be the one asked for).
-                    if let Some(s) = saving.take() {
-                        finish_save(&mut sim, s);
-                    }
-                    match save::load(&path) {
+                    // (A save still being written may be the one asked for.)
+                    match keeping.make_way(&mut sim, &mut events).and_then(|()| save::load(&path)) {
                         Ok(loaded) => {
                             sim = loaded;
+                            keeping.begin(&shared, false);
                             caches = Caches::new(&sim);
                             reset_islands = true;
                             sim.log(format!("Loaded {}", path.display()));
@@ -361,10 +478,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                 }
                 Ok(Control::LoadWith(path, sets)) => {
                     shared.busy(Some("Loading the world"));
-                    if let Some(s) = saving.take() {
-                        finish_save(&mut sim, s);
-                    }
-                    match save::load(&path) {
+                    match keeping.make_way(&mut sim, &mut events).and_then(|()| save::load(&path)) {
                         Ok(mut loaded) => {
                             // Settings given with it override the loaded world's own.
                             let mut p = loaded.params.clone();
@@ -375,12 +489,16 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                             }
                             loaded.set_params(p);
                             sim = loaded;
+                            keeping.begin(&shared, false);
                             caches = Caches::new(&sim);
                             reset_islands = true;
                             sim.log(format!("Loaded {}", path.display()));
                             sim.record_event(format!("loaded from {}", path.display()));
                         }
-                        Err(e) => sim.log(format!("Load failed: {e}")),
+                        Err(e) => {
+                            keeping.begin(&shared, true);
+                            report(&mut sim, format!("Load failed: {e}"));
+                        }
                     }
                     shared.busy(None);
                 }
@@ -410,6 +528,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                         Ok((meta, genome)) => {
                             let here = matches!(target, ZooTarget::This | ZooTarget::All);
                             if here {
+                                keeping.changed = Some(Instant::now());
                                 sim.drop_genome(&genome, meta.generation, pos.map(Vec3::from), count);
                             }
                             let worlds = sim.params.parallel_worlds as usize;
@@ -566,7 +685,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
                             let _ = reply.send(Ok("starting a new world with the current settings".into()));
                         }
                         // Answered once the file is written.
-                        Ask::Save(path) => start_save(&mut sim, &shared, &mut saving, &path, Some(reply)),
+                        Ask::Save(path) => keeping.save(&mut sim, &shared, &path, Some(reply)),
                         // The world on screen leads with how fast it runs against real time.
                         Ask::Summary if world == 0 => {
                             let rate = steps_per_sec / crate::sim::TICKS_PER_SECOND as f32;
@@ -597,12 +716,20 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             }
         }
         if let Some(p) = new_world {
-            sim = Sim::new(*p);
-            crate::zoo::seed_world(&zoo, &mut sim);
-            caches = Caches::new(&sim);
-            reset_islands = true;
-            sim.log("New world");
-            sim.record_event("new world");
+            shared.busy(Some("Starting a new world"));
+            match keeping.make_way(&mut sim, &mut events) {
+                Ok(()) => {
+                    sim = Sim::new(*p);
+                    keeping.begin(&shared, false);
+                    crate::zoo::seed_world(&zoo, &mut sim);
+                    caches = Caches::new(&sim);
+                    reset_islands = true;
+                    sim.log("New world");
+                    sim.record_event("new world");
+                }
+                Err(e) => sim.log(format!("New world failed: {e}")),
+            }
+            shared.busy(None);
         }
 
         // Background worlds: restart them for a new or loaded world, and match the param.
@@ -851,5 +978,99 @@ fn sync_workers(workers: &mut Vec<Worker>, sim: &Sim, speed: f32, paused: bool, 
     while workers.len() < want {
         let index = workers.len() + 1;
         workers.push(Worker::spawn(index, sim.params.clone(), speed, paused, board.clone(), zoo.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_world_is_rescued_once_there_is_something_to_lose() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut k = Keeping { since: at(100), ..Keeping::new() };
+        assert!(k.nothing_to_lose(at(130)).is_some());
+        assert!(k.nothing_to_lose(at(160)).is_none());
+        // Changed by hand, before it was last kept and after.
+        k.changed = Some(at(90));
+        assert!(k.nothing_to_lose(at(130)).is_some());
+        k.changed = Some(at(110));
+        assert!(k.nothing_to_lose(at(130)).is_none());
+        k.stand_in = true;
+        assert!(k.nothing_to_lose(at(9000)).is_some());
+    }
+
+    /// Everything that puts another world in this one's place, with a save under way that works
+    /// and one that fails; then the ways down.
+    #[test]
+    fn a_world_is_never_lost_to_a_save_that_failed() {
+        let dir = std::env::temp_dir().join(format!("evolve-keeping-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Written, but it can't be put in its place: there's a folder.
+        let (good, bad) = (dir.join("good.evo"), dir.join("bad.evo"));
+        std::fs::create_dir_all(&bad).unwrap();
+        let params = SimParams { world_size: 60.0, terrain_resolution: 33, min_population: 0, parallel_worlds: 0, ..SimParams::default() };
+        let runner = Runner::start_with(Sim::new(params.clone()), dir.join("zoo"));
+        // Waits for these events, one right after another; returns which world it is by then.
+        let said = |these: &[&str]| {
+            let start = Instant::now();
+            loop {
+                let s = runner.snapshot();
+                if s.events.windows(these.len()).any(|w| w.iter().zip(these).all(|(e, t)| e.starts_with(t))) {
+                    return s.world_epoch;
+                }
+                assert!(start.elapsed().as_secs() < 60, "{these:?} didn't come: {:?}", s.events);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let new_world = || Control::NewWorld(Box::new(params.clone()));
+        runner.send(Control::Save(good.clone()));
+        assert_eq!(said(&["Saved "]), 1);
+        runner.send(Control::Save(bad.clone()));
+        runner.send(Control::Load(good.clone()));
+        assert_eq!(said(&["Save failed", "Load failed: the world on screen couldn't be saved"]), 1);
+        runner.send(Control::Save(bad.clone()));
+        runner.send(new_world());
+        assert_eq!(said(&["Save failed", "New world failed: the world on screen couldn't be saved"]), 1);
+        // What came of the save is told even when its world is gone.
+        runner.send(Control::Save(good.clone()));
+        runner.send(new_world());
+        assert_eq!(said(&["Saved ", "New world"]), 2);
+        runner.send(Control::Save(good.clone()));
+        runner.send(Control::Load(good.clone()));
+        assert_eq!(said(&["Saved ", "Loaded "]), 3);
+
+        let rescue = || {
+            let (done, wait) = mpsc::channel();
+            runner.send(Control::Rescue(dir.clone(), done));
+            wait.recv().unwrap();
+        };
+        let rescued = dir.join("rescued.evo");
+        rescue();
+        assert!(!rescued.exists(), "just loaded");
+        runner.command(Command::ClearPlants);
+        rescue();
+        assert_eq!(save::load(&rescued).unwrap().params.world_size, 60.0);
+        rescue();
+        assert!(!dir.join("rescued-2.evo").exists(), "nothing since the last one");
+        runner.send(Control::Save(rescued.clone()));
+        said(&["Save failed: worlds evolve rescues"]);
+        // The world that was asked for at the start didn't load: this one is nobody's.
+        assert!(!runner.stand_in());
+        runner.send(Control::LoadWith(dir.join("none.evo"), Vec::new()));
+        said(&["Load failed: open"]);
+        assert!(runner.stand_in());
+        let before = std::fs::read(&good).unwrap();
+        runner.send(Control::Save(good.clone()));
+        said(&["Save failed: this is no world of yours"]);
+        assert!(std::fs::read(&good).unwrap() == before);
+        runner.command(Command::ClearPlants);
+        rescue();
+        assert!(!dir.join("rescued-2.evo").exists());
+        drop(runner);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -6,14 +6,20 @@
 //! though, and the graphics driver is allowed exactly a second for each, so every hidden second
 //! was a race; a busy graphics card can lose it in plain sight. So Bevy's own system for it is run
 //! inside a net here: a picture that comes too late costs its frame and nothing more.
+//!
+//! The simulation runs on a thread of its own, and is well when only the drawing isn't. So
+//! whichever way the app ends, the world is saved first, unless somebody chose to leave it.
 
 use std::any::Any;
 use std::cell::Cell;
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind, set_hook, take_hook};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use bevy::app::TerminalCtrlCHandlerPlugin;
 use bevy::ecs::schedule::ScheduleCleanupPolicy;
 use bevy::prelude::*;
 #[cfg(target_os = "linux")]
@@ -34,6 +40,9 @@ impl Plugin for GuardPlugin {
     /// Puts Bevy's system in the net. Last of all, when it's certain to be there and what the
     /// systems around it are made from is too.
     fn finish(&self, app: &mut App) {
+        // What was last to ask is first to be called: before the graphics driver puts itself away.
+        // Safe: only leaves a function to be called at the end.
+        unsafe { atexit(at_exit) };
         let Some(render) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
@@ -169,10 +178,7 @@ fn in_the_net(ask: impl FnOnce(), trouble: &mut Trouble) {
     let panic = result.err();
     let next = trouble.after(panic.as_ref().map(|p| said(&**p)), Instant::now(), UNSEEN.load(Ordering::Relaxed));
     match (next, panic) {
-        (Next::GiveUp, Some(p)) => {
-            CRASHED.store(true, Ordering::Relaxed);
-            resume_unwind(p);
-        }
+        (Next::GiveUp, Some(p)) => resume_unwind(p),
         (Next::GoOnLater, _) => std::thread::sleep(PAUSE),
         _ => {}
     }
@@ -190,66 +196,87 @@ thread_local! {
     /// Whether this thread is asking the window for a picture just now.
     static IN_THE_NET: Cell<bool> = const { Cell::new(false) };
 }
-/// Whether a panic is taking the app down.
-static CRASHED: AtomicBool = AtomicBool::new(false);
 
 /// What a panic said.
 fn said(p: &(dyn Any + Send)) -> &str {
     p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("")
 }
 
-/// Whether a panic on the thread of this name closes the app: Bevy's systems run on these. (The
-/// app's own threads end alone, and take the world with them only if it's the simulation's.)
-fn closes_the_app(thread: Option<&str>) -> bool {
-    thread.is_some_and(|n| n == "main" || n.starts_with("Compute Task Pool"))
-}
-
-/// Leaves what the net catches out of the log (all else is printed as before), and notes a panic
-/// that will close the app.
+/// Leaves what the net catches out of the log; all else is printed as before.
 fn watch_panics() {
     let before = take_hook();
     set_hook(Box::new(move |info| {
-        if IN_THE_NET.get() && said(info.payload()).starts_with(NO_PICTURE) {
-            return;
+        if !(IN_THE_NET.get() && said(info.payload()).starts_with(NO_PICTURE)) {
+            before(info);
         }
-        if closes_the_app(std::thread::current().name()) {
-            CRASHED.store(true, Ordering::Relaxed);
-        }
-        before(info);
     }));
 }
 
-/// The most worlds saved on the way down that are kept: a big one is several GB, and an app
-/// started again and again by the system would fill the disk with them.
-pub const RESCUED: usize = 3;
+/// The way to the simulation, for whoever has to save its world: some of the ways the app ends
+/// leave no other. None once the world has been seen to (saved, or left by choice), and in a run
+/// that only takes a picture, whose world is nobody's.
+static WORLD: Mutex<Option<Sender<Control>>> = Mutex::new(None);
 
-/// Whether a save is one of those, by its name.
-pub fn is_rescued(path: &Path) -> bool {
-    path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s == "rescued" || s.strip_prefix("rescued-").is_some_and(|k| k.parse::<usize>().is_ok()))
+fn world() -> MutexGuard<'static, Option<Sender<Control>>> {
+    WORLD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Where the world goes when the app crashes: a name of its own, never an existing save's. None
-/// once there are `RESCUED` of them.
-fn rescue_path(dir: &Path) -> Option<PathBuf> {
-    (1..=RESCUED)
-        .map(|k| dir.join(if k == 1 { "rescued".to_string() } else { format!("rescued-{k}") }).with_extension(save::EXTENSION))
-        .find(|p| !p.exists())
+/// From here on `runner`'s world is saved when the app ends, unless by `leave`.
+pub fn watch_over(runner: &Runner) {
+    *world() = Some(runner.sender());
+    // Logging out, shutting down, closing the terminal, Ctrl-C. Saved from here and at once: the
+    // desktop gives an app five seconds, and a hidden window's next frame may be one of them.
+    let heard = ctrlc::try_set_handler(|| {
+        TerminalCtrlCHandlerPlugin::gracefully_exit();
+        rescue();
+    });
+    if let Err(e) = heard {
+        eprintln!("evolve: when the system ends evolve, the world won't be saved ({e})");
+    }
 }
 
-/// Saves the world if a panic is closing the app: the simulation runs on a thread of its own, and
-/// is well when only the drawing isn't. Called just before the runner is dropped, which waits for
-/// the save to be written.
-pub fn save_if_crashed(runner: &Runner, dir: &Path) {
-    if !CRASHED.load(Ordering::Relaxed) && !std::thread::panicking() || !runner.alive() {
+/// Ends the app because somebody chose to: the world is saved or not, as they wanted.
+pub fn leave(exit: &mut MessageWriter<AppExit>) {
+    *world() = None;
+    exit.write(AppExit::Success);
+}
+
+/// The app is ending: has the world saved, if nobody has seen to it, and waits for that. The
+/// runner knows whether it's worth it, and says how it went. Whoever comes second (the desktop
+/// goes while it's being saved, say) waits as well: the app must not end before.
+pub fn rescue() {
+    let mut world = world();
+    let Some(to) = world.take() else {
         return;
+    };
+    // With the terminal gone, a line printed to it ends the thread that prints it: the
+    // simulation's, as like as not.
+    #[cfg(unix)]
+    if writeln!(std::io::stderr(), "evolve: ending, the world first").is_err()
+        && let Ok(nowhere) = std::fs::File::options().write(true).open("/dev/null")
+    {
+        // Safe: only changes where standard error goes.
+        unsafe { dup2(std::os::fd::AsRawFd::as_raw_fd(&nowhere), 2) };
     }
-    match rescue_path(dir) {
-        Some(p) => {
-            eprintln!("evolve: saving the world before closing, to {} (a big one takes a while)", p.display());
-            runner.send(Control::Save(p));
-        }
-        None => eprintln!("evolve: the world isn't saved: there are {RESCUED} rescued ones in {} already", dir.display()),
+    let (done, wait) = channel();
+    let asked = to.send(Control::Rescue(save::default_dir(), done)).is_ok();
+    // (No answer comes when its thread is gone.)
+    if !asked || wait.recv().is_err() {
+        let _ = writeln!(std::io::stderr(), "evolve: the world isn't saved: the simulation had stopped");
     }
+}
+
+/// Xlib ends the app then and there when it loses the desktop: nothing is dropped, only this is
+/// called. (On every other way out the world has been seen to by now.)
+extern "C" fn at_exit() {
+    rescue();
+}
+
+// From the C library, which the app is linked with anyway.
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> i32;
+    #[cfg(unix)]
+    fn dup2(from: i32, to: i32) -> i32;
 }
 
 #[cfg(test)]
@@ -332,41 +359,33 @@ mod tests {
     fn other_panics_go_through() {
         let r = catch_unwind(|| in_the_net(|| panic!("something else"), &mut Trouble::default()));
         assert_eq!(said(&*r.unwrap_err()), "something else");
-        assert!(closes_the_app(Some("main")) && closes_the_app(Some("Compute Task Pool (3)")));
-        assert!(!closes_the_app(Some("evolve-ground")) && !closes_the_app(None));
     }
 
-    #[test]
-    fn a_rescued_world_never_replaces_a_save() {
-        let dir = std::env::temp_dir().join(format!("evolve-guard-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for k in 0..RESCUED {
-            let p = rescue_path(&dir).unwrap();
-            assert!(!p.exists(), "number {k}: {}", p.display());
-            std::fs::write(&p, "a world").unwrap();
-        }
-        assert_eq!(rescue_path(&dir), None);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The whole way down: the link to the simulation is dropped after a crash, and the world is
-    /// there to load. Starts a simulation, which keeps its zoo in the data folder, so it wants one
-    /// of its own: XDG_DATA_HOME=$(mktemp -d).
+    /// The whole way down: the link to the simulation is dropped, as at any end of the app, and
+    /// the world is there to load unless somebody chose to leave. Starts a simulation, which keeps
+    /// its zoo in the data folder, so it wants one of its own: XDG_DATA_HOME=$(mktemp -d).
     #[test]
     #[ignore = "wants a data folder of its own"]
-    fn a_crash_saves_the_world() {
-        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).expect("XDG_DATA_HOME, somewhere empty");
+    fn an_end_nobody_chose_saves_the_world() {
+        let data = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).expect("XDG_DATA_HOME, somewhere empty");
         assert!(!data.join("evolve").exists(), "{} isn't empty", data.display());
         let dir = save::default_dir();
-        let start = || crate::SimLink(Runner::start(evolve_sim::Sim::new(evolve_sim::SimParams { parallel_worlds: 0, ..default() })));
-        drop(start());
-        assert!(!dir.exists(), "an ordinary end saves nothing");
+        let start = || {
+            let link = crate::SimLink(Runner::start(evolve_sim::Sim::new(evolve_sim::SimParams { parallel_worlds: 0, ..default() })));
+            *world() = Some(link.0.sender());
+            std::thread::sleep(Duration::from_millis(500));
+            // (Changed by hand, or a world this young isn't worth it.)
+            link.cmd(evolve_sim::Command::ClearPlants);
+            link
+        };
         let link = start();
-        std::thread::sleep(Duration::from_millis(500));
-        CRASHED.store(true, Ordering::Relaxed);
+        *world() = None;
         drop(link);
-        CRASHED.store(false, Ordering::Relaxed);
-        let world = save::load(&dir.join("rescued.evo")).expect("a world to load");
-        assert!(world.time > 0.0);
+        assert!(!dir.exists(), "somebody chose to leave");
+        // On the render thread, say, which has no name: the main one hears of it, and ends the app.
+        let link = start();
+        assert!(std::thread::spawn(|| panic!("the drawing is broken")).join().is_err());
+        drop(link);
+        assert!(save::load(&dir.join("rescued.evo")).expect("a world to load").time > 0.0);
     }
 }
