@@ -297,8 +297,9 @@ fn distance_gain(d: f32) -> f32 {
 
 /// Listens for running water at a few dozen spots around `around` (more of them close by): how
 /// much there is, weighted by how near `ear` it is, and which way it lies (x, z; as long as the
-/// amount if it's all on one side). Only a sample: streams are narrow, so average a few.
-fn running_water(t: &Terrain, sea: f32, around: Vec2, ear: Vec3, rng: &mut u32) -> (f32, Vec2) {
+/// amount if it's all on one side). Only a sample: streams are narrow, so average a few. Water that
+/// no stream `runs` by, a film on an even slope, isn't heard.
+fn running_water(t: &Terrain, runs: impl Fn(Vec2) -> bool, sea: f32, around: Vec2, ear: Vec3, rng: &mut u32) -> (f32, Vec2) {
     const SPOTS: usize = 60;
     /// How far around it listens, m.
     const REACH: f32 = 45.0;
@@ -315,7 +316,7 @@ fn running_water(t: &Terrain, sea: f32, around: Vec2, ear: Vec3, rng: &mut u32) 
         }
         let depth = t.water_at(p.x, p.y);
         let y = t.height_at(p.x, p.y) + depth;
-        if depth < 0.03 || y <= sea {
+        if depth < 0.03 || y <= sea || !runs(p) {
             continue;
         }
         // Still water (its surface level) makes no sound; the steeper it falls, the more.
@@ -551,7 +552,7 @@ fn feed_audio(
         st.stream_at = now + 0.1;
         // Around the ground in view, but no farther off than sound would carry.
         let away = Vec2::new(look.x - pos.x, look.z - pos.z).clamp_length_max(40.0);
-        let (much, side) = running_water(t, wl, Vec2::new(pos.x, pos.z) + away, pos, &mut st.rng);
+        let (much, side) = running_water(t, |p| streams.net.runs_by(p.x, p.y), wl, Vec2::new(pos.x, pos.z) + away, pos, &mut st.rng);
         st.stream.0 += (much - st.stream.0) * 0.08;
         st.stream.1 = st.stream.1 + (side - st.stream.1) * 0.08;
         // A couple of meters of brook close by is already most of what there is to hear.
@@ -732,7 +733,7 @@ mod tests {
         t.water = vec![0.0; n * n].into();
         let listen = |t: &Terrain| {
             let mut rng = 0x2545_F491;
-            let all: Vec<_> = (0..100).map(|_| running_water(t, 0.0, Vec2::ZERO, Vec3::new(0.0, 55.0, 0.0), &mut rng)).collect();
+            let all: Vec<_> = (0..100).map(|_| running_water(t, |_| true, 0.0, Vec2::ZERO, Vec3::new(0.0, 55.0, 0.0), &mut rng)).collect();
             (all.iter().map(|a| a.0).sum::<f32>() / 100.0, all.iter().map(|a| a.1).sum::<Vec2>() / 100.0)
         };
         assert_eq!(listen(&t).0, 0.0, "dry land is silent");
