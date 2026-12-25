@@ -6,7 +6,7 @@
 // buffer, interpolated smoothly per pixel. The surface of deep water is a second mesh whose UV is
 // (depth, -1). Drawn deferred (for ray-traced lighting, raytracing.rs) it only writes what the
 // ground is; the lighting is worked out later.
-#import evolve::ground::{meadow, rock_cover, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, TUSSOCKS}
+#import evolve::ground::{band, meadow, rock_cover, rock_edge, ROCK_EDGE, mown, sand_cover, tussock, tussock_shade, nearest_point, speck, cell_rand, gnoise_slope, dips, open_sky, wet_shade, wet_rough, standing, sky_left, sun_left, under_trees, TUSSOCKS}
 #import bevy_pbr::pbr_fragment::pbr_input_from_standard_material
 #ifdef PREPASS_PIPELINE
 #import bevy_pbr::{
@@ -157,11 +157,6 @@ fn caustics(p: vec2<f32>, t: f32) -> f32 {
     return pow(smoothstep(0.2, 0.75, min(a, b)), 3.0);
 }
 
-/// 1 while noise of frequency `f` (per meter) is well resolved, fading to 0 before it aliases.
-fn band(px: f32, f: f32) -> f32 {
-    return 1.0 - smoothstep(0.25 / f, 0.6 / f, px);
-}
-
 /// Triplanar noise: projected along whichever axes the ground faces, so cliffs don't smear it.
 fn ground_noise(p: vec3<f32>, w: vec3<f32>, f: f32) -> f32 {
     var v = 0.0;
@@ -247,15 +242,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let seabed = lin(vec3<f32>(0.66, 0.62, 0.48));
     let seabed_deep = lin(vec3<f32>(0.30, 0.34, 0.30));
     // Land: grass by fertility in patches and tussocks, rock on steep slopes and high ground.
-    let rockiness = rock_cover(slope, above / th, big, n1, n2);
+    let edge = rock_edge(p.xz);
+    // From afar turf and rock run into each other: sharp, the patches lay on the hills like stickers.
+    let afar = 1.0 - band(px, 1.5);
+    let rockiness = rock_cover(slope, above / th, big, edge, n1, n2, mix(ROCK_EDGE, 0.13, afar));
     let sandy = sand_cover(above, slope, big, n1, n2);
     // Close up there's much to work out, and only where grass shows.
     let turf = rockiness < 1.0 && sandy < 1.0;
-    var grass = meadow(p.xz, fert, big, n1);
+    let stood = standing(p.xz, px);
+    var grass = under_trees(meadow(p.xz, fert, big, n1), stood, n1, n2);
     // The sky's light in the gaps between tussocks, underfoot only: from farther off a slope with no
     // sun on it, lit by the sky alone, looked like clipped hedge.
     var gaps = 1.0;
     grass *= 0.82 + 0.28 * n2 + 0.24 * (n3 - 0.5);
+    // Swells of taller and shorter growth, which still show from high up, where hills were smooth.
+    grass *= 0.87 + 0.26 * edge;
     let tufts = band(px, TUSSOCKS * 1.4);
     if (tufts > 0.0 && turf) {
         let tuft = tussock(p.xz, n1, n2);
@@ -281,6 +282,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let blades = vnoise(p.xz * vec2<f32>(48.0, 31.0)) * 0.6 + vnoise(p.xz * vec2<f32>(23.0, 61.0)) * 0.4;
         grass *= 1.0 + (blades - 0.5) * 0.6 * closeup;
     }
+    // Underfoot, the short blades between the tall ones (grass.wgsl).
+    let near_turf = band(px, 55.0);
+    if (near_turf > 0.0 && turf) {
+        grass *= mix(1.0, 0.45 + 1.1 * mown(p.xz * 27.0 + vec2<f32>(n2, n1) * 1.5), near_turf);
+    }
     // How far the rock's ledges and the sand's ripples tilt the surface; added to the bumps below.
     var relief = vec3<f32>(0.0);
     var col = grass;
@@ -301,6 +307,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         var rock = mix(lin(vec3<f32>(0.37, 0.35, 0.33)), lin(vec3<f32>(0.63, 0.59, 0.52)), clamp(tone, 0.0, 1.0));
         // Some beds are rusty.
         rock = mix(rock, rock * vec3<f32>(1.22, 0.98, 0.74), step(0.7, shade.y) * 0.8 * crisp);
+        // Beds go in groups, paler and darker, with a broken ledge between: from across the island,
+        // where single beds are too fine to see, rock was a flat grey patch.
+        let group = s * 0.3 + (edge - 0.5) * 0.8;
+        let broad = band(px, 0.4);
+        let hue = cell_rand(vec2<i32>(i32(floor(group)), 29));
+        rock *= 1.0 + (hue.x - 0.5) * 0.6 * broad;
+        rock *= 1.0 - 0.45 * (1.0 - smoothstep(0.05, 0.3, fract(group))) * smoothstep(0.35, 0.6, edge + (n1 - 0.5) * 0.6) * broad;
         // The gap under a bed opens and closes along it.
         let open_here = smoothstep(0.3, 0.62, vnoise(vec2<f32>(along * 1.7, bed * 5.3)));
         let seam = (1.0 - smoothstep(0.0, 0.05 + 0.12 * open_here, f)) * (0.3 + 0.7 * open_here);
@@ -315,8 +328,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         rock = mix(rock, lin(vec3<f32>(0.47, 0.49, 0.33)), lichen * 0.45);
         // Bare earth and shade where the turf breaks off at the rock's edge.
         let rim = rockiness * (1.0 - rockiness) * 4.0;
+        rock = mix(rock, grass, 0.3 * afar);
         col = mix(grass, rock, rockiness);
-        col = mix(col, lin(vec3<f32>(0.27, 0.21, 0.14)), rim * 0.55 * mid);
+        col = mix(col, lin(vec3<f32>(0.27, 0.21, 0.14)), rim * 0.5 * band(px, 2.0));
         relief += bed_up * (smoothstep(0.6, 1.0, f) - (1.0 - smoothstep(0.0, 0.3, f))) * 0.45 * crisp * rockiness;
     }
     var rough = mix(0.95, 0.82, rockiness);
@@ -394,14 +408,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 #endif
     let on_land = smoothstep(0.0, 0.25, above);
-    let path = smoothstep(0.08, 0.7, worn + (n1 - 0.5) * 0.15) * on_land * (1.0 - 0.7 * rockiness);
+    let path = smoothstep(0.12, 0.8, worn + (n1 - 0.5) * 0.3 + (n2 - 0.5) * 0.2 * mid) * on_land * (1.0 - 0.7 * rockiness);
     if (path > 0.001) {
         let dirt = lin(vec3<f32>(0.45, 0.37, 0.27)) * (0.85 + 0.25 * n2 + 0.25 * (n3 - 0.5)) * crumbs(p.xz, px);
         col = mix(col, dirt, path * (1.0 - 0.5 * sandy));
         rough = mix(rough, 0.92, path);
         let mud = path * smoothstep(0.3, 0.75, max(soil_wet, env.weather.w));
-        let mud_col = lin(vec3<f32>(0.20, 0.14, 0.09)) * (0.85 + 0.3 * n2);
-        col = mix(col, mud_col, mud);
+        // (No darker than that: where the soil is soaked all over, a hillside with a few hundred
+        // trodden spots looked like a leopard.)
+        let mud_col = lin(vec3<f32>(0.31, 0.24, 0.155)) * (0.8 + 0.4 * n2);
+        col = mix(col, mud_col, mud * 0.85);
         // Slick, with puddles standing in its hollows.
         let puddle = smoothstep(0.55, 0.7, n1 + (n2 - 0.5) * 0.3);
         rough = mix(rough, mix(0.35, 0.08, puddle), mud);
@@ -474,10 +490,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.perceptual_roughness = rough;
     // Cloud shadows dim the direct light only. Darkening the base color dims the ambient diffuse
     // too, so that part is added back (Bevy's ambient diffuse term with the albedo lost).
-    let shade = cloud_shadow(p);
+    var shade = cloud_shadow(p) * mix(sun_left(stood), 1.0, cover);
+#ifndef PREPASS_PIPELINE
+    // So do the crowns' shadows, past where the real ones stop.
+    if (env.light.w > 0.5) {
+        shade *= 1.0 - stood.z * smoothstep(0.75 * env.light.w, env.light.w, distance(p, view.world_position));
+    }
+#endif
     pbr.material.base_color = vec4<f32>(col * shade, 1.0);
 
-    pbr.diffuse_occlusion *= mix(open_sky(slope, dip) * gaps, 1.0, max(cover, 1.0 - smoothstep(-0.2, 0.3, above)));
+    pbr.diffuse_occlusion *= mix(open_sky(slope, dip) * gaps * sky_left(stood), 1.0, max(cover, 1.0 - smoothstep(-0.2, 0.3, above)));
 
 #ifdef PREPASS_PIPELINE
     // Without the ambient put back under cloud shadows or the sky mirrored in wet ground.

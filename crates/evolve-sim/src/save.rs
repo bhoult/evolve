@@ -49,30 +49,25 @@ const LEVEL: i32 = 1;
 /// Saves the whole world and waits until it's written. Takes `&mut` because brain state is
 /// first pulled back from the GPU.
 pub fn save(sim: &mut Sim, path: &Path) -> Result<u64, String> {
-    begin(sim, path)?.wait()
+    begin(sim, path)?.wait().map(|(_, bytes)| bytes)
 }
 
 /// A save being compressed and written on other threads.
 pub struct Saving {
-    path: PathBuf,
     /// How long the world waited while it was turned into bytes.
     pub held: Duration,
     /// When the world was let go to run on while this is written.
     pub let_go: Instant,
-    thread: JoinHandle<Result<u64, String>>,
+    thread: JoinHandle<Result<(PathBuf, u64), String>>,
 }
 
 impl Saving {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn is_finished(&self) -> bool {
         self.thread.is_finished()
     }
 
-    /// Waits for the file to be written: its size in bytes.
-    pub fn wait(self) -> Result<u64, String> {
+    /// Waits for the file to be written: where it is, and its size in bytes.
+    pub fn wait(self) -> Result<(PathBuf, u64), String> {
         self.thread.join().unwrap_or_else(|_| Err("writing it panicked".into()))
     }
 }
@@ -80,20 +75,39 @@ impl Saving {
 /// Starts saving the whole world: turns it into bytes (the world waits for that, a second or so
 /// for a big one), then compresses and writes them on other threads.
 pub fn begin(sim: &mut Sim, path: &Path) -> Result<Saving, String> {
+    begin_to(sim, Goes::To(path.to_path_buf()))
+}
+
+/// The same on the way down, to go among the rescued worlds in `dir`.
+pub fn begin_rescue(sim: &mut Sim, dir: &Path) -> Result<Saving, String> {
+    begin_to(sim, Goes::AmongRescued(dir.to_path_buf()))
+}
+
+/// Where a save goes once it's written.
+enum Goes {
+    To(PathBuf),
+    /// Under one of the names in this folder that are kept for rescued worlds, and in a hurry: the
+    /// desktop gives an app five seconds to end when it closes itself.
+    AmongRescued(PathBuf),
+}
+
+fn begin_to(sim: &mut Sim, goes: Goes) -> Result<Saving, String> {
     let start = Instant::now();
     sim.sync_brains();
-    if let Some(dir) = path.parent() {
+    let dir = match &goes {
+        Goes::To(path) => path.parent(),
+        Goes::AmongRescued(dir) => Some(dir.as_path()),
+    };
+    if let Some(dir) = dir {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
     let sections = encode(sim)?;
     let held = start.elapsed();
-    let target = path.to_path_buf();
     let thread = std::thread::Builder::new()
         .name("evolve-save".into())
-        .spawn(move || write(&target, sections))
+        .spawn(move || write(&goes, sections))
         .map_err(|e| format!("start writing: {e}"))?;
     Ok(Saving {
-        path: path.to_path_buf(),
         held,
         let_go: Instant::now(),
         thread,
@@ -155,9 +169,10 @@ fn save_threads() -> &'static rayon::ThreadPool {
     })
 }
 
-/// A section's bytes compressed `block` bytes at a time.
-fn compress(raw: &[u8], block: usize) -> std::io::Result<Vec<Vec<u8>>> {
-    save_threads().install(|| raw.par_chunks(block).map(|b| zstd::bulk::compress(b, LEVEL)).collect())
+/// A section's bytes compressed `block` bytes at a time, on every core if it's `urgent`.
+fn compress(raw: &[u8], block: usize, urgent: bool) -> std::io::Result<Vec<Vec<u8>>> {
+    let all = || raw.par_chunks(block).map(|b| zstd::bulk::compress(b, LEVEL)).collect();
+    if urgent { all() } else { save_threads().install(all) }
 }
 
 /// Undoes `compress`: `len` bytes from blocks of `block` bytes each (the last one shorter).
@@ -179,18 +194,27 @@ fn decompress(len: usize, blocks: &[&[u8]], block: usize) -> Result<Vec<u8>, Str
 /// Writes the file: the magic; the block size, the counts of physics worlds and creature sections
 /// and the number of sections; then each section as its length, its number of blocks and each
 /// block's length and bytes (all little-endian). A section at a time, each one's bytes dropped
-/// once written, so a save never holds the whole world twice over besides the world itself.
-fn write(path: &Path, sections: Sections) -> Result<u64, String> {
-    // Written beside the target and renamed, so a crash never leaves a half-written save.
-    let tmp = path.with_extension("evo.tmp");
-    let result = (|| -> std::io::Result<()> {
+/// once written, so a save never holds the whole world twice over besides the world itself. Returns
+/// where it is, and its size.
+fn write(goes: &Goes, sections: Sections) -> Result<(PathBuf, u64), String> {
+    let (beside, urgent) = match goes {
+        Goes::To(path) => (path.clone(), false),
+        Goes::AmongRescued(dir) => (dir.join(RESCUED_NAME), true),
+    };
+    if let Some(dir) = beside.parent() {
+        clear_unfinished(dir);
+    }
+    // Written beside the target and renamed, so a crash never leaves a half-written save; each
+    // evolve to a file of its own, so two that save under one name don't write into each other's.
+    let tmp = beside.with_extension(format!("{}.{UNFINISHED}", std::process::id()));
+    let result = (|| -> std::io::Result<PathBuf> {
         let mut w = BufWriter::new(File::create(&tmp)?);
         w.write_all(MAGIC)?;
         for n in [BLOCK as u32, sections.shards, sections.creature_sections, sections.bytes.len() as u32] {
             w.write_all(&n.to_le_bytes())?;
         }
         for raw in sections.bytes {
-            let blocks = compress(&raw, BLOCK)?;
+            let blocks = compress(&raw, BLOCK, urgent)?;
             w.write_all(&(raw.len() as u64).to_le_bytes())?;
             drop(raw);
             w.write_all(&(blocks.len() as u32).to_le_bytes())?;
@@ -199,14 +223,86 @@ fn write(path: &Path, sections: Sections) -> Result<u64, String> {
                 w.write_all(b)?;
             }
         }
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()
+        let file = w.into_inner().map_err(|e| e.into_error())?;
+        match goes {
+            Goes::To(path) => {
+                file.sync_all()?;
+                std::fs::rename(&tmp, path)?;
+                Ok(path.clone())
+            }
+            // In its place first: from then on it's safe from evolve being killed, though from a
+            // power cut only once it's synced.
+            Goes::AmongRescued(dir) => {
+                let path = put_among_rescued(&tmp, dir)?;
+                file.sync_all()?;
+                Ok(path)
+            }
+        }
     })();
-    if let Err(e) = result {
+    let path = result.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write {}: {e}", tmp.display()));
+        format!("write {}: {e}", tmp.display())
+    })?;
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Ok((path, bytes))
+}
+
+/// How the file of a save being written ends, after the number of the process writing it.
+const UNFINISHED: &str = "evo.tmp";
+
+/// Clears away what evolves that are no more (killed, or the power went) left half written in
+/// `dir`: gigabytes, under names nobody looks for.
+fn clear_unfinished(dir: &Path) {
+    // (Only where it can be told who still runs.)
+    if !Path::new("/proc/self").exists() {
+        return;
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))?;
-    Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let stem = name.to_str().and_then(|n| n.strip_suffix(UNFINISHED)?.strip_suffix('.'));
+        let writer = stem.and_then(|s| s.rsplit_once('.')?.1.parse::<u32>().ok());
+        if writer.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// The most worlds saved on the way down that are kept: a big one is several GB, and an app
+/// started again and again by the system would fill the disk with them.
+pub const RESCUED: usize = 3;
+const RESCUED_NAME: &str = "rescued";
+
+/// The names kept for them. Nobody else can save under these (see the runner), so whatever has one
+/// may be replaced by a newer.
+fn rescued_names(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let name = |k| if k == 1 { RESCUED_NAME.to_string() } else { format!("{RESCUED_NAME}-{k}") };
+    (1..=RESCUED).map(move |k| dir.join(name(k)).with_extension(EXTENSION))
+}
+
+/// Whether a save is one of them, by its name.
+pub fn is_rescued(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| rescued_names(dir).any(|p| p == path))
+}
+
+/// Moves a finished save among the rescued worlds in `dir`: to a free name, or in place of the
+/// oldest of them once all are taken. Returns where it is.
+pub fn put_among_rescued(file: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    for path in rescued_names(dir) {
+        // Unlike renaming, linking fails when the name is taken, also by another evolve that goes
+        // down in the same moment. (Not every disk can link.)
+        match std::fs::hard_link(file, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(file);
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) if path.exists() => {}
+            Err(_) => return std::fs::rename(file, &path).map(|()| path),
+        }
+    }
+    let age = |p: &PathBuf| p.metadata().and_then(|m| m.modified()).ok();
+    let oldest = rescued_names(dir).min_by_key(age).expect("there are names");
+    std::fs::rename(file, &oldest).map(|()| oldest)
 }
 
 pub fn load(path: &Path) -> Result<Sim, String> {
@@ -421,16 +517,62 @@ mod tests {
         let mut raw: Vec<u8> = (0..2500).map(|_| rng.range(0.0, 256.0) as u8).collect();
         raw.extend(std::iter::repeat_n(7u8, 2000));
         for block in [1000, 4500, 10_000] {
-            let blocks = compress(&raw, block).unwrap();
+            let blocks = compress(&raw, block, false).unwrap();
             assert_eq!(blocks.len(), raw.len().div_ceil(block));
             let refs: Vec<&[u8]> = blocks.iter().map(|b| b.as_slice()).collect();
             assert_eq!(decompress(raw.len(), &refs, block).unwrap(), raw);
         }
-        assert!(compress(&[], 1000).unwrap().is_empty(), "an empty section has no blocks");
+        assert!(compress(&[], 1000, false).unwrap().is_empty(), "an empty section has no blocks");
         assert_eq!(decompress(0, &[], 1000).unwrap(), Vec::<u8>::new());
-        let blocks = compress(&raw, 1000).unwrap();
+        let blocks = compress(&raw, 1000, true).unwrap();
         let refs: Vec<&[u8]> = blocks.iter().map(|b| b.as_slice()).collect();
         assert!(decompress(raw.len(), &refs[1..], 1000).is_err(), "a block missing is an error");
         assert!(decompress(raw.len() - 1, &refs, 1000).is_err(), "and so is a wrong length");
+    }
+
+    /// An empty folder of this test's own.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("evolve-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_rescued_world_replaces_only_the_oldest_rescued_one() {
+        let dir = folder("rescued");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let old = |name: &str, secs| {
+            let f = File::options().write(true).open(dir.join(name)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs)).unwrap();
+        };
+        std::fs::write(dir.join("quicksave.evo"), "his own").unwrap();
+        old("quicksave.evo", 90_000);
+        let rescue = |text: &str| {
+            std::fs::write(dir.join("a.tmp"), text).unwrap();
+            let at = put_among_rescued(&dir.join("a.tmp"), &dir).unwrap();
+            assert!(!dir.join("a.tmp").exists() && is_rescued(&at));
+            at.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!([rescue("1"), rescue("2"), rescue("3")], ["rescued.evo", "rescued-2.evo", "rescued-3.evo"]);
+        (old("rescued.evo", 100), old("rescued-2.evo", 300), old("rescued-3.evo", 200));
+        assert_eq!(rescue("4"), "rescued-2.evo");
+        assert_eq!([read("rescued.evo"), read("rescued-2.evo"), read("rescued-3.evo"), read("quicksave.evo")], ["1", "4", "3", "his own"]);
+        assert!(!is_rescued(&dir.join("rescued-4.evo")) && !is_rescued(&dir.join("rescued by hand.evo")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_dead_evolve_left_half_written_goes() {
+        let dir = folder("unfinished");
+        // No process has a number this high.
+        let (dead, mine) = (dir.join("quicksave.4294967295.evo.tmp"), dir.join(format!("world.{}.evo.tmp", std::process::id())));
+        let others = [mine, dir.join("quicksave.evo"), dir.join("notes.7.txt"), dir.join("quicksave.evo.tmp")];
+        std::fs::write(&dead, "half").unwrap();
+        others.iter().for_each(|p| std::fs::write(p, "whole").unwrap());
+        clear_unfinished(&dir);
+        assert!(!dead.exists());
+        assert!(others.iter().all(|p| p.exists()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

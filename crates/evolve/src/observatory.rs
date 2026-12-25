@@ -38,6 +38,8 @@ struct Pending {
     reply: Option<Sender<Result<Vec<u8>, String>>>,
     /// The creature to look at.
     creature: Option<u64>,
+    /// How often it may be asked for yet.
+    tries: u32,
     /// Frames to wait: for the panels to go and the view to settle, then for the capture.
     wait: u32,
     /// How the view was before, to put back: focus, yaw, pitch, distance, following, panels hidden.
@@ -75,7 +77,7 @@ fn serve_shots(
             link.cmd(Command::Select(Some(id)));
             snap.0.selected.as_ref().map(|s| s.id)
         });
-        shots.pending = Some(Pending { reply: Some(shot.reply), creature: shot.creature, wait: SETTLE, restore, selected });
+        shots.pending = Some(Pending { reply: Some(shot.reply), creature: shot.creature, tries: 5, wait: SETTLE, restore, selected });
     }
     let Some(p) = shots.pending.as_mut() else {
         return;
@@ -92,12 +94,18 @@ fn serve_shots(
         return;
     }
     if let Some(reply) = p.reply.take() {
-        commands.spawn(Screenshot::primary_window()).observe(move |mut cap: On<ScreenshotCaptured>| {
+        p.tries -= 1;
+        commands.spawn(Screenshot::primary_window()).observe(move |mut cap: On<ScreenshotCaptured>, mut shots: ResMut<Shots>| {
             let image = &mut cap.event_mut().image;
             let (w, h) = (image.width(), image.height());
             let bgra = matches!(image.texture_descriptor.format, TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb);
-            let Some(data) = image.data.take() else {
-                let _ = reply.send(Err("the capture came back empty".into()));
+            let Some(data) = image.data.take().filter(|d| crate::recording::drawn(d)) else {
+                // The window had nothing to show just then: again, while the view is still held.
+                if let Some(p) = shots.pending.as_mut().filter(|p| p.tries > 0 && p.reply.is_none()) {
+                    (p.reply, p.wait) = (Some(reply.clone()), 0);
+                } else {
+                    let _ = reply.send(Err("the capture came back empty".into()));
+                }
                 return;
             };
             let _ = reply.send(Ok(half_size_png(w, h, &data, bgra)));

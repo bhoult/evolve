@@ -13,7 +13,7 @@ struct Env {
     moon: vec4<f32>,
     // rgb moonlight in display units, w night (how much the stars show).
     moon_color: vec4<f32>,
-    // xyz toward the light that casts shadows (sun or moon), w unused.
+    // xyz toward the light that casts shadows (sun or moon), w how far off they are drawn, m.
     light: vec4<f32>,
     zenith: vec4<f32>,
     // rgb horizon and fog color, w fog density (exponential squared).
@@ -44,6 +44,16 @@ struct Env {
     // per wave: direction xy, wavenumber, phase.
     waves: array<vec4<f32>, 8>,
     wave_amp: array<vec4<f32>, 2>,
+    // The shade of what stands on the ground (shade.rs; read it with `standing` in ground.wgsl).
+    // The near map: its low corner (x, z), texels to the meter, how much it counts.
+    shade_near: vec4<f32>,
+    // The far map: its low corner (x and z alike), texels along a side, texels to the meter, unused.
+    shade_far: vec4<f32>,
+    // How dark the ground gets at most: under crowns, beside low things, in the crowns' shadows;
+    // and how much of it under trees is leaf litter.
+    shade_deep: vec4<f32>,
+    // The near map, a byte a texel, then the far one, four (crowns, low things, shadows, unused).
+    shade: array<u32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<storage, read> env: Env;

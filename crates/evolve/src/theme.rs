@@ -32,6 +32,13 @@ const LINE: Color32 = Color32::from_rgb(49, 78, 81);
 const LIT: Color32 = Color32::from_rgb(98, 76, 32);
 const ON_LIT: Color32 = Color32::from_rgb(255, 235, 188);
 
+/// Behind a name pointed out in the world.
+pub const TAG: Color32 = glass(225);
+
+/// Behind a line of news and round it: it may lie over a window's text, so nothing shows through.
+pub const SLIP: Color32 = glass(255);
+pub const SLIP_EDGE: Color32 = LINE;
+
 const fn glass(alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied_const(17, 35, 39, alpha)
 }
@@ -45,7 +52,7 @@ pub fn install(mut contexts: EguiContexts, mut done: bevy::prelude::Local<bool>)
     Ok(())
 }
 
-fn apply(ctx: &egui::Context) {
+pub(crate) fn apply(ctx: &egui::Context) {
     // One look, whatever the desktop's.
     ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();

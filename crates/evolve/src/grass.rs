@@ -4,7 +4,7 @@
 //! (grass.wgsl) from a small window of the terrain around the camera, so nothing here touches
 //! single blades. Tiles farther away are drawn with fewer of the same blades.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Aabb;
@@ -26,16 +26,16 @@ pub struct GrassPlugin;
 
 /// How far from the camera grass grows, m, and how close it's at its thickest. As in grass.wgsl.
 const REACH: f32 = 36.0;
-const FULL: f32 = 8.0;
+const FULL: f32 = 5.0;
 /// Width of a tile, m.
 const TILE: f32 = 8.0;
 /// Tiles along a side of the grid: enough to cover the reach wherever the camera is in its tile.
 const TILES: i32 = 2 * (REACH / TILE) as i32 + 3;
 /// Blades to the square meter where they're thickest.
-const DENSITY: f32 = 130.0;
+const DENSITY: f32 = 260.0;
 /// The share of the blades in each of the meshes a tile can be drawn with, and how many joints
 /// each blade has between its root and its tip.
-const LEVELS: [(f32, usize); 5] = [(1.0, 2), (0.75, 1), (0.5, 1), (0.32, 1), (0.2, 0)];
+const LEVELS: [(f32, usize); 5] = [(1.0, 2), (0.6, 1), (0.35, 1), (0.2, 1), (0.12, 0)];
 /// Points along a side of the terrain window at most. A finer terrain is sampled every few points.
 const WINDOW: usize = 256;
 /// The window reaches this much past the grass, m, so it needn't move with every step.
@@ -77,8 +77,9 @@ struct Grass {
     /// One per entry of `LEVELS`.
     meshes: Vec<Handle<Mesh>>,
     buffer: Buffer,
-    /// What the buffer holds: the terrain, the spot it's centered on, and when it was filled.
-    from: Option<(Arc<Terrain>, Vec2, f64)>,
+    /// What the buffer holds: the terrain (only to know it by: kept, an old copy of a big one is
+    /// 100s of MB) and its points a side, the spot it's centered on, and when it was filled.
+    from: Option<(Weak<Terrain>, usize, Vec2, f64)>,
     window: Window,
 }
 
@@ -302,18 +303,16 @@ fn update_grass(
             tile.square = None;
             vis.set_if_neq(Visibility::Hidden);
         }
-        // Not kept while there's nothing to draw from it: an old terrain can be 100s of MB.
-        grass.from = None;
         return;
     }
     let now = time.elapsed_secs_f64();
-    let stale = grass.from.as_ref().is_none_or(|(from, at, when)| {
-        at.distance(flat) > MARGIN * 0.7 || !Arc::ptr_eq(from, t) && (now - when > REFRESH || from.res != t.res)
+    let stale = grass.from.as_ref().is_none_or(|(from, res, at, when)| {
+        at.distance(flat) > MARGIN * 0.7 || from.as_ptr() != Arc::as_ptr(t) && (now - when > REFRESH || *res != t.res)
     });
     if stale {
         grass.window = window(t, flat);
         queue.write_buffer(&grass.buffer, 0, &grass.window.bytes());
-        grass.from = Some((t.clone(), flat, now));
+        grass.from = Some((Arc::downgrade(t), t.res, flat, now));
     }
     let at = (flat / TILE).floor().as_ivec2();
     for (mut tile, mut transform, mut vis, mut mesh, mut aabb) in &mut tiles {

@@ -115,9 +115,12 @@ impl Default for GraphicsSettings {
     }
 }
 
-/// Seconds between gradual changes to the sun or moon (brightness, colour, direction; see
-/// `update_env`).
+/// Seconds between gradual changes to the sun's or moon's brightness and colour (see `update_env`).
 const LIGHT_EVERY: f64 = 3.0;
+
+/// How far the sun or moon goes before their shadows follow, rad: a few centimeters at the tip of a
+/// tall tree's.
+const SUN_STEP: f32 = 0.003;
 
 /// The size of the light for soft shadows (see `GraphicsSettings::soft_shadows`) in a clear sky
 /// and under full cloud.
@@ -134,6 +137,8 @@ pub struct Env {
     ready: bool,
     epoch: u64,
     pub sun_dir: Vec3,
+    /// Toward the light that casts shadows: the sun by day, the moon by night.
+    pub light_dir: Vec3,
     pub cloud: f32,
     pub rain: f32,
     pub storm: f32,
@@ -171,6 +176,7 @@ impl Default for Env {
             ready: false,
             epoch: u64::MAX,
             sun_dir: Vec3::from_array(weather::sun_direction(0.36)),
+            light_dir: Vec3::Y,
             cloud: 0.2,
             rain: 0.0,
             storm: 0.0,
@@ -205,7 +211,7 @@ impl Env {
     }
 }
 
-/// Mirrors `Env` in shaders/env.wgsl.
+/// Mirrors `Env` in shaders/env.wgsl, up to the shade at its end, which shade.rs writes.
 #[derive(ShaderType, Clone, Copy, Default)]
 pub struct EnvUniform {
     sun: Vec4,
@@ -234,6 +240,8 @@ pub struct EnvUniform {
 #[derive(Resource, Clone)]
 pub struct EnvGpu {
     pub buffer: Buffer,
+    /// Where in it the shade of what stands on the ground begins (shade.rs), bytes.
+    pub shade_at: u64,
 }
 
 impl Plugin for EnvPlugin {
@@ -247,6 +255,7 @@ impl Plugin for EnvPlugin {
         embedded_asset!(app, "shaders/water.wgsl");
         embedded_asset!(app, "shaders/terrain.wgsl");
         embedded_asset!(app, "shaders/tree.wgsl");
+        embedded_asset!(app, "shaders/cut.wgsl");
         embedded_asset!(app, "shaders/rain.wgsl");
         embedded_asset!(app, "shaders/skin.wgsl");
         app.init_resource::<Env>()
@@ -269,13 +278,14 @@ pub fn shader(name: &'static str) -> bevy::shader::ShaderRef {
 }
 
 fn create_env_buffer(mut commands: Commands, device: Res<RenderDevice>) {
+    let shade_at = EnvUniform::min_size().get();
     let buffer = device.create_buffer(&BufferDescriptor {
         label: Some("evolve env"),
-        size: EnvUniform::min_size().get(),
+        size: shade_at + crate::shade::SHADE_BYTES as u64,
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    commands.insert_resource(EnvGpu { buffer });
+    commands.insert_resource(EnvGpu { buffer, shade_at });
 }
 
 /// The light of the sky by direction: brighter and bluer from above than from below, and warm from
@@ -367,21 +377,12 @@ fn init_settings(mut commands: Commands, args: Res<Args>, existing: Option<Res<G
     commands.insert_resource(s);
 }
 
-/// A terrain's heights as the bytes of the shaders' heights buffer.
-pub fn heights_bytes(t: &Terrain) -> Vec<u8> {
-    if t.heights.is_empty() {
-        vec![0; 16]
-    } else {
-        t.heights.iter().flat_map(|h| h.to_le_bytes()).collect()
-    }
-}
-
 /// A storage buffer holding a terrain's heights, for the water and rain shaders. Rewritten in
 /// place while the terrain keeps its size.
 pub fn heights_buffer(device: &RenderDevice, t: &Terrain) -> Buffer {
     device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("evolve heights"),
-        contents: &heights_bytes(t),
+        contents: if t.heights.is_empty() { &[0; 16] } else { bytemuck::cast_slice(&t.heights) },
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
     })
 }
@@ -553,11 +554,12 @@ fn update_env(
     let moon_lux = 2_000.0 * moon_vis * (1.0 - 0.7 * env.cloud.powf(1.5));
     let use_sun = elev > -0.03;
     let (ldir, lcolor, lux) = if use_sun { (sun, tint, sun_lux) } else { (moon, moon_tint, moon_lux) };
+    env.light_dir = ldir;
     let (mut dl, mut tf, mut casc) = light.into_inner();
-    // Touch the light only when it really changes, and gradual changes at most every
-    // `LIGHT_EVERY` seconds: a changed light makes Bevy redo its shadow cascades' visibility for
-    // every caster, and with twenty thousand plants and bodies that's a hitch you can see (with
-    // drifting clouds it came every couple of seconds).
+    // Touch the light only when it really changes, and gradual changes of its brightness and colour
+    // at most every `LIGHT_EVERY` seconds: a changed light was once a hitch you could see, with
+    // twenty thousand plants and bodies casting shadows (under drifting clouds, every couple of
+    // seconds).
     let since = time.elapsed_secs_f64() - *last_light;
     let old = dl.color.to_linear();
     let color_moved = (Vec3::new(old.red, old.green, old.blue) - lcolor).abs().max_element();
@@ -568,7 +570,10 @@ fn update_env(
         dl.color = Color::linear_rgb(lcolor.x, lcolor.y, lcolor.z);
         *last_light = time.elapsed_secs_f64();
     }
-    if tf.forward().dot(-ldir) < 0.9999 && (since > LIGHT_EVERY || tf.forward().dot(-ldir) < 0.999) {
+    // Its direction goes in steps too small to see (a degree at a time, every shadow on the island
+    // jumped at once).
+    let off = tf.forward().cross(-ldir).length() + if tf.forward().dot(-ldir) < 0.0 { 1.0 } else { 0.0 };
+    if off > SUN_STEP {
         let up = if ldir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         *tf = Transform::default().looking_to(-ldir, up);
     }
@@ -592,6 +597,8 @@ fn update_env(
         env.shadow_key = key;
         *casc = cascades(cam.distance, settings.shadows);
     }
+
+    let shadows_reach = if shadows_on { casc.bounds.last().copied().unwrap_or(0.0) } else { 0.0 };
 
     // Sky colors, in display units. The sky stays lit a while after sunset.
     let sky_day = smoothstep(-0.2, 0.12, elev);
@@ -716,7 +723,7 @@ fn update_env(
         sun_color: sun_disp.extend(daylight),
         moon: moon.extend(moon_vis),
         moon_color: moon_disp.extend(night),
-        light: ldir.extend(0.0),
+        light: ldir.extend(shadows_reach),
         zenith: zenith.extend(0.0),
         horizon: horizon.extend(density),
         ambient: amb_disp.extend(flash),

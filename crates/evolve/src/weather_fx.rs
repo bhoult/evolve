@@ -114,7 +114,7 @@ pub struct CallLightning {
 struct Lightning {
     rng: Rng,
     /// Wall time of the strike and of each stroke after it.
-    start: f32,
+    start: f64,
     strokes: Vec<(f32, f32)>,
     material: Handle<StandardMaterial>,
     /// How much the strike lights up the sky (none for a smite with lightning flashes off).
@@ -248,7 +248,7 @@ fn lightning(
     bolt: Single<(&Mesh3d, &mut Visibility, &mut Transform), With<Bolt>>,
 ) {
     let (bolt_mesh_handle, mut vis, mut bolt_tf) = bolt.into_inner();
-    let now = time.elapsed_secs();
+    let now = time.elapsed_secs_f64();
     let dt = time.delta_secs().min(0.1);
     let rate = if settings.lightning {
         ((env.storm - 0.4) / 0.6).clamp(0.0, 1.0).powf(1.5) * 0.4
@@ -303,7 +303,7 @@ fn lightning(
         env.flash_dir = (top * 0.3 + bottom * 0.7 - cam_pos).normalize_or(Vec3::Y);
         strikes.write(LightningStrike { at: bottom });
     }
-    let age = now - s.start;
+    let age = (now - s.start) as f32;
     let mut flash = 0.0;
     for &(t0, a) in &s.strokes {
         if age >= t0 {
