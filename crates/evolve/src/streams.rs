@@ -493,8 +493,11 @@ impl Net {
     /// Whether a stream whose water could be heard, or seen to run, comes by a spot: the simulation
     /// has water running down every slope.
     pub fn runs_by(&self, x: f32, z: f32) -> bool {
+        if self.res < 2 {
+            return false;
+        }
         let g = (Vec2::new(x, z) + self.size * 0.5) / self.cell();
-        if self.res < 2 || g.min_element() < 0.0 || g.max_element() >= (self.res - 1) as f32 {
+        if g.min_element() < 0.0 || g.max_element() >= (self.res - 1) as f32 {
             return false;
         }
         let k = g.y as usize * self.res + g.x as usize;
