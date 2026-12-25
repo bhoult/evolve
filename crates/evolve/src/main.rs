@@ -9,6 +9,7 @@ mod env;
 mod flow;
 mod genome_view;
 mod grass;
+mod guard;
 mod help;
 mod load_view;
 mod miracles;
@@ -29,11 +30,13 @@ mod theme;
 mod tools;
 mod trees;
 mod ui;
+mod upload;
 mod water;
 mod weather_fx;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use bevy::diagnostic::{FrameCount, FrameTimeDiagnosticsPlugin};
@@ -55,9 +58,21 @@ impl SimLink {
     }
 }
 
+impl Drop for SimLink {
+    /// The runner, dropped next, finishes what it has been asked before it quits.
+    fn drop(&mut self) {
+        guard::save_if_crashed(&self.0, &evolve_sim::save::default_dir());
+    }
+}
+
 /// The latest world snapshot, refreshed at the start of every frame.
 #[derive(Resource, Default)]
 pub struct Snap(pub Arc<Snapshot>);
+
+/// Whether anybody can see the window (false on another workspace, covered or minimized), as told by
+/// `log_slow_frames`. What only the eye needs is left alone while nobody does.
+#[derive(Resource)]
+pub struct Shown(pub bool);
 
 /// The snapshot before the latest one, so moving things can be drawn between the two. Snapshots
 /// arrive at the simulation's pace, not the monitor's, so drawing them raw would stutter.
@@ -312,6 +327,7 @@ fn main() -> AppExit {
         .insert_resource(observatory::Shots::new(shot_rx))
         .init_resource::<Snap>()
         .init_resource::<Interp>()
+        .insert_resource(Shown(true))
         .insert_resource(args)
         .insert_resource(visuals)
         .add_plugins((
@@ -350,6 +366,7 @@ fn main() -> AppExit {
         app.add_plugins(raytracing::RaytracingPlugin);
     }
     let _ = raytracing;
+    app.add_plugins(guard::GuardPlugin);
     app.run()
 }
 
@@ -363,9 +380,12 @@ fn refresh_snapshot(link: Res<SimLink>, time: Res<Time>, mut snap: ResMut<Snap>,
     let gap = (now - interp.arrived).clamp(0.002, 0.25);
     interp.interval = interp.interval * 0.8 + gap * 0.2;
     interp.arrived = now;
-    let prev = std::mem::replace(&mut snap.0, latest);
+    let mut prev = std::mem::replace(&mut snap.0, latest);
     // A new or loaded world reuses ids, so never blend a creature from one world into another.
-    interp.prev = if prev.world_epoch == snap.0.world_epoch { prev } else { snap.0.clone() };
+    if prev.world_epoch != snap.0.world_epoch {
+        upload::let_go(std::mem::replace(&mut prev, snap.0.clone()));
+    }
+    upload::let_go(std::mem::replace(&mut interp.prev, prev));
     interp.prev_index = interp
         .prev
         .creatures
@@ -390,9 +410,9 @@ fn time_drawing(app: &mut App) {
             stage("sending meshes and textures").after(On::PrepareMeshes).before(On::ManageViews),
             // Bevy asks the window for its next picture among the views, and waits there for the
             // monitor (or for a desktop that's behind).
-            stage("waiting for the window").after(On::ManageViews).before(On::Queue),
+            stage(FOR_THE_WINDOW).after(On::ManageViews).before(On::Queue),
             stage("sorting what to draw").after(On::Prepare).before(On::Render),
-            stage("drawing").after(On::Render).before(On::Cleanup),
+            stage(DRAWING).after(On::Render).before(On::Cleanup),
         ),
     );
 }
@@ -402,16 +422,23 @@ static MAIN_LAP: Mutex<Option<Instant>> = Mutex::new(None);
 static DRAW_LAP: Mutex<Option<Instant>> = Mutex::new(None);
 /// Milliseconds each stage of the frame took, for `log_slow_frames`.
 static STAGES: Mutex<Vec<(&'static str, f32)>> = Mutex::new(Vec::new());
+/// The stages in which drawing waits for the window to take a picture.
+const FOR_THE_WINDOW: &str = "waiting for the window";
+const DRAWING: &str = "drawing";
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Ends a stage of the frame: notes how long it has been since the last one ended. One without a
 /// name only starts the clock.
 fn lap(last: &Mutex<Option<Instant>>, name: &'static str) {
     let now = Instant::now();
-    let before = last.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    let before = locked(last).replace(now);
     if let Some(before) = before
         && !name.is_empty()
     {
-        STAGES.lock().unwrap_or_else(|e| e.into_inner()).push((name, (now - before).as_secs_f32() * 1000.0));
+        locked(&STAGES).push((name, (now - before).as_secs_f32() * 1000.0));
     }
 }
 
@@ -423,27 +450,175 @@ fn costs_text(mut costs: Vec<(&'static str, f32)>, from: f32) -> String {
     if texts.is_empty() { "none".to_string() } else { texts.join(", ") }
 }
 
+/// What keeping the ground on screen current has taken (see scene.rs), since the last
+/// `Frames::text`.
+#[derive(Default)]
+pub struct Tally {
+    /// Copies of the ground compared with the last, and how long that took (on their own thread).
+    pub scans: usize,
+    pub scan_ms: f32,
+    /// Bytes of it sent to the GPU, the chunks that changed, and the chunk meshes built.
+    pub ground_bytes: usize,
+    pub chunks_changed: usize,
+    pub chunks_built: usize,
+}
+
+static TALLY: Mutex<Tally> = Mutex::new(Tally { scans: 0, scan_ms: 0.0, ground_bytes: 0, chunks_changed: 0, chunks_built: 0 });
+
+pub fn tally(add: impl FnOnce(&mut Tally)) {
+    add(&mut locked(&TALLY));
+}
+
+/// How long the frames of the last while took, by the millisecond.
+struct Frames {
+    /// Frames of 0, 1, 2... ms, the last of that and longer.
+    ms: Vec<u32>,
+    longest: f32,
+    since: f64,
+}
+
+impl Frames {
+    fn new(now: f64) -> Self {
+        Self { ms: vec![0; 1000], longest: 0.0, since: now }
+    }
+
+    fn add(&mut self, ms: f32) {
+        let k = (ms as usize).min(self.ms.len() - 1);
+        self.ms[k] += 1;
+        self.longest = self.longest.max(ms);
+    }
+
+    /// The time that `share` of the frames kept within, ms.
+    fn within(&self, share: f32) -> usize {
+        let all: u32 = self.ms.iter().sum();
+        let mut seen = 0;
+        self.ms.iter().position(|&n| {
+            seen += n;
+            seen as f32 >= all as f32 * share
+        }).unwrap_or(0) + 1
+    }
+
+    fn over(&self, ms: usize) -> u32 {
+        self.ms[ms..].iter().sum()
+    }
+
+    fn text(&self, now: f64, t: &Tally) -> String {
+        format!(
+            "{} frames in {:.0} s: half within {} ms, 99% within {} ms; {} over 33 ms, {} over 50, {} over 100, the longest {:.0} ms. The ground: {} new copies, {:.0} ms each to compare (off the main thread), {:.0} MB sent, {} chunks changed, {} built",
+            self.ms.iter().sum::<u32>(),
+            now - self.since,
+            self.within(0.5),
+            self.within(0.99),
+            self.over(33),
+            self.over(50),
+            self.over(100),
+            self.longest,
+            t.scans,
+            t.scan_ms / t.scans.max(1) as f32,
+            t.ground_bytes as f32 / 1e6,
+            t.chunks_changed,
+            t.chunks_built,
+        )
+    }
+}
+
+/// Seconds between the lines that say how smooth the frames were (for the journal: a stutter that
+/// only shows on somebody's own desktop can't be timed elsewhere).
+const FRAMES_EVERY: f64 = 600.0;
+
+/// Whether a frame of `ms`, `waiting` of them for the window to take the last picture, is one of a
+/// window nobody sees: the desktop asks those for a picture once a second. (No event says so under
+/// XWayland, where the desktop doesn't tell a window that it's covered.)
+fn looks_hidden(ms: f32, waiting: f32) -> bool {
+    (900.0..1300.0).contains(&ms) && waiting > 0.7 * ms
+}
+
+struct FrameLog {
+    /// When the last frame ended, and when the last slow one did.
+    ended: Option<Instant>,
+    slow: f64,
+    /// A frame that looks like a hidden window's, held back until the next one tells whether it
+    /// was that or a pause.
+    held: Option<String>,
+    hidden_since: f64,
+    epoch: u64,
+    frames: Frames,
+}
+
+impl Default for FrameLog {
+    fn default() -> Self {
+        Self { ended: None, slow: 0.0, held: None, hidden_since: 0.0, epoch: 0, frames: Frames::new(0.0) }
+    }
+}
+
 /// A frame this slow shows as a pause: logged, with how long since the last one, so pauses can
 /// be told apart from the simulation's (the runner logs its own slow passes), and with the stages
 /// that took the time: pauses that only show on somebody's own desktop can't be timed elsewhere.
 /// Timed here, from the end of one frame's updates to the next: Bevy's `Time` goes by when an
 /// earlier frame was drawn, so by the time it shows a pause, the costs are another frame's.
-fn log_slow_frames(time: Res<Time<Real>>, frames: Res<FrameCount>, mut last: Local<f64>, mut ended: Local<Option<Instant>>) {
+///
+/// A window nobody sees draws once a second: that's no pause, so it isn't logged frame by frame
+/// (three days of the owner's journal were nine tenths such lines), and `Shown` tells the rest.
+#[allow(clippy::too_many_arguments)]
+fn log_slow_frames(
+    time: Res<Time<Real>>,
+    frames: Res<FrameCount>,
+    snap: Res<Snap>,
+    minimized: Res<settings::Minimized>,
+    mut exits: MessageReader<AppExit>,
+    mut shown: ResMut<Shown>,
+    mut log: Local<FrameLog>,
+) {
     let end = Instant::now();
-    let dt = ended.replace(end).map_or(0.0, |e| (end - e).as_secs_f64());
-    let costs = std::mem::take(&mut *FRAME_COSTS.lock().unwrap_or_else(|e| e.into_inner()));
-    let stages = std::mem::take(&mut *STAGES.lock().unwrap_or_else(|e| e.into_inner()));
-    if dt > 0.1 && frames.0 > 120 {
-        let now = time.elapsed_secs_f64();
-        eprintln!(
-            "evolve: slow frame {:.0} ms (frame {}, {:.1} s since the last slow one); stages over 5 ms: {}; updates over 1 ms: {}",
-            dt * 1000.0,
+    let ms = log.ended.replace(end).map_or(0.0, |e| (end - e).as_secs_f32() * 1000.0);
+    let costs = std::mem::take(&mut *locked(&FRAME_COSTS));
+    let stages = std::mem::take(&mut *locked(&STAGES));
+    let now = time.elapsed_secs_f64();
+    if snap.0.world_epoch != log.epoch {
+        // Another world: how the last one ran, or the start, says nothing about it.
+        (log.epoch, log.frames) = (snap.0.world_epoch, Frames::new(now));
+        *locked(&TALLY) = Tally::default();
+    }
+    let waiting: f32 = stages.iter().filter(|s| s.0 == FOR_THE_WINDOW || s.0 == DRAWING).map(|s| s.1).sum();
+    let since = now - log.slow;
+    let line = || {
+        format!(
+            "evolve: slow frame {ms:.0} ms (frame {}, {since:.1} s since the last slow one); stages over 5 ms: {}; updates over 1 ms: {}",
             frames.0,
-            now - *last,
             costs_text(stages, 5.0),
             costs_text(costs, 1.0)
-        );
-        *last = now;
+        )
+    };
+    if minimized.0 || looks_hidden(ms, waiting) {
+        if shown.0 && (minimized.0 || log.held.is_some()) {
+            (shown.0, log.hidden_since, log.held) = (false, now, None);
+            eprintln!("evolve: nobody sees the window: drawing about once a second, the ground kept only roughly current");
+        } else if shown.0 {
+            log.held = Some(line());
+        }
+    } else {
+        if let Some(pause) = log.held.take() {
+            eprintln!("{pause}");
+        }
+        if shown.0 {
+            log.frames.add(ms);
+            // Low priority mode draws less often on purpose.
+            let paced = snap.0.low_priority.as_ref().filter(|s| s.share < 1.0).map_or(0.0, |s| 1000.0 / (60.0 * s.share));
+            if ms > 100.0 + paced && frames.0 > 120 {
+                eprintln!("{}", line());
+                log.slow = now;
+            }
+        } else {
+            shown.0 = true;
+            eprintln!("evolve: the window shows again, after {:.0} s", now - log.hidden_since);
+        }
+    }
+    guard::UNSEEN.store(!shown.0, Ordering::Relaxed);
+    let leaving = exits.read().next().is_some();
+    if leaving || now - log.frames.since > FRAMES_EVERY {
+        let tally = std::mem::take(&mut *locked(&TALLY));
+        eprintln!("evolve: {}", log.frames.text(now, &tally));
+        log.frames = Frames::new(now);
     }
 }
 
@@ -504,4 +679,34 @@ fn auto_screenshot(
         .observe(|_c: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
             exit.write(AppExit::Success);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_spent_waiting_for_the_window_is_a_hidden_window() {
+        // 1015 ms apart, as in the journal, nearly all of it waiting.
+        assert!(looks_hidden(1015.0, 930.0));
+        // A second of work is a pause, and so is any other length of wait.
+        assert!(!looks_hidden(1015.0, 200.0));
+        assert!(!looks_hidden(400.0, 390.0));
+        assert!(!looks_hidden(5000.0, 4900.0));
+    }
+
+    #[test]
+    fn the_frames_are_summed_up() {
+        let mut f = Frames::new(10.0);
+        for _ in 0..990 {
+            f.add(16.7);
+        }
+        for ms in [40.0, 40.0, 40.0, 40.0, 60.0, 60.0, 60.0, 120.0, 130.0, 2500.0] {
+            f.add(ms);
+        }
+        assert_eq!((f.within(0.5), f.within(0.99), f.within(0.994)), (17, 17, 41));
+        assert_eq!((f.over(33), f.over(50), f.over(100)), (10, 6, 3));
+        let text = f.text(30.0, &Tally::default());
+        assert!(text.starts_with("1000 frames in 20 s: half within 17 ms") && text.contains("the longest 2500 ms"), "{text}");
+    }
 }
