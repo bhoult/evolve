@@ -25,7 +25,7 @@ enum Kind {
 impl Kind {
     fn of(text: &str) -> Self {
         let starts = |of: &[&str]| of.iter().any(|s| text.starts_with(s));
-        if starts(&["Save failed", "Load failed", "New world failed", "Recording failed", "Couldn't", "Zoo: "]) && !text.contains(" deleted") || text.contains("with an error") {
+        if starts(&["Save failed", "Autosave failed", "Not autosaving", "Load failed", "New world failed", "Recording failed", "Couldn't", "Zoo: "]) && !text.contains(" deleted") || text.contains("with an error") {
             Kind::Trouble
         } else if starts(&["Saved ", "Loaded ", "Recording", "Picture", "New world", "No quick save", "Nothing to follow", "Still saving"]) {
             Kind::Answer

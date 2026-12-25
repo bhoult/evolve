@@ -26,6 +26,7 @@ mod raytracing;
 mod recording;
 mod reports;
 mod scene;
+mod session;
 mod settings;
 mod shade;
 mod skin;
@@ -65,9 +66,13 @@ impl SimLink {
 }
 
 impl Drop for SimLink {
-    /// The runner, dropped next, finishes a save under way before it quits.
     fn drop(&mut self) {
         guard::ending();
+        // It finishes a save under way first. Only then has the session ended well, if anybody
+        // chose to end it (and the simulation hadn't crashed).
+        if self.0.stop() && guard::chosen() {
+            session::close();
+        }
     }
 }
 
@@ -269,6 +274,7 @@ fn main() -> AppExit {
     }
 
     let raytracing = args.raytracing;
+    let checking = args.screenshot.is_some() || args.pick_test;
     let mut app = App::new();
     app.insert_resource(ClearColor(scene::SKY))
         // Finer shadows, so small things don't look detached from their shadows.
@@ -340,7 +346,7 @@ fn main() -> AppExit {
             skin::SkinPlugin,
         ))
         .add_systems(PreUpdate, refresh_snapshot)
-        .add_systems(Update, (auto_screenshot, load_after))
+        .add_systems(Update, (auto_screenshot, load_after, tell_whether_shown))
         .add_systems(First, || lap(&MAIN_LAP, "waiting for the last frame to be drawn"))
         .add_systems(Last, ((|| lap(&MAIN_LAP, "all the updates")), log_slow_frames).chain());
     time_drawing(&mut app);
@@ -350,6 +356,9 @@ fn main() -> AppExit {
         app.add_plugins(raytracing::RaytracingPlugin);
     }
     let _ = raytracing;
+    if !checking {
+        app.add_plugins(session::SessionPlugin { asked_for: load });
+    }
     app.add_plugins(guard::GuardPlugin);
     app.run()
 }
@@ -359,6 +368,13 @@ fn refresh_snapshot(link: Res<SimLink>, mut snap: ResMut<Snap>) {
     let latest = link.0.snapshot();
     if !Arc::ptr_eq(&latest, &snap.0) {
         upload::let_go(std::mem::replace(&mut snap.0, latest));
+    }
+}
+
+/// The simulation does less for a screen nobody sees.
+fn tell_whether_shown(link: Res<SimLink>, shown: Res<Shown>, mut told: Local<Option<bool>>) {
+    if told.replace(shown.0) != Some(shown.0) {
+        link.0.send(Control::Watched(shown.0));
     }
 }
 

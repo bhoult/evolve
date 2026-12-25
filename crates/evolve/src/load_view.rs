@@ -37,6 +37,7 @@ impl Default for LoadView {
 }
 
 pub fn load_window(ctx: &egui::Context, v: &mut LoadView) {
+    machine::watched(v.open);
     if !v.open {
         return;
     }

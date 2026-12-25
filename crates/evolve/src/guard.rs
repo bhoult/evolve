@@ -245,10 +245,18 @@ pub fn watch_over(runner: &Runner) {
     }
 }
 
+/// Whether somebody chose to end the app.
+static CHOSEN: AtomicBool = AtomicBool::new(false);
+
 /// Ends the app because somebody chose to: the world is saved or not, as they wanted.
 pub fn leave(exit: &mut MessageWriter<AppExit>) {
     *world() = None;
+    CHOSEN.store(true, Ordering::Relaxed);
     exit.write(AppExit::Success);
+}
+
+pub fn chosen() -> bool {
+    CHOSEN.load(Ordering::Relaxed)
 }
 
 /// The app is ending: has the world saved, if nobody has seen to it, and waits for that. The

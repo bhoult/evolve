@@ -86,7 +86,7 @@ impl Policy {
         let size = bytes.unwrap_or(0);
         if let Some(free) = disk.filter(|d| *d < self.keep_free.saturating_add(size)) {
             let takes = if size > 0 { format!("This world takes {}, and ", gb(size)) } else { String::new() };
-            return Some(format!("Not autosaving: the disk has only {} free. {takes}{} stay free", gb(free), gb(self.keep_free)));
+            return Some(format!("Not autosaving: the disk has only {} free. {takes}evolve leaves {} free", gb(free), gb(self.keep_free)));
         }
         let needed = (size as f64 * self.memory as f64) as u64;
         memory
@@ -341,9 +341,9 @@ mod tests {
         assert_eq!(p.no_room(Some(3600 * MB), None, None), None, "who knows");
         assert_eq!(
             p.no_room(Some(3600 * MB), gb(22), gb(8)).unwrap(),
-            "Not autosaving: the disk has only 22 GB free. This world takes 3.6 GB, and 20 GB stay free"
+            "Not autosaving: the disk has only 22 GB free. This world takes 3.6 GB, and evolve leaves 20 GB free"
         );
-        assert_eq!(p.no_room(None, gb(18), gb(8)).unwrap(), "Not autosaving: the disk has only 18 GB free. 20 GB stay free");
+        assert_eq!(p.no_room(None, gb(18), gb(8)).unwrap(), "Not autosaving: the disk has only 18 GB free. evolve leaves 20 GB free");
         assert_eq!(p.no_room(Some(3600 * MB), gb(24), gb(5)).unwrap(), "Not autosaving: only 5.0 GB of memory free. This world takes 7.2 GB while it's saved");
         assert!(Policy { keep_free: u64::MAX, ..p.clone() }.no_room(Some(1), gb(9000), None).is_some());
 

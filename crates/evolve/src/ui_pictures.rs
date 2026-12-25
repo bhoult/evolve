@@ -181,6 +181,20 @@ impl Screen {
         self.run(6);
     }
 
+    /// As if the world saved itself, a big one.
+    fn autosave(&mut self, trouble: Option<&str>) {
+        let mut snap = (*self.snap).clone();
+        snap.autosave = autosave::Status {
+            on: true,
+            last: Some(SystemTime::now() - std::time::Duration::from_secs(725)),
+            next_in: Some(2770.0),
+            every: 3570.0,
+            bytes: Some(3_570_000_000),
+            trouble: trouble.map(str::to_string),
+        };
+        self.snap = Arc::new(snap);
+    }
+
     fn rest_pointer(&mut self) {
         self.events = vec![egui::Event::PointerGone];
         self.run(1);
@@ -305,7 +319,7 @@ fn every_window_at_every_size() {
         ("tall", [1600, 2600], 1.0),
     ];
     type Act = fn(&mut Screen);
-    let scenes: [(&str, bool, Act); 18] = [
+    let scenes: [(&str, bool, Act); 21] = [
         ("start", false, |s| s.run(4)),
         ("creature", true, |s| s.cam.follow = true),
         ("genome", true, |s| s.st.show_genome = true),
@@ -319,13 +333,34 @@ fn every_window_at_every_size() {
             let now = s.time;
             s.st.news.rescued("rescued-3", "3 min ago", now);
         }),
+        ("autosaves", false, |s| {
+            let ago = |secs| SystemTime::now() - std::time::Duration::from_secs(secs);
+            let save = |name: &str, secs| (save::default_dir().join(format!("{name}.evo")), ago(secs), 3_570_000_000);
+            s.st.saves = vec![save("autosaves/autosave-2", 725), save("autosaves/autosave-1", 4200), save("quicksave", 9000), save("rescued", 400_000)];
+            s.st.saves_refreshed = f64::MAX;
+            s.st.show_saves = true;
+            s.autosave(None);
+        }),
+        ("autosave-trouble", false, |s| {
+            s.click("Save / Load");
+            s.autosave(Some("Not autosaving: the disk has only 22 GB free. This world takes 3.6 GB, and evolve leaves 20 GB free"));
+            let (now, why) = (s.time, s.snap.autosave.trouble.clone().unwrap());
+            s.st.news.tell(why, now);
+        }),
+        ("last-asked", false, |s| {
+            let at = SystemTime::now() - std::time::Duration::from_secs(1510);
+            s.st.offer(crate::session::LastWorld { path: "/s/rescued-2.evo".into(), at, bytes: 3_600_000_000 }, true, 0.0);
+        }),
         ("load-asked", false, |s| s.st.confirm_load = Some(quicksave_path())),
         ("new-asked", false, |s| s.st.confirm_new_world = true),
         ("quit-asked", false, |s| s.st.quitting = Some(Quitting::Asked)),
         ("zoo", false, |s| s.st.show_zoo = true),
         ("reports", false, |s| s.click("Reports")),
         ("computer", false, |s| s.click("Computer")),
-        ("settings", false, |s| s.click("Settings")),
+        ("settings", false, |s| {
+            s.autosave(None);
+            s.click("Settings")
+        }),
         ("help", false, |s| s.click("Help")),
         ("powers", false, |s| s.click("Powers ⏷")),
         ("greeting", false, |s| {
