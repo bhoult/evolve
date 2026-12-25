@@ -192,10 +192,10 @@ fn old_brains_upgrade_without_changing_behavior() {
     let b_out_old: Vec<f32> = (0..OLD_OUT).map(|_| rng.normal() * 0.3).collect();
     let mut g = BrainGenes {
         h,
-        w_in: HalfVec(w_in_old.clone()),
-        w_rec: HalfVec(w_rec),
+        w_in: HalfVec(w_in_old.clone().into()),
+        w_rec: HalfVec(w_rec.into()),
         bias: bias.clone(),
-        w_out: HalfVec(w_out_old.clone()),
+        w_out: HalfVec(w_out_old.clone().into()),
         b_out: b_out_old.clone(),
         era: 0,
     };
@@ -251,10 +251,10 @@ fn check_upgrade(n_in: usize, n_out: usize, map_in: impl Fn(usize) -> usize, map
     let b_out: Vec<f32> = (0..n_out).map(|_| rng.normal() * 0.3).collect();
     let mut g = BrainGenes {
         h,
-        w_in: HalfVec(w_in_old.clone()),
-        w_rec: HalfVec(w_rec),
+        w_in: HalfVec(w_in_old.clone().into()),
+        w_rec: HalfVec(w_rec.into()),
         bias: bias.clone(),
-        w_out: HalfVec(w_out.clone()),
+        w_out: HalfVec(w_out.clone().into()),
         b_out: b_out.clone(),
         era: 0,
     };

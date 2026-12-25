@@ -614,9 +614,10 @@ pub fn store_best(zoo: &SharedZoo, sim: &crate::Sim, world: usize) {
     Offers::of(sim, world).give(zoo);
 }
 
-/// The best genome of each kind in a world's gene pool, copied out to offer the zoo (see
-/// `store_best`), so writing them can be done on another thread: four to six genomes of up to
-/// 15 MB and the index after each held the world up most of a second every five minutes.
+/// The best genome of each kind in a world's gene pool, to offer the zoo (see `store_best`), so
+/// writing them can be done on another thread: four to six genomes of up to 15 MB and the index
+/// after each held the world up most of a second every five minutes. Their weights are shared with
+/// the pool's, not copied (see `brain::Weights`).
 pub struct Offers {
     genomes: Vec<(Genome, f32, u32)>,
     source: String,

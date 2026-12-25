@@ -17,6 +17,9 @@
 //! a big brain is a lot of arithmetic: that work runs on the GPU when one is available
 //! (`gpu.rs`), and this file holds the CPU reference implementation and the genetics.
 
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
 use half::f16;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -209,11 +212,44 @@ const TYPICAL_INPUTS: f32 = 48.0;
 
 /// f16 weights, serialized as raw little-endian bytes (half the size of a list of numbers).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct HalfVec(pub Vec<f16>);
+pub struct HalfVec(pub Weights);
+
+/// Weights shared between copies of a genome until one of them changes them, when that one gets
+/// its own (as the terrain's layers are). A big brain's are 14 MB, and genomes are copied all the
+/// time without a weight changed: into the gene pool, to the zoo, to fall from the sky again.
+/// Copying the best of each kind for the zoo stopped the world for 120 to 390 ms.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Weights(Arc<Vec<f16>>);
+
+impl Weights {
+    /// Whether two copies still share their weights (neither has changed them since).
+    pub fn same(&self, other: &Weights) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<Vec<f16>> for Weights {
+    fn from(v: Vec<f16>) -> Self {
+        Weights(Arc::new(v))
+    }
+}
+
+impl Deref for Weights {
+    type Target = Vec<f16>;
+    fn deref(&self) -> &Vec<f16> {
+        &self.0
+    }
+}
+
+impl DerefMut for Weights {
+    fn deref_mut(&mut self) -> &mut Vec<f16> {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 impl Serialize for HalfVec {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(bytemuck::cast_slice(&self.0))
+        s.serialize_bytes(bytemuck::cast_slice(self.0.as_slice()))
     }
 }
 
@@ -229,11 +265,8 @@ impl<'de> Deserialize<'de> for HalfVec {
                 if b.len() % 2 != 0 {
                     return Err(E::custom("odd number of bytes for f16 weights"));
                 }
-                Ok(HalfVec(
-                    b.chunks_exact(2)
-                        .map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])))
-                        .collect(),
-                ))
+                let v: Vec<f16> = b.chunks_exact(2).map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]]))).collect();
+                Ok(HalfVec(v.into()))
             }
             fn visit_byte_buf<E: serde::de::Error>(self, b: Vec<u8>) -> Result<HalfVec, E> {
                 self.visit_bytes(&b)
@@ -317,9 +350,10 @@ impl BrainGenes {
         synapses(self.h)
     }
 
-    /// Memory its weights take, in bytes.
-    pub fn weight_bytes(&self) -> usize {
-        self.synapses() * std::mem::size_of::<f16>()
+    /// Memory its weights take, in bytes, not counting those in `seen` already (copies of a
+    /// genome share them); adds them to it.
+    pub fn weight_bytes(&self, seen: &mut std::collections::HashSet<*const f16>) -> usize {
+        [&self.w_in, &self.w_rec, &self.w_out].iter().filter(|w| seen.insert(w.0.as_ptr())).map(|w| w.0.len() * std::mem::size_of::<f16>()).sum()
     }
 
     pub fn random(rng: &mut Rng, h: usize) -> Self {
@@ -338,10 +372,10 @@ impl BrainGenes {
         let sigma_out = 1.5 / (h as f32).sqrt();
         Self {
             h,
-            w_in: HalfVec(w_in),
-            w_rec: HalfVec(w_rec),
+            w_in: HalfVec(w_in.into()),
+            w_rec: HalfVec(w_rec.into()),
             bias: (0..h).map(|_| rng.normal() * 0.2).collect(),
-            w_out: HalfVec((0..N_OUT * h).map(|_| half_normal(rng, sigma_out)).collect()),
+            w_out: HalfVec((0..N_OUT * h).map(|_| half_normal(rng, sigma_out)).collect::<Vec<_>>().into()),
             b_out: (0..N_OUT).map(|_| rng.normal() * 0.3).collect(),
             era: BRAIN_ERA,
         }
@@ -378,10 +412,10 @@ impl BrainGenes {
         }
         Self {
             h: nh,
-            w_in: HalfVec(w_in),
-            w_rec: HalfVec(w_rec),
+            w_in: HalfVec(w_in.into()),
+            w_rec: HalfVec(w_rec.into()),
             bias,
-            w_out: HalfVec(w_out),
+            w_out: HalfVec(w_out.into()),
             b_out: self.b_out.clone(),
             era: self.era,
         }
@@ -548,8 +582,8 @@ impl BrainGenes {
             w_out[k * h..(k + 1) * h].fill(f16::ZERO);
             b_out[k] = if k == output::CALL_PITCH { 0.0 } else { -1.0 };
         }
-        self.w_in = HalfVec(w_in);
-        self.w_out = HalfVec(w_out);
+        self.w_in = HalfVec(w_in.into());
+        self.w_out = HalfVec(w_out.into());
         self.b_out = b_out;
         true
     }
@@ -601,10 +635,10 @@ impl BrainGenes {
             .collect();
         BrainGenes {
             h,
-            w_in: HalfVec(w_in),
-            w_rec: HalfVec(w_rec),
+            w_in: HalfVec(w_in.into()),
+            w_rec: HalfVec(w_rec.into()),
             bias,
-            w_out: HalfVec(w_out),
+            w_out: HalfVec(w_out.into()),
             b_out,
             era,
         }

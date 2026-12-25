@@ -339,9 +339,11 @@ impl Journal {
 /// its own: the allocator is asked to count its free blocks, which may take it a while.
 fn memory(sim: &Sim) {
     let gb = |b: usize| b as f64 / 1e9;
-    let living: usize = sim.creatures.iter().map(|c| c.genome.brain.weight_bytes() + c.brain.bytes()).sum();
-    let pool: usize = sim.pool.entries.iter().map(|e| e.genome.brain.weight_bytes()).sum();
-    let zoo: usize = sim.zoo_sample.iter().map(|(g, _)| g.brain.weight_bytes()).sum();
+    // (Copies of a genome share their weights: each is counted where it's met first.)
+    let mut seen = std::collections::HashSet::new();
+    let living: usize = sim.creatures.iter().map(|c| c.genome.brain.weight_bytes(&mut seen) + c.brain.bytes()).sum();
+    let pool: usize = sim.pool.entries.iter().map(|e| e.genome.brain.weight_bytes(&mut seen)).sum();
+    let zoo: usize = sim.zoo_sample.iter().map(|(g, _)| g.brain.weight_bytes(&mut seen)).sum();
     let mut world = format!(
         "brains of {} creatures {:.2}, of the gene pool {:.2}, of zoo creatures to fall {:.2}, the ground {:.2}",
         sim.creatures.len(),

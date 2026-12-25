@@ -181,6 +181,33 @@ fn population_rains_back_to_minimum() {
     assert!(sim.creatures.len() >= 15, "only {} creatures", sim.creatures.len());
 }
 
+/// Copies of a genome share its weights (14 MB of a big brain) until one of them changes: the zoo
+/// and the gene pool get theirs without the world stopping for it.
+#[test]
+fn copies_of_a_genome_share_its_weights_until_one_changes() {
+    use evolve_sim::brain::{HalfVec, N_OUT};
+    let p = SimParams::default();
+    let mut rng = Rng::new(5);
+    let parent = Genome::random(&mut rng, &p);
+    let mut pool = evolve_sim::stats::GenePool::default();
+    pool.consider(1.0, 0, &parent);
+    let same = |a: &Genome, b: &Genome| [a.brain.w_in.0.same(&b.brain.w_in.0), a.brain.w_rec.0.same(&b.brain.w_rec.0), a.brain.w_out.0.same(&b.brain.w_out.0)];
+    assert_eq!(same(&pool.entries[0].genome, &parent), [true; 3]);
+    // What a parent learned goes into its own output weights, and nobody else's.
+    let before = parent.brain.w_out.0.clone();
+    let mut child = parent.clone();
+    child.brain.absorb(&vec![0.5; N_OUT * child.brain.h], 0.2);
+    assert_eq!(same(&child, &parent), [true, true, false]);
+    child.mutate(&mut rng, &p);
+    assert_eq!(same(&child, &parent), [false; 3]);
+    assert!(parent.brain.w_out.0 == before && pool.entries[0].genome.brain.w_out.0 == before, "the parent's are as they were");
+    // In saves they're the bytes they always were.
+    let w = HalfVec(vec![half::f16::from_f32(1.0), half::f16::from_f32(2.0)].into());
+    let bytes = rmp_serde::to_vec(&w).unwrap();
+    assert_eq!(bytes, [0xc4, 4, 0, 0x3c, 0, 0x40]);
+    assert!(rmp_serde::from_slice::<HalfVec>(&bytes).unwrap() == w);
+}
+
 #[test]
 fn save_and_load_resume_exactly() {
     let mut sim = Sim::new(SimParams {
