@@ -139,11 +139,12 @@ places, laid out for the new size.
 - *Balance:* every sound has a target loudness, measured by a test with the broadcast loudness
   standard (ITU BS.1770, LUFS) and kept within 1.5 dB. Explosions are loudest (−10), then
   close thunder (−12), kills and bites (about −16), hard landings (−19), splashes (−20), and a gale (−22).
-  Heavy rain sits under them at −27, and streams under everything at −30. When too much sounds at once the quietest gives way,
-  and a limiter keeps the sum from clipping.
+  Heavy rain sits under them at −27 and streams at −26, and a fair day's breeze under everything.
+  When too much sounds at once the quietest gives way, and a limiter keeps the sum from clipping.
 - *Device:* plays through PipeWire or PulseAudio when available, so it follows the desktop's
   choice of speakers, and reconnects by itself if the device reports an error, or stops asking for
-  sound for 4 seconds after it had started. (A device can take a while to start.)
+  sound for 4 seconds after it had started. A device that opens and never plays is given up after
+  a minute, for the next best.
 - *Controls:* M or the toolbar mutes; the slider next to it sets the volume. `--mute` starts
   silent, and screenshot runs are always silent.
 
@@ -242,9 +243,12 @@ and best swimmer. Click one to go and follow it.
 panels are hidden) records the window to
 `~/Videos/evolve-<date>-<time>.mp4`, with whatever panels and overlays are showing, at 30 frames
 a second in real time. It encodes on the GPU (NVENC) through `ffmpeg`, falling back to x264, and
-drops frames rather than slowing the app if encoding falls behind. A window resize starts a new
-file. `--record FILE` records from launch. The video has the sound too, even when the app is
-muted or there's no sound device: it's worked out a second time, for the video.
+drops frames rather than slowing the app if encoding falls behind; if it can't keep up, the app
+says so. A window that has been resized starts a new file. `--record FILE` records from launch.
+The video has the sound too, even when the app is muted or there's no sound device: it's worked
+out a second time, for the video. A video that was cut off (a power cut, say) still plays up to
+its last second or so. Recording ends by itself, and says why, when under 20 GB are left on the
+disk the worlds are saved on, or under 1 GB on another.
 
 **The brain view** opens when you follow a creature (F, or Follow in its inspector), or with the
 inspector's Brain view button.
@@ -336,9 +340,14 @@ complete state, physics included, so a world resumes mid-stride exactly where it
 stops only while it is turned into bytes (a third of a second for a 2.6 GB save of a 5000-a-side
 island), each part on its own core; it is compressed (zstd) and written on other threads while
 the world runs on. Loading unpacks the parts in parallel too: 2 s for that save.
-Closing the window asks first if the world hasn't been saved for over 2 minutes. If the drawing
-crashes, the world is saved before the app closes, as `rescued.evo` (then `rescued-2`, `rescued-3`,
-and no more: they never replace a save), and offered at the next start.
+Closing the window asks first if the world hasn't been saved for over 2 minutes; closing it again
+says yes, once the question has been in view for a second and a half. However else the app ends
+(the drawing crashes, you log out or shut down, the desktop or the terminal goes, `kill`), the
+world is saved first, as `rescued.evo`, `rescued-2.evo` or `rescued-3.evo`, and offered at the next
+start. The last three are kept, and they never replace a save of yours. A world started, loaded
+or saved less than a minute ago isn't rescued, unless you changed something in it. What can't be
+helped: a power cut or `kill -9`; and at log-out the desktop gives an app about 5 seconds, which
+isn't enough for a 5000-a-side island (3.5 GB) on a busy PC. Save those before you log out.
 
 ## How it works
 
