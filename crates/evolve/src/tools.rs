@@ -1,8 +1,8 @@
 //! Mouse tools: select and drag creatures, plant food, drop meat, place rocks and boulders,
 //! drop creatures, and remove things.
 
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
-use bevy::picking::mesh_picking::ray_cast::RayMeshHit;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::input::EguiWantsInput;
@@ -12,7 +12,7 @@ use evolve_sim::sim::ObstacleShape;
 use evolve_sim::snapshot::CreatureView;
 
 use crate::camera::MainCamera;
-use crate::scene::TerrainMesh;
+use crate::playback::Playback;
 use crate::sync::{MeatOf, ObstacleOf, PartOf, PlantOf};
 use crate::{SimLink, Snap};
 
@@ -115,8 +115,51 @@ impl Tool {
     }
 }
 
+/// Something being carried.
 pub struct Drag {
-    pub height: f32,
+    /// How high over the ground, or the water, it's held, m.
+    lift: f32,
+    /// Where it's being carried to.
+    pub at: Vec3,
+    /// How far from the eye it goes at most: near the horizon a pixel is worth a whole valley.
+    reach: f32,
+}
+
+/// Something pressed on but not yet lifted: a click only picks it.
+struct Grip {
+    grab: Command,
+    point: Vec3,
+    cursor: Vec2,
+    since: f64,
+}
+
+impl Grip {
+    /// Whether the press has become a hold.
+    fn held(&self, cursor: Option<Vec2>, lines: f32, now: f64) -> bool {
+        cursor.is_some_and(|c| c.distance(self.cursor) > HOLD_MOVED) || lines != 0.0 || now - self.since >= HOLD_AFTER
+    }
+}
+
+/// A press becomes a hold once the cursor has gone this far, in pixels, or this long after, s.
+const HOLD_MOVED: f32 = 5.0;
+const HOLD_AFTER: f64 = 0.3;
+/// How high something is lifted at first, m, and the highest the wheel lifts it.
+const LIFT: f32 = 0.5;
+const LIFT_MOST: f32 = 80.0;
+
+/// Where something held `lift` m over the ground is carried to by the cursor's ray: over what the
+/// cursor points at, uphill and down, so it's never dragged through a hill. None toward the sky.
+fn carried_to(snap: &evolve_sim::Snapshot, ray: Ray3d, lift: f32, reach: f32) -> Option<Vec3> {
+    let up = Vec3::Y * lift;
+    let mut p = crate::camera::ground_hit(snap, ray.origin - up, *ray.direction, reach)? + up;
+    let t = &snap.terrain;
+    if t.res >= 3 {
+        let half = (t.half() - 1.0).max(1.0);
+        (p.x, p.z) = (p.x.clamp(-half, half), p.z.clamp(-half, half));
+        // Held down in the water, but not into the bottom.
+        p.y = p.y.max(t.height_at(p.x, p.z) + 0.3);
+    }
+    Some(p)
 }
 
 /// Scripted pointer for `--pick-test`: drives the real tool code without a mouse.
@@ -134,6 +177,7 @@ pub struct ToolState {
     pub brush: f32,
     pub obstacle_size: f32,
     pub drag: Option<Drag>,
+    grip: Option<Grip>,
     /// A zoo creature waiting to be placed with the next click: (zoo id, name, copies).
     pub zoo_place: Option<(u64, String, u32)>,
     /// A power just called down at a spot, for miracles.rs to carry out.
@@ -150,6 +194,7 @@ impl Default for ToolState {
             brush: 3.0,
             obstacle_size: 2.0,
             drag: None,
+            grip: None,
             zoo_place: None,
             summon: None,
             totem: evolve_sim::acts::TotemKind::Love,
@@ -158,7 +203,16 @@ impl Default for ToolState {
     }
 }
 
-enum Hit {
+impl ToolState {
+    /// Whether the hand has something in it, or may be about to: the wheel lifts it then.
+    pub fn holding(&self) -> bool {
+        self.drag.is_some() || self.grip.is_some()
+    }
+}
+
+/// Something a click can land on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
     Creature { id: u64, part: u16 },
     Plant(u64),
     Meat(u64),
@@ -170,11 +224,13 @@ impl Plugin for ToolsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ToolState>()
             .init_resource::<FakePointer>()
+            .init_resource::<crate::aim::Aim>()
             .add_systems(
             Update,
             (
                 pick_test.before(use_tool),
                 use_tool,
+                crate::aim::look.after(use_tool),
                 hotkeys.run_if(crate::ui::keys_free),
                 select_first_for_screenshot,
             ),
@@ -187,7 +243,7 @@ fn cursor_ray(cursor: Option<Vec2>, camera: (&Camera, &GlobalTransform)) -> Opti
 }
 
 /// Where the nearest totem stands whose pole (up to its head) the ray passes within a meter of.
-fn totem_on_ray(ray: Ray3d, totems: &[([f32; 3], evolve_sim::acts::TotemKind)]) -> Option<Vec3> {
+pub fn totem_on_ray(ray: Ray3d, totems: &[([f32; 3], evolve_sim::acts::TotemKind)]) -> Option<Vec3> {
     let (o, d) = (ray.origin, *ray.direction);
     totems
         .iter()
@@ -212,12 +268,14 @@ const NEAR_MISS: f32 = 0.01;
 /// no farther off than `reach` m, where the ray strikes something. A creature seen from afar is a
 /// few pixels wide and on the move, too small to have to hit exactly. Gives its id, the part, and
 /// that part's middle.
-fn near_miss(ray: Ray3d, creatures: &[CreatureView], reach: f32) -> Option<(u64, u16, Vec3)> {
+fn near_miss(ray: Ray3d, creatures: &[CreatureView], reach: f32, playback: &Playback) -> Option<(u64, u16, Vec3)> {
     let mut best = None;
     let mut least = NEAR_MISS;
     for c in creatures {
+        // Where it's drawn, which is a little behind where the world has it by now.
+        let drawn = playback.creature(c.id, c.parts.len());
         for (k, p) in c.parts.iter().enumerate() {
-            let at = Vec3::from_array(p.pos);
+            let at = drawn.map_or(Vec3::from_array(p.pos), |d| d.part(k).0);
             let along = (at - ray.origin).dot(*ray.direction);
             if along < 0.5 || along > reach + 1.0 {
                 continue;
@@ -237,7 +295,79 @@ fn near_miss(ray: Ray3d, creatures: &[CreatureView], reach: f32) -> Option<(u64,
     best
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// What a line of sight strikes: the entity (none for the ground), where, and how far off.
+type Struck = (Option<Entity>, Vec3, f32);
+
+/// The nearer of a thing and the ground. The thing counts as in front also a little way below the
+/// ground: feet sink into it, and from afar the ground is drawn more coarsely than it is.
+fn nearer(thing: Option<Struck>, ground: Option<Struck>) -> Option<Struck> {
+    match (thing, ground) {
+        (Some(t), Some(g)) => Some(if t.2 < g.2 * 1.01 + 0.3 { t } else { g }),
+        (t, g) => t.or(g),
+    }
+}
+
+/// What a click along a ray would land on.
+pub struct Target {
+    pub hit: Hit,
+    pub point: Vec3,
+}
+
+/// Finds what's under the cursor, for a click and for what's shown before it alike.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct Picker<'w, 's> {
+    cast: MeshRayCast<'w, 's>,
+    pickable: Query<'w, 's, (), Or<(With<PartOf>, With<PlantOf>, With<MeatOf>, With<ObstacleOf>)>>,
+    parts: Query<'w, 's, &'static PartOf>,
+    plants: Query<'w, 's, &'static PlantOf>,
+    meat: Query<'w, 's, &'static MeatOf>,
+    obstacles: Query<'w, 's, &'static ObstacleOf>,
+    playback: Res<'w, Playback>,
+}
+
+impl Picker<'_, '_> {
+    /// What a click with `tool` lands on: the first thing the ray strikes or, for the tools that
+    /// take creatures, one it just missed. The ground is looked up in the world's own heights:
+    /// its meshes have millions of triangles, and this is asked many times a second.
+    pub fn target(&mut self, tool: Tool, ray: Ray3d, snap: &evolve_sim::Snapshot) -> Option<Target> {
+        let filter = |e: Entity| self.pickable.contains(e);
+        let settings = MeshRayCastSettings::default().with_filter(&filter);
+        let thing = self.cast.cast_ray(ray, &settings).first().map(|(e, h)| (Some(*e), h.point, h.distance));
+        let far = thing.map_or(5000.0, |t| t.2);
+        let ground = crate::camera::bottom_hit(snap, ray.origin, *ray.direction, far).map(|p| (None, p, p.distance(ray.origin)));
+        let struck = nearer(thing, ground);
+        let hit = struck.map(|(e, ..)| {
+            let Some(e) = e else {
+                return Hit::Terrain;
+            };
+            if let Ok(p) = self.parts.get(e) {
+                Hit::Creature { id: p.creature, part: p.part }
+            } else if let Ok(p) = self.plants.get(e) {
+                Hit::Plant(p.0)
+            } else if let Ok(m) = self.meat.get(e) {
+                Hit::Meat(m.0)
+            } else if let Ok(o) = self.obstacles.get(e) {
+                Hit::Obstacle(o.0)
+            } else {
+                Hit::Terrain
+            }
+        });
+        let near = match (tool, hit) {
+            // Plants and meat are nothing to Select, so a creature beside them counts.
+            (Tool::Select, None | Some(Hit::Terrain | Hit::Plant(_) | Hit::Meat(_))) | (Tool::Remove, None | Some(Hit::Terrain)) => {
+                near_miss(ray, &snap.creatures, struck.map_or(f32::MAX, |s| s.2), &self.playback)
+            }
+            _ => None,
+        };
+        match near {
+            Some((id, part, at)) => Some(Target { hit: Hit::Creature { id, part }, point: at }),
+            None => Some(Target { hit: hit?, point: struck?.1 }),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn use_tool(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
@@ -245,12 +375,7 @@ fn use_tool(
     scroll: Res<AccumulatedMouseScroll>,
     egui_wants: Res<EguiWantsInput>,
     time: Res<Time>,
-    mut ray_cast: MeshRayCast,
-    pickable: Query<(), Or<(With<PartOf>, With<PlantOf>, With<MeatOf>, With<ObstacleOf>, With<TerrainMesh>)>>,
-    parts: Query<&PartOf>,
-    plants: Query<&PlantOf>,
-    meat: Query<&MeatOf>,
-    obstacles: Query<&ObstacleOf>,
+    mut picker: Picker,
     snap: Res<Snap>,
     link: Res<SimLink>,
     mut tools: ResMut<ToolState>,
@@ -263,34 +388,40 @@ fn use_tool(
     let held = buttons.pressed(MouseButton::Left) || fake.pressed;
     let just_released = buttons.just_released(MouseButton::Left) || fake.just_released;
 
+    let lines = match scroll.unit {
+        MouseScrollUnit::Line => scroll.delta.y,
+        MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
+    };
+
+    // Pressed on, and let go before it was held: only picked. Nothing is jolted by a click.
+    if let Some(g) = &tools.grip {
+        if just_released || !held {
+            tools.grip = None;
+            return;
+        }
+        if !g.held(cursor, lines, time.elapsed_secs_f64()) {
+            return;
+        }
+        if let Some(g) = tools.grip.take() {
+            let far = g.point.distance(camera.1.translation());
+            tools.drag = Some(Drag { lift: LIFT, at: g.point, reach: 2.5 * far + 20.0 });
+            link.cmd(g.grab);
+        }
+    }
+
     // Dragging continues even over UI panels, and always ends on release.
-    if tools.drag.is_some() {
-        if just_released {
+    if let Some(d) = &mut tools.drag {
+        if just_released || !held {
             tools.drag = None;
             link.cmd(Command::Release);
             return;
         }
-        if scroll.delta.y != 0.0 {
-            let lines = match scroll.unit {
-                MouseScrollUnit::Line => scroll.delta.y,
-                MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
-            };
-            if let Some(d) = &mut tools.drag {
-                d.height += lines * 0.5;
-            }
-        }
-        if let (Some(ray), Some(d)) = (ray, &tools.drag) {
-            let dir = *ray.direction;
-            if dir.y.abs() > 1e-4 {
-                let t = (d.height - ray.origin.y) / dir.y;
-                if t > 0.0 {
-                    let mut p = ray.origin + dir * t;
-                    let half = (snap.0.terrain.size * 0.5 - 1.0).max(1.0);
-                    p.x = p.x.clamp(-half, half);
-                    p.z = p.z.clamp(-half, half);
-                    link.cmd(Command::DragTo(p.to_array()));
-                }
-            }
+        // A notch is worth more from far off, where half a meter doesn't show.
+        let notch = (0.01 * d.at.distance(camera.1.translation())).max(0.5);
+        d.lift = (d.lift + lines * notch).clamp(-5.0, LIFT_MOST);
+        if let Some(p) = ray.and_then(|r| carried_to(&snap.0, r, d.lift, d.reach)) {
+            d.at = p;
+            link.cmd(Command::DragTo(p.to_array()));
         }
         return;
     }
@@ -306,34 +437,27 @@ fn use_tool(
     let Some(ray) = ray else {
         return;
     };
-    let filter = |e: Entity| pickable.contains(e);
-    let settings = MeshRayCastSettings::default().with_filter(&filter);
-    let hits: &[(Entity, RayMeshHit)] = ray_cast.cast_ray(ray, &settings);
-    let first = hits.first();
-    let missed = |reach: f32| (tools.tool == Tool::Select).then(|| near_miss(ray, &snap.0.creatures, reach)).flatten();
-    let Some((entity, hit)) = first else {
-        if let Some((id, part, at)) = missed(f32::MAX) {
-            take(&link, &mut tools, id, part, Vec3::ZERO, at);
-        } else if pressed && tools.tool == Tool::Select {
-            link.cmd(Command::Select(None));
+    let target = picker.target(tools.tool, ray, &snap.0);
+    // What's worked on the ground is worked where its marker shows: on the ground under the
+    // cursor, whatever leaves are in between. What's put down can also go on top of a rock.
+    let on_rock = matches!(tools.tool, Tool::Meat | Tool::Rock | Tool::Boulder | Tool::Creature | Tool::Stones)
+        && matches!(target, Some(Target { hit: Hit::Obstacle(_), .. }));
+    let (kind, point) = if matches!(tools.tool, Tool::Select | Tool::Remove) || on_rock {
+        match target {
+            Some(t) => (t.hit, t.point),
+            None => {
+                if tools.tool == Tool::Select {
+                    link.cmd(Command::Select(None));
+                }
+                return;
+            }
         }
-        return;
-    };
-    let kind = if let Ok(p) = parts.get(*entity) {
-        Hit::Creature {
-            id: p.creature,
-            part: p.part,
-        }
-    } else if let Ok(p) = plants.get(*entity) {
-        Hit::Plant(p.0)
-    } else if let Ok(m) = meat.get(*entity) {
-        Hit::Meat(m.0)
-    } else if let Ok(o) = obstacles.get(*entity) {
-        Hit::Obstacle(o.0)
     } else {
-        Hit::Terrain
+        match crate::aim::spot(&snap.0, ray) {
+            Some(p) => (Hit::Terrain, p),
+            None => return,
+        }
     };
-    let point = hit.point;
     if scripted {
         let what = match kind {
             Hit::Creature { id, part } => format!("creature #{id} part {part}"),
@@ -342,12 +466,7 @@ fn use_tool(
             Hit::Obstacle(id) => format!("obstacle #{id}"),
             Hit::Terrain => "terrain".into(),
         };
-        println!("pick-test: pointer hit {what} at {point:.2}");
-        if !matches!(kind, Hit::Creature { .. })
-            && let Some((id, part, _)) = missed(hit.distance)
-        {
-            println!("pick-test: close enough to creature #{id} part {part}, which it takes");
-        }
+        println!("pick-test: pointer takes {what} at {point:.2}");
     }
 
     if painting {
@@ -376,35 +495,28 @@ fn use_tool(
 
     let rng_yaw = (time.elapsed_secs() * 7.31).sin() * std::f32::consts::PI;
     let size = tools.obstacle_size;
+    let mut grip = None;
     match (tools.tool, kind) {
         (Tool::Select, Hit::Creature { id, part }) => {
-            let local = snap
-                .0
-                .creatures
-                .iter()
-                .find(|c| c.id == id)
-                .and_then(|c| c.parts.get(part as usize))
-                .map(|p| Quat::from_array(p.rot).inverse() * (point - Vec3::from_array(p.pos)))
-                .unwrap_or(Vec3::ZERO);
-            take(&link, &mut tools, id, part, local, point);
+            link.cmd(Command::Select(Some(id)));
+            // Held by the spot that was pressed on as it's drawn.
+            let held = snap.0.creatures.iter().find(|c| c.id == id).and_then(|c| {
+                let p = c.parts.get(part as usize)?;
+                let drawn = picker.playback.creature(id, c.parts.len()).map(|d| d.part(part as usize));
+                Some(drawn.unwrap_or((Vec3::from_array(p.pos), Quat::from_array(p.rot))))
+            });
+            let local = held.map_or(Vec3::ZERO, |(pos, rot)| rot.inverse() * (point - pos));
+            let target = (point + Vec3::Y * LIFT).to_array();
+            grip = Some(Command::GrabCreature { creature: id, part: part as usize, local: local.to_array(), target });
         }
         (Tool::Select, Hit::Obstacle(id)) => {
             if let Some(o) = snap.0.obstacles.iter().find(|o| o.id == id && o.dynamic) {
-                let local = Quat::from_array(o.rot).inverse() * (point - Vec3::from_array(o.pos));
-                link.cmd(Command::GrabObstacle {
-                    obstacle: id,
-                    local: local.to_array(),
-                    target: (point + Vec3::Y * 0.5).to_array(),
-                });
-                tools.drag = Some(Drag {
-                    height: point.y + 0.5,
-                });
+                let (pos, rot) = picker.playback.stone(id).unwrap_or((Vec3::from_array(o.pos), Quat::from_array(o.rot)));
+                let local = rot.inverse() * (point - pos);
+                grip = Some(Command::GrabObstacle { obstacle: id, local: local.to_array(), target: (point + Vec3::Y * LIFT).to_array() });
             }
         }
-        (Tool::Select, _) => match missed(hit.distance) {
-            Some((id, part, at)) => take(&link, &mut tools, id, part, Vec3::ZERO, at),
-            None => link.cmd(Command::Select(None)),
-        },
+        (Tool::Select, _) => link.cmd(Command::Select(None)),
         (Tool::Meat, _) => link.cmd(Command::SpawnMeat {
             pos: point.to_array(),
         }),
@@ -467,21 +579,9 @@ fn use_tool(
         (Tool::Quake | Tool::Landfall, _) => tools.summon = Some((tools.tool, point)),
         _ => {}
     }
-}
-
-/// Selects a creature and takes hold of it: by the spot `local` on one of its parts, which is at
-/// `point` in the world.
-fn take(link: &SimLink, tools: &mut ToolState, id: u64, part: u16, local: Vec3, point: Vec3) {
-    link.cmd(Command::Select(Some(id)));
-    link.cmd(Command::GrabCreature {
-        creature: id,
-        part: part as usize,
-        local: local.to_array(),
-        target: (point + Vec3::Y * 0.5).to_array(),
-    });
-    tools.drag = Some(Drag {
-        height: point.y + 0.5,
-    });
+    if let (Some(grab), Some(cursor)) = (grip, cursor) {
+        tools.grip = Some(Grip { grab, point, cursor, since: time.elapsed_secs_f64() });
+    }
 }
 
 fn hotkeys(
@@ -546,6 +646,7 @@ fn pick_test(
     window: Single<&Window, With<PrimaryWindow>>,
     snap: Res<Snap>,
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
+    playback: Res<Playback>,
     mut fake: ResMut<FakePointer>,
     mut start: Local<Option<(u64, Vec3)>>,
     mut from: Local<Vec2>,
@@ -566,7 +667,8 @@ fn pick_test(
             .map(|c| Vec3::from_array(c.parts[0].pos))
     };
     if f == begin {
-        let torso = snap.0.selected.as_ref().and_then(|s| torso_of(s.id));
+        // Pressed on where it's drawn, like anybody would.
+        let torso = snap.0.selected.as_ref().and_then(|s| playback.torso(s.id).or_else(|| torso_of(s.id)));
         *from = torso.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()).unwrap_or(center);
         fake.pos = Some(*from);
         fake.just_pressed = true;
@@ -634,9 +736,70 @@ pub mod tests {
     }
 
     #[test]
+    fn a_runner_is_picked_where_it_is_drawn() {
+        use bevy::ecs::system::RunSystemOnce;
+        // Drawn at the start, while the world has it 5 m further on already.
+        let at = |x: f32| vec![creature(7, Vec3::new(x, 0.0, 0.0))];
+        let mut world = World::new();
+        world.insert_resource(Snap(std::sync::Arc::new(evolve_sim::Snapshot { creatures: at(0.0), ..Default::default() })));
+        world.init_resource::<Time>();
+        world.init_resource::<Playback>();
+        world.run_system_once(crate::playback::play).unwrap();
+        let down = |x: f32| Ray3d::new(Vec3::new(x, 20.0, 0.0), Dir3::NEG_Y);
+        let got = |x: f32| near_miss(down(x), &at(5.0), 40.0, world.resource::<Playback>()).map(|h| h.0);
+        assert_eq!((got(0.0), got(5.0)), (Some(7), None));
+    }
+
+    #[test]
+    fn a_hill_hides_what_is_well_behind_it() {
+        let at = |far: f32| Some((Some(Entity::PLACEHOLDER), Vec3::ZERO, far));
+        let ground = |far: f32| Some((None, Vec3::ZERO, far));
+        let takes = |t, g| nearer(t, g).map(|s: Struck| s.0.is_some());
+        assert_eq!(takes(at(20.0), ground(40.0)), Some(true));
+        assert_eq!(takes(at(20.2), ground(20.0)), Some(true), "a foot in the grass");
+        assert_eq!(takes(at(60.0), ground(40.0)), Some(false));
+        assert_eq!((takes(at(9.0), None), takes(None, ground(9.0)), takes(None, None)), (Some(true), Some(false), None));
+    }
+
+    #[test]
+    fn a_click_does_not_pick_a_creature_up() {
+        let g = Grip { grab: Command::Release, point: Vec3::ZERO, cursor: Vec2::new(400.0, 300.0), since: 10.0 };
+        let at = |x: f32| Some(Vec2::new(400.0 + x, 300.0));
+        assert!(!g.held(at(0.0), 0.0, 10.1), "a click");
+        assert!(!g.held(at(3.0), 0.0, 10.2), "by an unsteady hand");
+        assert!(g.held(at(8.0), 0.0, 10.05), "a drag, at once");
+        assert!(g.held(at(0.0), 1.0, 10.05), "lifted with the wheel");
+        assert!(g.held(at(0.0), 0.0, 10.4), "held still");
+    }
+
+    #[test]
+    fn what_is_carried_stays_over_the_ground_under_the_cursor() {
+        let p = evolve_sim::SimParams { world_size: 80.0, terrain_resolution: 65, ..Default::default() };
+        let mut snap = evolve_sim::Snapshot { params: p.clone(), ..Default::default() };
+        snap.terrain = std::sync::Arc::new(evolve_sim::terrain::Terrain::generate(&p, 1));
+        let t = snap.terrain.clone();
+        let eye = Vec3::new(0.0, 45.0, 55.0);
+        let toward = |x: f32, z: f32| Ray3d::new(eye, Dir3::new(Vec3::new(x, t.height_at(x, z), z) - eye).unwrap());
+        for (x, z) in [(0.0, 0.0), (-20.0, 10.0), (25.0, -30.0), (10.0, 20.0)] {
+            for lift in [0.5, 6.0, 30.0] {
+                let p = carried_to(&snap, toward(x, z), lift, 300.0).expect("over the ground");
+                let top = t.height_at(p.x, p.z).max(t.water_surface(p.x, p.z, snap.params.water_level));
+                assert!((p.y - top - lift).abs() < 0.6, "{lift} m up at {p}, {} over it", p.y - top);
+            }
+            // Lowered past the bottom, it rests on it.
+            let p = carried_to(&snap, toward(x, z), -5.0, 300.0).unwrap();
+            assert!(p.y >= t.height_at(p.x, p.z) + 0.29);
+        }
+        // Dragged off the island it stays at its edge, and toward the sky it stays where it was.
+        let off = carried_to(&snap, Ray3d::new(eye, Dir3::new(Vec3::new(3.0, -0.6, -1.0)).unwrap()), 0.5, 300.0);
+        assert!(off.is_none_or(|p| p.x.abs() <= t.half() && p.z.abs() <= t.half()));
+        assert!(carried_to(&snap, Ray3d::new(eye, Dir3::Y), 0.5, 300.0).is_none());
+    }
+
+    #[test]
     fn a_click_just_beside_a_far_creature_takes_it() {
         let ray = Ray3d::new(Vec3::ZERO, Dir3::NEG_Z);
-        let got = |c: &[CreatureView], reach: f32| near_miss(ray, c, reach).map(|h| h.0);
+        let got = |c: &[CreatureView], reach: f32| near_miss(ray, c, reach, &Playback::default()).map(|h| h.0);
         // Half a meter beside it: a few pixels from 100 m, a good way off from 5 m.
         assert_eq!(got(&[creature(1, Vec3::new(0.8, 0.0, -100.0))], 200.0), Some(1));
         assert_eq!(got(&[creature(1, Vec3::new(0.8, 0.0, -5.0))], 200.0), None);

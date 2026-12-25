@@ -1,6 +1,7 @@
 //! evolve: a 3D evolution simulator. The world runs on its own thread (evolve-sim); this crate
 //! draws it with Bevy on the GPU and lets the user poke at it.
 
+mod aim;
 mod audio;
 mod brain3d;
 mod camera;
@@ -16,6 +17,7 @@ mod help;
 mod load_view;
 mod miracles;
 mod neural_view;
+mod news;
 mod observatory;
 mod playback;
 mod preview;
@@ -289,6 +291,8 @@ fn main() -> AppExit {
                         },
                         ..default()
                     }),
+                    // The interface asks first (ui.rs): the world goes with the window.
+                    close_when_requested: false,
                     ..default()
                 })
                 .set(RenderPlugin {

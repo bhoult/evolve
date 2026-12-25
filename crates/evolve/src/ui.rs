@@ -9,7 +9,8 @@ use std::time::SystemTime;
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
-use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
+use bevy::window::{PrimaryWindow, WindowCloseRequested};
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use egui_plot::{Line, Plot, PlotPoint, PlotPoints};
 use evolve_sim::brain::{input_label, output_label};
@@ -24,6 +25,8 @@ use crate::audio::SoundSettings;
 use crate::camera::OrbitCam;
 use crate::director::Director;
 use crate::env::{GraphicsSettings, ShadowQuality};
+use crate::guard::{RESCUED, is_rescued};
+use crate::news::{News, size_text, world_name};
 use crate::settings::{AppSettings, LowPriority};
 use crate::preview::{PREVIEW_SIZE, Sketch, ZooPreview, sketch};
 use crate::sync::{ColorMode, ViewSettings};
@@ -89,6 +92,26 @@ pub struct UiState {
     /// Body plans of zoo creatures, read as their rows come into view.
     sketches: Sketches,
     reports: crate::reports::Reports,
+    news: News,
+    /// The world has been seen, and a newcomer greeted.
+    greeted: bool,
+    /// Following with nothing selected: since when (real seconds), and how many times the world
+    /// has been heard from since (the latest snapshot's address tells one from the next).
+    follow_lost: Option<(f64, u32, usize)>,
+    /// The creature that was selected last frame, and in which world.
+    was_selected: (Option<u64>, u64),
+    /// The window was asked to close, and whether to go once the world is saved.
+    quitting: Option<Quitting>,
+}
+
+/// On the way out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Quitting {
+    /// Asking whether to save first.
+    Asked,
+    /// Going once the world is on the disk.
+    WhenSaved,
+    Now,
 }
 
 /// A finished sketch: (zoo id, its body plan, or None if the genome is unreadable).
@@ -178,15 +201,21 @@ const ZOO_COLUMNS: [f32; 8] = [92.0, 172.0, 48.0, 56.0, 58.0, 46.0, 54.0, 56.0];
 /// Height of a zoo table row (the body sketch's).
 const ZOO_ROW: f32 = 46.0;
 
+/// The columns of the zoo's table, with their widths: in a narrow window without those that are
+/// told beside it of the one picked.
+fn zoo_columns(narrow: bool) -> impl Iterator<Item = (usize, f32)> {
+    ZOO_COLUMNS.into_iter().enumerate().filter(move |(k, _)| !(narrow && (3..=5).contains(k)))
+}
+
 /// One zoo table row: `cell` fills each column in turn.
-fn zoo_row(ui: &mut egui::Ui, height: f32, stripe: bool, mut cell: impl FnMut(usize, &mut egui::Ui)) {
-    let width: f32 = ZOO_COLUMNS.iter().sum();
+fn zoo_row(ui: &mut egui::Ui, narrow: bool, height: f32, stripe: bool, mut cell: impl FnMut(usize, &mut egui::Ui)) {
+    let width: f32 = zoo_columns(narrow).map(|c| c.1).sum();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     if stripe {
         ui.painter().rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
     }
     let mut x = rect.left();
-    for (k, w) in ZOO_COLUMNS.into_iter().enumerate() {
+    for (k, w) in zoo_columns(narrow) {
         let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, height));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -247,6 +276,11 @@ impl Default for UiState {
             brain: BrainView::default(),
             sketches: Sketches::default(),
             reports: Default::default(),
+            news: News::default(),
+            greeted: false,
+            follow_lost: None,
+            was_selected: (None, 0),
+            quitting: None,
         }
     }
 }
@@ -257,7 +291,14 @@ impl Plugin for UiPlugin {
             .init_resource::<KeysInUse>()
             .add_systems(
                 EguiPrimaryContextPass,
-                (theme::install, ui_system.run_if(|args: Res<crate::Args>| !args.no_ui), busy_banner, keys_in_use).chain(),
+                (
+                    theme::install,
+                    ui_system.run_if(|args: Res<crate::Args>| !args.no_ui),
+                    crate::aim::draw,
+                    busy_banner,
+                    keys_in_use,
+                )
+                    .chain(),
             )
             .add_systems(Startup, |args: Res<crate::Args>, mut st: ResMut<UiState>| {
                 st.show_zoo = args.zoo;
@@ -272,13 +313,13 @@ impl Plugin for UiPlugin {
                 st.show_genome = args.genome_view;
             })
             .add_systems(PreUpdate, interface_scale)
-            .add_systems(Update, shortcuts.run_if(keys_free));
+            .add_systems(Update, (shortcuts.run_if(keys_free), ask_before_quitting));
     }
 }
 
 /// What the interface wants the keyboard for, as of the last frame drawn: a press is meant for
 /// what was on screen then.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Debug)]
 pub struct KeysInUse {
     /// A text field, or a number being typed in: every key is its.
     pub typing: bool,
@@ -295,6 +336,16 @@ pub fn keys_free(in_use: Res<KeysInUse>, keys: Res<ButtonInput<KeyCode>>) -> boo
 }
 
 impl KeysInUse {
+    fn of(ctx: &egui::Context) -> Self {
+        let focused = ctx.memory(|m| m.focused());
+        Self {
+            // Only a text field keeps a cursor under its id.
+            typing: focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some()),
+            control: focused.is_some(),
+            dismissable: focused.is_some() || ctx.is_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some()),
+        }
+    }
+
     pub fn free(&self, keys: &ButtonInput<KeyCode>) -> bool {
         use KeyCode::*;
         !self.typing && !keys.any_pressed([ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight])
@@ -302,12 +353,7 @@ impl KeysInUse {
 }
 
 fn keys_in_use(mut contexts: EguiContexts, mut in_use: ResMut<KeysInUse>) -> Result {
-    let ctx = contexts.ctx_mut()?;
-    let focused = ctx.memory(|m| m.focused());
-    // Only a text field keeps a cursor under its id.
-    in_use.typing = focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some());
-    in_use.control = focused.is_some();
-    in_use.dismissable = focused.is_some() || ctx.is_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some());
+    *in_use = KeysInUse::of(contexts.ctx_mut()?);
     Ok(())
 }
 
@@ -323,7 +369,7 @@ fn fitting_scale(picked: f32, window_width: f32) -> f32 {
 /// Draws the interface as big as the settings ask, where it fits.
 fn interface_scale(
     settings: Res<AppSettings>,
-    window: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    window: Query<&Window, With<PrimaryWindow>>,
     mut st: ResMut<UiState>,
     mut contexts: Query<&mut bevy_egui::EguiContextSettings, With<bevy_egui::PrimaryEguiContext>>,
 ) {
@@ -364,14 +410,59 @@ fn unix_time() -> u64 {
         .unwrap_or(0)
 }
 
-fn take_screenshot(commands: &mut Commands, link: &SimLink) {
+/// Saves a picture of the window as it is, whoever is selected and whatever is open.
+fn take_screenshot(commands: &mut Commands) {
     let dir = screenshot_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("evolve-{}.png", unix_time()));
-    link.cmd(Command::Select(None));
+    let said = format!("Picture saved in {}: {}", dir.display(), path.file_name().unwrap_or_default().to_string_lossy());
     commands
         .spawn(Screenshot::primary_window())
-        .observe(save_to_disk(path));
+        .observe(save_to_disk(path))
+        // Said once it's taken, so as not to be in it.
+        .observe(move |_: On<ScreenshotCaptured>, time: Res<Time<Real>>, mut st: ResMut<UiState>| {
+            st.news.tell(said.clone(), time.elapsed_secs_f64());
+        });
+}
+
+/// Saves the world to `path`, unless the last save is still being written.
+fn save_world(link: &SimLink, news: &mut News, path: PathBuf, real: f64) {
+    if news.save_asked(&path, real) {
+        link.0.send(Control::Save(path));
+    }
+}
+
+/// Seconds of a world that may be lost without a question when the window is closed.
+const LOSE_AT_MOST: f64 = 120.0;
+
+/// Closing the window ends the world in it, so that asks first, unless it was saved (or begun)
+/// only just now. Closing it once more goes at once.
+fn ask_before_quitting(
+    mut asked: MessageReader<WindowCloseRequested>,
+    window: Query<(), With<PrimaryWindow>>,
+    args: Res<crate::Args>,
+    link: Res<SimLink>,
+    time: Res<Time<Real>>,
+    mut st: ResMut<UiState>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let real = time.elapsed_secs_f64();
+    if asked.read().any(|a| window.contains(a.window)) {
+        let loading = link.0.busy().is_some_and(|(what, _)| what.starts_with("Loading"));
+        let nothing_lost = args.no_ui || loading || !link.0.alive() || st.news.unsaved_for(real) < LOSE_AT_MOST;
+        st.quitting = Some(if nothing_lost || st.quitting.is_some() { Quitting::Now } else { Quitting::Asked });
+    }
+    match st.quitting {
+        // (The simulation finishes writing a save before it stops.)
+        Some(Quitting::Now) => {
+            exit.write(AppExit::Success);
+        }
+        Some(Quitting::WhenSaved) if !st.news.is_saving(real) => {
+            // Written, or it failed: then the world is still here, and the news says why.
+            st.quitting = (st.news.unsaved_for(real) < LOSE_AT_MOST).then_some(Quitting::Now);
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -417,13 +508,22 @@ fn shortcuts(
         link.0.send(Control::Speed(SPEEDS[i.saturating_sub(1)].0));
     }
     if keys.just_pressed(KeyCode::F5) {
-        link.0.send(Control::Save(quicksave_path()));
+        save_world(&link, &mut st.news, quicksave_path(), now);
     }
     if keys.just_pressed(KeyCode::F9) {
-        link.0.send(Control::Load(quicksave_path()));
+        let path = quicksave_path();
+        if st.confirm_load.as_ref() == Some(&path) {
+            // Pressed again at the question: yes.
+            st.confirm_load = None;
+            link.0.send(Control::Load(path));
+        } else if path.exists() {
+            st.confirm_load = Some(path);
+        } else {
+            st.news.tell("No quick save yet: F5 makes one", now);
+        }
     }
     if keys.just_pressed(KeyCode::F12) {
-        take_screenshot(&mut commands, &link);
+        take_screenshot(&mut commands);
     }
     if keys.just_pressed(KeyCode::KeyH) {
         st.show_help = !st.show_help;
@@ -443,24 +543,34 @@ fn busy_banner(
     st: Res<UiState>,
     time: Res<Time<Real>>,
     mut seen: Local<(usize, f64)>,
+    mut doing: Local<Option<String>>,
 ) -> Result {
     let now = time.elapsed_secs_f64();
     let latest = std::sync::Arc::as_ptr(&snap.0) as usize;
     if latest != seen.0 {
         *seen = (latest, now);
+        *doing = None;
     }
     let still = now - seen.1;
     let text = match link.0.busy() {
-        Some((what, for_)) => format!("{what}… {:.0} s", for_.as_secs_f32()),
+        // It has stopped for good, which the toolbar says.
+        _ if !link.0.alive() => return Ok(()),
+        Some((what, for_)) => {
+            let text = format!("{what}… {:.0} s", for_.as_secs_f32());
+            *doing = Some(what);
+            text
+        }
         None if st.pause_asked.is_some_and(|t| now - t < PAUSE_CONFIRM) && !snap.0.paused => "Press Space again to pause".to_string(),
-        None if still > 1.5 && !snap.0.paused => format!("The simulation is busy… {still:.0} s"),
+        None if st.quitting == Some(Quitting::WhenSaved) => "Closing once the world is saved…".to_string(),
+        // What it was at still holds it up: a world just loaded isn't on screen at once.
+        None if still > 1.5 && !snap.0.paused => format!("{}… {still:.0} s", doing.as_deref().unwrap_or("The simulation is busy")),
         None => return Ok(()),
     };
     let ctx = contexts.ctx_mut()?;
     // Under the toolbar, or the director's clock, and the paused notice.
     let free = ctx.available_rect().top() - ctx.content_rect().top();
     let top = if free > 0.0 { free + 10.0 } else { theme::below_clock(ctx) } + if snap.0.paused { 44.0 } else { 0.0 };
-    egui::Area::new(egui::Id::new("busy banner")).anchor(egui::Align2::CENTER_TOP, [0.0, top]).show(ctx, |ui| {
+    egui::Area::new(egui::Id::new("busy banner")).anchor(egui::Align2::CENTER_TOP, [0.0, top]).interactable(false).show(ctx, |ui| {
         theme::overlay_frame().show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.label(egui::RichText::new(text).size(18.0).color(theme::BRIGHT));
@@ -483,50 +593,82 @@ fn ui_system(
     mut gfx: ResMut<GraphicsSettings>,
     mut app_settings: ResMut<AppSettings>,
     diag: Res<DiagnosticsStore>,
-    time: Res<Time>,
+    (time, real): (Res<Time>, Res<Time<Real>>),
     mut rec: ResMut<crate::recording::Recorder>,
 ) -> Result {
     let _cost = crate::FrameCost::start("ui_system");
     let ctx = contexts.ctx_mut()?;
-    let snap = &*snap.0;
-    let st = &mut *st;
-    let now = time.elapsed_secs_f64();
-    if now > st.hold_params_until && snap.terrain.res >= 3 {
-        st.params = snap.params.clone();
-    }
     let fps = diag
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
+    let clock = Clock { now: time.elapsed_secs_f64(), real: real.elapsed_secs_f64(), fps };
+    interface(
+        ctx, &snap.0, &link, &mut st, &mut tools, &mut view, &mut cam, &mut preview, &mut director, &mut sound, &mut gfx, &mut app_settings, &mut rec,
+        clock,
+    );
+    Ok(())
+}
+
+/// The time as the interface tells it, and how fast frames are drawn.
+#[derive(Clone, Copy)]
+struct Clock {
+    /// The app's own time, which waits when a frame takes long, s.
+    now: f64,
+    /// The time on the wall, s.
+    real: f64,
+    fps: f64,
+}
+
+/// The whole interface, over a picture `ctx` wide and high.
+#[allow(clippy::too_many_arguments)]
+fn interface(
+    ctx: &mut egui::Context,
+    snap: &Snapshot,
+    link: &SimLink,
+    st: &mut UiState,
+    tools: &mut ToolState,
+    view: &mut ViewSettings,
+    cam: &mut OrbitCam,
+    preview: &mut ZooPreview,
+    director: &mut Director,
+    sound: &mut SoundSettings,
+    gfx: &mut GraphicsSettings,
+    app_settings: &mut AppSettings,
+    rec: &mut crate::recording::Recorder,
+    clock: Clock,
+) {
+    let Clock { now, real, fps } = clock;
+    if now > st.hold_params_until && snap.terrain.res >= 3 {
+        st.params = snap.params.clone();
+    }
+    st.news.follow(&snap.events, real);
+    st.news.follow_recorder(rec.fresh_notice(), real);
+    if !st.greeted && !snap.creatures.is_empty() {
+        st.greeted = true;
+        let saves = save::list(&save::default_dir());
+        if let Some((path, at)) = to_offer(&saves, &snap.events) {
+            let age = SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs());
+            st.news.rescued(&world_name(&path.to_string_lossy()), &ago(age), real);
+        } else if saves.is_empty() {
+            st.news.greet(real);
+        }
+    }
+    mind_the_selected(snap, st, cam, link.0.busy().is_some(), real);
+    questions(ctx, link, st, real);
 
     if director.active && !director.panels {
-        director_overlay(ctx, &mut director, &mut sound, &mut rec, now);
-        clock(ctx, snap);
-        st.brain.ask(&link, None);
-        return Ok(());
+        director_overlay(ctx, director, sound, rec, now);
+        world_clock(ctx, snap);
+        st.brain.ask(link, None);
+        st.news.show(ctx, real, true, director.caption.is_some());
+        return;
     }
-    toolbar(ctx, snap, &link, st, &mut tools, &mut view, &mut cam, &mut director, &mut sound, &mut rec, fps);
-    if st.confirm_new_world
-        && let Some(yes) = confirm(
-            ctx,
-            "new world",
-            "Start a new world?",
-            "This world and everything living in it will be gone (save it first to keep it). The new one is made from the current parameters.",
-            "Start over",
-        )
-    {
-        if yes {
-            link.0.send(Control::NewWorld(Box::new(st.params.clone())));
-        }
-        st.confirm_new_world = false;
-    }
-    // The log goes in first, across the whole width, so the side panels and the windows over them
-    // all end above it.
-    events_panel(ctx, snap, rec.fresh_notice());
-    params_panel(ctx, &link, st, now);
-    stats_panel(ctx, snap, st, fps, &link, &mut cam);
+    toolbar(ctx, snap, link, st, tools, view, cam, director, sound, rec, fps);
+    params_panel(ctx, link, st, now);
+    stats_panel(ctx, snap, st, clock, link, cam);
     if director.active {
-        director_overlay(ctx, &mut director, &mut sound, &mut rec, now);
+        director_overlay(ctx, director, sound, rec, now);
     }
     if snap.paused {
         // Just below the toolbar, however many rows it takes.
@@ -543,7 +685,7 @@ fn ui_system(
         // The brain view opens by itself while following, unless closed for this creature.
         let brain_shown = st.show_brain || (cam.follow && st.brain_closed_for != Some(sel.id));
         let mut show_brain = brain_shown;
-        if !inspector(ctx, sel, &link, &mut cam, &mut show_brain, &mut st.show_genome) {
+        if !inspector(ctx, sel, link, cam, &mut show_brain, &mut st.show_genome) {
             link.cmd(Command::Select(None));
             cam.follow = false;
             st.let_go = Some(sel.id);
@@ -567,14 +709,97 @@ fn ui_system(
             }
         }
     }
-    st.brain.ask(&link, brain_wants);
-    saves_window(ctx, &link, st, now);
-    settings_window(ctx, snap, st.window_width, &mut st.show_settings, &mut app_settings, &mut gfx);
+    st.brain.ask(link, brain_wants);
+    saves_window(ctx, link, st, real);
+    settings_window(ctx, snap, st.window_width, &mut st.show_settings, app_settings, gfx);
     crate::load_view::load_window(ctx, &mut st.load);
-    zoo_window(ctx, snap, &link, st, &mut tools, &mut preview);
+    zoo_window(ctx, snap, link, st, tools, preview);
     crate::help::help_window(ctx, &mut st.show_help, &mut st.help_topic, &st.params);
     crate::reports::reports_window(ctx, &mut st.reports, snap.world_uid, now);
-    Ok(())
+    st.news.show(ctx, real, false, director.active && director.caption.is_some());
+}
+
+/// Seconds to follow nothing before giving up, and how many snapshots: a selection takes the world
+/// a moment, and a big world's moments are long.
+const FOLLOW_NOTHING: (f64, u32) = (1.0, 5);
+
+/// Says so when the selected creature is gone, and stops following nothing: left on, the camera
+/// would leap to the next creature clicked, however long after.
+fn mind_the_selected(snap: &Snapshot, st: &mut UiState, cam: &mut OrbitCam, busy: bool, real: f64) {
+    let selected = snap.selected.as_ref().map(|s| s.id);
+    let (was, epoch) = std::mem::replace(&mut st.was_selected, (selected, snap.world_epoch));
+    if let (Some(id), None) = (was, selected)
+        && epoch == snap.world_epoch
+        && !snap.creatures.iter().any(|c| c.id == id)
+    {
+        st.news.tell(format!("#{id} is no more"), real);
+    }
+    if was.is_none() && selected.is_some() {
+        st.news.greeted();
+    }
+    // (While it saves or loads, the world has no time to hear who was clicked.)
+    if selected.is_some() || !cam.follow || busy {
+        st.follow_lost = None;
+        return;
+    }
+    let here = std::ptr::from_ref(snap) as usize;
+    let (since, heard, latest) = st.follow_lost.unwrap_or((real, 0, here));
+    let heard = heard + (latest != here) as u32;
+    st.follow_lost = Some((since, heard, here));
+    if was.is_some() || real - since > FOLLOW_NOTHING.0 && heard >= FOLLOW_NOTHING.1 {
+        cam.follow = false;
+        if was.is_none() {
+            st.news.tell("Nothing to follow: click a creature first", real);
+        }
+    }
+}
+
+/// The questions asked before a world is lost, over whatever is on screen.
+fn questions(ctx: &egui::Context, link: &SimLink, st: &mut UiState, real: f64) {
+    if st.confirm_new_world
+        && let Some(yes) = confirm(
+            ctx,
+            "new world",
+            "Start a new world?",
+            &format!("This world and everything living in it will be gone. {} The new one is made from the current parameters.", st.news.kept_text(real)),
+            "Start over",
+        )
+    {
+        if yes {
+            link.0.send(Control::NewWorld(Box::new(st.params.clone())));
+        }
+        st.confirm_new_world = false;
+    }
+    if let Some(path) = st.confirm_load.clone() {
+        let quick = path == quicksave_path();
+        let name = if quick { "the quick save".to_string() } else { world_name(&path.to_string_lossy()) };
+        let from = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        let about = from.map_or(String::new(), |(at, size)| {
+            let age = SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs());
+            format!("It's from {} ({}). ", ago(age), size_text(size as f64 / 1e6))
+        });
+        let text = format!("{about}The world on screen will be replaced. {}", st.news.kept_text(real));
+        let yes = if quick { "Load (F9)" } else { "Load" };
+        if let Some(yes) = confirm(ctx, "load world", &format!("Load {name}?"), &text, yes) {
+            if yes {
+                link.0.send(Control::Load(path));
+            }
+            st.confirm_load = None;
+        }
+    }
+    if st.quitting == Some(Quitting::Asked) {
+        let instead = if quicksave_path().exists() { ", in place of the last one" } else { "" };
+        let text = format!("The world on screen goes with it. {} Saving it here makes it the quick save (F5){instead}.", st.news.kept_text(real));
+        match ask(ctx, "quit", "Quit evolve?", &text, &["Save and quit", "Quit without saving"]) {
+            Some(Some(0)) => {
+                save_world(link, &mut st.news, quicksave_path(), real);
+                st.quitting = Some(Quitting::WhenSaved);
+            }
+            Some(Some(_)) => st.quitting = Some(Quitting::Now),
+            Some(None) => st.quitting = None,
+            None => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -661,6 +886,10 @@ fn toolbar(
         let right_id = egui::Id::new("toolbar right width");
         let mut right_width = ui.ctx().data(|d| d.get_temp::<f32>(right_id)).unwrap_or(0.0);
         let mut wrapped = false;
+        // The clock's width is last frame's, as only drawing it tells.
+        let clock_id = egui::Id::new("toolbar clock width");
+        let clock_width = ui.ctx().data(|d| d.get_temp::<f32>(clock_id)).unwrap_or(180.0);
+        let mut clock_shown = false;
         ui.horizontal(|ui| {
             let (label, tip) = if snap.paused {
                 ("▶ Run", "Run the world (Space)")
@@ -691,10 +920,13 @@ fn toolbar(
                 snap.steps_per_sec / 60.0,
                 fps
             ));
-            ui.add(egui::Label::new(pace.weak()).truncate()).on_hover_text(format!(
-                "How long this world has run, in simulated time; how fast it runs now ({:.0} physics steps a second, 60 a simulated second); and frames drawn a second",
-                snap.steps_per_sec
-            ));
+            ui.add(egui::Label::new(pace.weak()).truncate()).on_hover_ui(|ui| {
+                ui.label(format!(
+                    "How long this world has run, in simulated time; how fast it runs now ({:.0} physics steps a second, 60 a simulated second); and frames drawn a second.",
+                    snap.steps_per_sec
+                ));
+                ui.label(what_takes_the_time(snap));
+            });
             if let Some(low) = snap.low_priority.as_ref().filter(|s| s.share < 1.0 || s.gpu_given_back) {
                 ui.add(egui::Label::new(format!("Low priority {:.0}%", low.share * 100.0)).truncate()).on_hover_text(low.to_string());
             }
@@ -704,6 +936,13 @@ fn toolbar(
                 right_width = ui.with_layout(row, |ui| both(ui, &mut windows, &mut world)).inner + 8.0;
             } else {
                 wrapped = true;
+                // That leaves room up here for the clock, which would else take a row below.
+                let spare = ui.available_width() - clock_width;
+                if spare > 0.0 {
+                    ui.add_space(spare);
+                    toolbar_clock(ui, snap, clock_id);
+                    clock_shown = true;
+                }
             }
         });
         if wrapped {
@@ -789,8 +1028,11 @@ fn toolbar(
                         ui.selectable_value(&mut view.color_mode, m, m.label());
                     }
                 });
-            ui.toggle_value(&mut cam.follow, "Follow selected")
-                .on_hover_text("Keep the camera on the selected creature (F)");
+            let any = snap.selected.is_some() || cam.follow;
+            ui.add_enabled_ui(any, |ui| ui.toggle_value(&mut cam.follow, "Follow selected"))
+                .inner
+                .on_hover_text("Keep the camera on the selected creature (F)")
+                .on_disabled_hover_text("Click a creature first: this keeps the camera on it (F)");
             if let Some((_, name, count)) = &tools.zoo_place {
                 ui.separator();
                 ui.colored_label(
@@ -798,27 +1040,31 @@ fn toolbar(
                     format!("Click the ground to drop {count} × {name} (Esc cancels)"),
                 );
             }
-            // The clock at the right end, or on a row of its own when there's no room left. Its
-            // width is last frame's, as only drawing it tells.
-            let id = egui::Id::new("toolbar clock width");
-            let width = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(180.0);
-            let spare = ui.available_size_before_wrap().x - width;
+            // The clock at the right end, or on a row of its own when there's no room left.
+            if clock_shown {
+                return;
+            }
+            let spare = ui.available_size_before_wrap().x - clock_width;
             if spare > 0.0 {
                 ui.add_space(spare);
             } else {
                 ui.end_row();
-                ui.add_space((ui.available_size_before_wrap().x - width).max(0.0));
+                ui.add_space((ui.available_size_before_wrap().x - clock_width).max(0.0));
             }
-            let time = snap.weather.time_of_day.rem_euclid(1.0);
-            let from = ui.cursor().left();
-            ui.spacing_mut().item_spacing.x = 10.0;
-            theme::clock_row(ui, time, snap.day);
-            // It wrapped, being wider than last frame: start again from a width that's sure to do.
-            let width = ui.cursor().left() - from + 4.0;
-            let width = if width > 100.0 { width } else { 300.0 };
-            ui.ctx().data_mut(|d| d.insert_temp(id, width));
+            toolbar_clock(ui, snap, clock_id);
         });
     });
+}
+
+/// The world's clock in the toolbar; keeps how wide it is under `id`.
+fn toolbar_clock(ui: &mut egui::Ui, snap: &Snapshot, id: egui::Id) {
+    let from = ui.cursor().left();
+    ui.spacing_mut().item_spacing.x = 10.0;
+    theme::clock_row(ui, snap.weather.time_of_day.rem_euclid(1.0), snap.day);
+    // It wrapped, being wider than last frame: start again from a width that's sure to do.
+    let width = ui.cursor().left() - from + 4.0;
+    let width = if width > 100.0 { width } else { 300.0 };
+    ui.ctx().data_mut(|d| d.insert_temp(id, width));
 }
 
 /// Two parts of the toolbar with a line between them; how wide they are.
@@ -840,36 +1086,59 @@ fn window_toggle(ui: &mut egui::Ui, open: &mut bool, label: &str, tip: &str) -> 
 /// Asks before something that can't be undone, in a dialog over everything else: Some(true) once
 /// confirmed, Some(false) once cancelled (Cancel, Esc, or a click outside), None while it waits.
 fn confirm(ctx: &egui::Context, id: &str, title: &str, text: &str, yes: &str) -> Option<bool> {
+    ask(ctx, id, title, text, &[yes]).map(|a| a.is_some())
+}
+
+/// A question with these answers and Cancel: Some(Some(which)) once answered, Some(None) once
+/// cancelled, None while it waits.
+fn ask(ctx: &egui::Context, id: &str, title: &str, text: &str, answers: &[&str]) -> Option<Option<usize>> {
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::new(id)).frame(egui::Frame::window(&ctx.style()).inner_margin(18.0)).show(ctx, |ui| {
-        ui.set_max_width(420.0);
+        ui.set_max_width(420.0f32.min(ctx.content_rect().width() - 60.0));
         ui.heading(title);
         ui.add_space(4.0);
         ui.label(text);
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button(yes).clicked() {
-                answer = Some(true);
+        ui.horizontal_wrapped(|ui| {
+            for (k, a) in answers.iter().enumerate() {
+                if ui.button(*a).clicked() {
+                    answer = Some(Some(k));
+                }
             }
             if ui.button("Cancel").clicked() {
-                answer = Some(false);
+                answer = Some(None);
             }
         });
     });
     if answer.is_none() && modal.should_close() {
-        answer = Some(false);
+        answer = Some(None);
     }
     answer
 }
 
 /// How long ago something was saved, from its age in seconds.
-fn ago(secs: u64) -> String {
+pub(crate) fn ago(secs: u64) -> String {
     match secs {
         s if s < 120 => format!("{s} s ago"),
         s if s < 7200 => format!("{} min ago", s / 60),
         s if s < 2 * 86400 => format!("{} h ago", s / 3600),
         s => format!("{} days ago", s / 86400),
     }
+}
+
+/// Why the world runs no faster: what's asked of it, and what each step of it goes on.
+fn what_takes_the_time(snap: &Snapshot) -> String {
+    let pace = snap.steps_per_sec / 60.0;
+    let asked = match snap.speed {
+        _ if snap.paused => "It's paused.".to_string(),
+        s if s > 0.0 && pace > 0.9 * s => format!("It keeps up with the {s}× asked for."),
+        s if s > 0.0 => format!("{s}× is asked for, and this is what the computer manages."),
+        _ => "It runs as fast as the computer can.".to_string(),
+    };
+    let mut parts: Vec<(&str, f32)> = evolve_sim::sim::PHASE_NAMES.iter().copied().zip(snap.perf.phases.iter().copied()).filter(|p| p.1 >= 0.05).collect();
+    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let most: Vec<String> = parts.iter().take(3).map(|(n, ms)| format!("{} {ms:.1} ms", n.trim())).collect();
+    if most.is_empty() { asked } else { format!("{asked} Most of a step goes on {}.", most.join(", ")) }
 }
 
 fn fmt_time(t: f64) -> String {
@@ -1234,7 +1503,7 @@ fn stats_panel(
     ctx: &mut egui::Context,
     snap: &Snapshot,
     st: &mut UiState,
-    fps: f64,
+    clock: Clock,
     link: &SimLink,
     cam: &mut OrbitCam,
 ) {
@@ -1259,6 +1528,7 @@ fn stats_panel(
                     row("Plants", format!("{}", snap.plants.len()));
                     row("Meat", format!("{}", snap.meat.len()));
                     row("Rocks and stones", format!("{}", snap.obstacles.len()));
+                    row("Land", format!("{:.0} m, {} points a side", snap.terrain.size, snap.terrain.res));
                     row("Born / from sky", format!("{} / {}", s.births, s.rained));
                     let deaths: Vec<String> = [
                         (s.deaths_starved, "starved"),
@@ -1298,6 +1568,7 @@ fn stats_panel(
                     });
                     history_plot(ui, &snap.history, st.plot, &mut st.history);
                 });
+                section(ui, "events", "Events", |ui| st.news.list(ui, clock.real));
                 // For whoever tunes the program, so folded away until asked for.
                 theme::section(ui, "performance", "Performance", false, false, |ui| {
                     window_toggle(
@@ -1310,7 +1581,7 @@ fn stats_panel(
                     let total_steps: f32 = snap.worlds.iter().map(|w| w.steps_per_sec).sum();
                     let p = &snap.perf;
                     let mut row = |k: &str, v: String| theme::fact(ui, k, v);
-                    row("Render", format!("{fps:.0} fps"));
+                    row("Render", format!("{:.0} fps", clock.fps));
                     row(
                         "CPU",
                         format!(
@@ -1435,23 +1706,6 @@ fn history_plot(ui: &mut egui::Ui, h: &[Sample], kind: PlotKind, lines: &mut His
                 p.line(Line::new(*name, PlotPoints::Borrowed(points)).color(*color).width(1.5));
             }
         });
-}
-
-/// The world's latest events, and news about a recording.
-fn events_panel(ctx: &mut egui::Context, snap: &Snapshot, notice: Option<&str>) {
-    if snap.events.is_empty() && notice.is_none() {
-        return;
-    }
-    egui::TopBottomPanel::bottom("events").show_separator_line(false).frame(theme::panel_frame()).show(ctx, |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        if let Some(n) = notice {
-            ui.label(egui::RichText::new(n).small().strong());
-        }
-        for e in snap.events.iter().rev().take(if notice.is_some() { 1 } else { 2 }) {
-            // A line each: a long one is cut short, and read whole by hovering it.
-            ui.add(egui::Label::new(egui::RichText::new(e).small().color(theme::DIM)).truncate());
-        }
-    });
 }
 
 /// A cell per value, in the brain view's colors.
@@ -1669,14 +1923,22 @@ fn inspector(
     open
 }
 
-fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: f64) {
+/// The world a crash saved, to be offered at the start: only while nothing has been saved since,
+/// and not when it's the one on screen.
+fn to_offer<'a>(saves: &'a [(PathBuf, SystemTime, u64)], events: &[String]) -> Option<(&'a PathBuf, SystemTime)> {
+    let (path, at, _) = saves.first().filter(|s| is_rescued(&s.0))?;
+    let on_screen = events.iter().any(|e| e.strip_prefix("Loaded ").is_some_and(|e| e.starts_with(&*path.to_string_lossy())));
+    (!on_screen).then_some((path, *at))
+}
+
+fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real: f64) {
     if !st.show_saves {
         return;
     }
     let dir = save::default_dir();
-    if now - st.saves_refreshed > 2.0 {
+    if real - st.saves_refreshed > 2.0 {
         st.saves = save::list(&dir);
-        st.saves_refreshed = now;
+        st.saves_refreshed = real;
     }
     let mut open = true;
     theme::window(ctx, "Save / Load", Place::Middle, egui::vec2(420.0, 0.0))
@@ -1698,16 +1960,24 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
                 } else {
                     ("Save", format!("Save this world as {name} (F5 quick saves)"))
                 };
-                if ui.button(label).on_hover_text(tip).clicked() {
-                    link.0.send(Control::Save(path));
-                    st.saves_refreshed = now - 1.5;
+                let ready = !st.news.is_saving(real);
+                if ui
+                    .add_enabled(ready, egui::Button::new(if ready { label } else { "Saving…" }))
+                    .on_hover_text(tip)
+                    .on_disabled_hover_text("The last save is still being written")
+                    .clicked()
+                {
+                    save_world(link, &mut st.news, path, real);
+                    st.saves_refreshed = real - 1.5;
                 }
             });
             ui.separator();
             if st.saves.is_empty() {
                 ui.label("No saves yet.");
             }
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            // To the bottom of a small window at most.
+            let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0;
+            egui::ScrollArea::vertical().max_height(room.clamp(60.0, 320.0)).show(ui, |ui| {
                 for (path, modified, size) in &st.saves {
                     ui.horizontal(|ui| {
                         if ui.button("Load…").on_hover_text("Replace the world on screen with this one (asks first)").clicked() {
@@ -1719,26 +1989,18 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
                         ui.label(name);
-                        ui.weak(format!("{:.1} MB, {}", *size as f64 / 1e6, ago(age)));
+                        ui.weak(format!("{}, {}", size_text(*size as f64 / 1e6), ago(age)));
                     });
+                    if is_rescued(path) {
+                        theme::note(ui, "Saved by evolve itself when it crashed: load it to go on from there.");
+                    }
+                }
+                if st.saves.iter().filter(|s| is_rescued(&s.0)).count() >= RESCUED {
+                    theme::note(ui, format!("There are {RESCUED} of those: another crash saves nothing until one is deleted from the folder above."));
                 }
             });
         });
     st.show_saves = open;
-    if let Some(path) = st.confirm_load.clone()
-        && let Some(yes) = confirm(
-            ctx,
-            "load world",
-            &format!("Load {}?", path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()),
-            "The world on screen will be replaced (save it first to keep it).",
-            "Load",
-        )
-    {
-        if yes {
-            link.0.send(Control::Load(path));
-        }
-        st.confirm_load = None;
-    }
 }
 
 fn species_list(ui: &mut egui::Ui, snap: &Snapshot, link: &SimLink, cam: &mut OrbitCam) {
@@ -1897,7 +2159,9 @@ fn zoo_window(
                 ),
             )
             .on_hover_text(format!("Kept in {}", snap.zoo_dir));
-            ui.horizontal(|ui| {
+            // Room for the table and what's told of the one picked beside it.
+            let narrow = ui.available_width() < ZOO_COLUMNS.iter().sum::<f32>() + 330.0;
+            ui.horizontal_wrapped(|ui| {
                 ui.weak("Drop into");
                 let label = |t: ZooTarget| match t {
                     ZooTarget::This => "this world".to_string(),
@@ -1981,8 +2245,8 @@ fn zoo_window(
                 .unwrap_or(0);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(ZOO_COLUMNS.iter().sum());
-                    zoo_row(ui, 18.0, false, |k, ui| {
+                    ui.set_width(zoo_columns(narrow).map(|c| c.1).sum());
+                    zoo_row(ui, narrow, 18.0, false, |k, ui| {
                         let h = ["body (side)", "name", "score", "neurons", "parts", "meat", "", ""][k];
                         theme::column_title(ui, h);
                     });
@@ -1994,7 +2258,7 @@ fn zoo_window(
                             let picked = st.zoo_selected == Some(e.id);
                             let stripe = (range.start + i) % 2 == 1;
                             ui.push_id(e.id, |ui| {
-                                zoo_row(ui, ZOO_ROW, stripe, |k, ui| match k {
+                                zoo_row(ui, narrow, ZOO_ROW, stripe, |k, ui| match k {
                                     0 => {
                                         if draw_sketch(ui, sk.as_deref(), e.color, picked, egui::vec2(84.0, ZOO_ROW))
                                             .on_hover_text("Show this creature")
@@ -2058,7 +2322,7 @@ fn zoo_window(
                         return;
                     };
                     ui.heading(&e.name);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .button(if e.pinned { "Unpin" } else { "Pin" })
                             .on_hover_text("A pinned creature is never cleared out")
@@ -2080,7 +2344,7 @@ fn zoo_window(
                             pv.visible = true;
                             // As wide as the window leaves it.
                             let full = egui::vec2(PREVIEW_SIZE[0] as f32, PREVIEW_SIZE[1] as f32);
-                            let size = full * (ui.available_width() / full.x).clamp(0.6, 1.0);
+                            let size = full * (ui.available_width() / full.x).clamp(0.3, 1.0);
                             match pv.texture {
                                 Some(tex) => {
                                     let resp = ui
@@ -2246,7 +2510,7 @@ fn record_button(ui: &mut egui::Ui, rec: &mut crate::recording::Recorder) {
         }
         None => (egui::Button::new(egui::RichText::new("     Record").color(red)), false),
     };
-    let resp = ui.add(button).on_hover_text("Record the window to a video in ~/Videos, panels and all, as you see it (R or F10)");
+    let resp = ui.add(button).on_hover_text("Record the window to a video in ~/Videos, panels and all, with its sound even while that's muted here (R or F10)");
     let at = resp.rect.left_center() + egui::vec2(12.0, 0.0);
     if recording {
         ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::vec2(9.0, 9.0)), 1.0, egui::Color32::WHITE);
@@ -2263,7 +2527,7 @@ fn sound_controls(ui: &mut egui::Ui, sound: &mut SoundSettings) {
         ui.label(egui::RichText::new("No sound").weak()).on_hover_text(e.as_str());
         return;
     }
-    ui.spacing_mut().slider_width = 70.0;
+    ui.spacing_mut().slider_width = if ui.ctx().content_rect().width() < 900.0 { 40.0 } else { 70.0 };
     ui.add(egui::Slider::new(&mut sound.volume, 0.0..=1.0).show_value(false))
         .on_hover_text("Volume");
     ui.toggle_value(&mut sound.muted, "Mute").on_hover_text("Turn the sound off (M)");
@@ -2271,7 +2535,7 @@ fn sound_controls(ui: &mut egui::Ui, sound: &mut SoundSettings) {
 
 /// The world's clock over the director's view, which hides the toolbar that has it otherwise, with
 /// the paused badge under it while the world is paused.
-fn clock(ctx: &mut egui::Context, snap: &Snapshot) {
+fn world_clock(ctx: &mut egui::Context, snap: &Snapshot) {
     let top = 10.0;
     if snap.paused {
         paused_badge(ctx, theme::below_clock(ctx) - 2.0);
@@ -2296,13 +2560,19 @@ fn clock(ctx: &mut egui::Context, snap: &Snapshot) {
 /// A reminder at the top of the screen while the world is paused (the director hides the
 /// toolbar, so nothing else would say why nothing moves).
 fn paused_badge(ctx: &mut egui::Context, top: f32) {
+    // In the middle of what the panels leave of the picture.
+    let free = ctx.available_rect();
+    let text = if free.width() < 230.0 { "⏸ Paused" } else { "⏸ Paused: Space to run" };
     egui::Area::new(egui::Id::new("paused_badge"))
-        .anchor(egui::Align2::CENTER_TOP, [0.0, top])
+        // Under the windows: over one it would hide its title for as long as the world is paused.
+        .order(egui::Order::Background)
+        .pivot(egui::Align2::CENTER_TOP)
+        .fixed_pos(egui::pos2(free.center().x, top))
         .interactable(false)
         .show(ctx, |ui| {
             theme::overlay_frame().show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                ui.label(egui::RichText::new("⏸ Paused: Space to run").size(16.0).color(theme::BRASS));
+                ui.label(egui::RichText::new(text).size(16.0).color(theme::BRASS));
             });
         });
 }
@@ -2663,4 +2933,70 @@ fn brain_window(ctx: &mut egui::Context, c: &CreatureDetail, open: &mut bool, vi
                 }
             });
         });
+}
+
+#[cfg(test)]
+#[path = "ui_pictures.rs"]
+mod pictures;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rescued_world_is_offered_while_it_is_news() {
+        let at = |s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let save = |name: &str, s| (PathBuf::from(format!("/s/{name}.evo")), at(s), 1);
+        let offered = |saves: &[(PathBuf, SystemTime, u64)], events: &[&str]| {
+            let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
+            to_offer(saves, &events).map(|(p, _)| world_name(&p.to_string_lossy()))
+        };
+        // (The newest is first in the list.)
+        assert_eq!(offered(&[save("rescued-2", 9), save("world", 5), save("rescued", 1)], &[]).as_deref(), Some("rescued-2"));
+        assert_eq!(offered(&[save("quicksave", 9), save("rescued", 5)], &[]), None, "saved since");
+        assert_eq!(offered(&[save("rescued", 5)], &["Loaded /s/rescued.evo"]), None, "it's on screen");
+        assert_eq!(offered(&[save("rescued by hand", 5)], &[]), None, "somebody's own");
+        assert_eq!(offered(&[], &[]), None);
+    }
+
+    #[test]
+    fn following_ends_with_the_one_followed() {
+        let (mut st, mut cam, mut snap) = (UiState::default(), OrbitCam::default(), Snapshot::default());
+        cam.follow = true;
+        // Just clicked: the world takes a moment to tell who it is, or several with nothing heard.
+        for t in 0..10 {
+            mind_the_selected(&snap, &mut st, &mut cam, false, 10.0 + t as f64);
+        }
+        assert!(cam.follow);
+        // It's been heard from again and again and nobody came: this doesn't lie in wait for the
+        // next one clicked.
+        let later = [snap.clone(), snap.clone()];
+        for t in 0..10 {
+            mind_the_selected(&later[t % 2], &mut st, &mut cam, false, 20.0 + 0.1 * t as f64);
+        }
+        assert!(!cam.follow);
+        // One that dies is let go of at once, and not one from the world before.
+        for (epoch, told) in [(0, "#7 is no more"), (1, "")] {
+            cam.follow = true;
+            st.news = News::default();
+            (st.was_selected, st.follow_lost) = ((Some(7), 0), None);
+            snap.world_epoch = epoch;
+            mind_the_selected(&snap, &mut st, &mut cam, false, 20.0 + epoch as f64);
+            assert!(!cam.follow);
+            assert_eq!(st.news.latest(), told);
+        }
+    }
+
+    #[test]
+    fn the_pace_is_explained() {
+        let mut snap = Snapshot { speed: 8.0, steps_per_sec: 120.0, paused: false, ..Default::default() };
+        let names = evolve_sim::sim::PHASE_NAMES;
+        snap.perf.phases[1] = 4.0;
+        snap.perf.phases[2] = 70.0;
+        let text = what_takes_the_time(&snap);
+        assert!(text.starts_with("8× is asked for"), "{text}");
+        assert!(text.contains(&format!("{} 70.0 ms, {} 4.0 ms", names[2].trim(), names[1].trim())), "the longest first: {text}");
+        snap.steps_per_sec = 479.0;
+        assert!(what_takes_the_time(&snap).starts_with("It keeps up"));
+    }
 }
