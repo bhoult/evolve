@@ -720,7 +720,7 @@ tool `stats_history` reads the same record. Headless runs and tests don't record
   second in blocks of 64 grid points a side, only those where something changed or still slides, and
   on a big world 64 more in turn, so all of a 5000-a-side island is looked over in under a minute.
   (Until 2026-12-25 one box was swept around everything that slid. On that island it grew to 10
-  million points and took 55 ms each time; now it's 13, with a tenth as many slopes left too steep.
+  million points and took 55 ms each time; now it's 13, and five simulated minutes on (one run) a tenth as many slopes were left too steep.
   The same save goes on a little differently than in builds from before.)
 - *What it can build:* pits, ponds where a hole goes below sea level, mounds, walls, ramps and
   dams. There are no tunnels or overhangs: the ground stays a smooth surface, reshaped in place.
