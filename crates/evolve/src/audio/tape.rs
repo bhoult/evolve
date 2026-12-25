@@ -147,7 +147,7 @@ impl Soundtrack {
             }
             Heard::Sound(e) => {
                 if let Some(s) = &mut self.synth {
-                    s.start(&e);
+                    s.hear(e);
                 }
             }
         }
@@ -172,6 +172,6 @@ pub fn still_air_note(tape: &Tape, at: Instant) {
 
 #[cfg(test)]
 pub fn explosion_note(tape: &Tape, at: Instant) {
-    let e = SoundEvent { sfx: super::Sfx::Explosion, gain: 1.0, pan: 0.0, dist: 0.0, under: false, pitch: 1.0, voice: [0.0; 4], size: 1.0 };
+    let e = SoundEvent { sfx: super::Sfx::Explosion, gain: 1.0, pan: 0.0, dist: 0.0, under: false, pitch: 1.0, voice: [0.0; 4], size: 1.0, wait: 0.0 };
     tape.note(at, Heard::Sound(e));
 }
