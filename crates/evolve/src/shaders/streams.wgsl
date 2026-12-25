@@ -15,7 +15,8 @@ struct Net {
     // Per point, as `Net::pack` has them. x: which neighbour its water runs to (3 bits), whether a
     // stream begins there, whether a stream or its bank comes into the cell it's the first corner
     // of, how open to the sea it is to be (4 bits), where it lay and is to lie off its grid point
-    // (10 bits each), whether that cell's streams come from farther off. y: the flow it had and is to
+    // (10 bits each), whether that cell's streams come from farther off, and whether its stream soaks
+    // away in the ground ahead. y: the flow it had and is to
     // have (8 bits each), how steeply it fell and is to (6 bits each), and how open it was.
     points: array<vec2<u32>>,
 }
@@ -82,6 +83,11 @@ fn flow_of(q: u32) -> f32 {
 fn half_width(flow: f32) -> f32 {
     let r = sqrt(flow);
     return min(min(0.025 * r, 0.6 + 0.005 * r), 1.0);
+}
+
+/// Half its width where it springs from the ground or soaks away.
+fn tip(half: f32) -> f32 {
+    return half * (0.15 + 0.5 * smoothstep(0.12, 0.5, half));
 }
 
 /// Where a point of the network lies, in cells.
@@ -152,8 +158,14 @@ fn stream_at(xz: vec2<f32>) -> Stream {
             let flow_b = select(flow_a, max(point_flow(b, done), flow_a), on);
             let fall_a = point_fall(a, done);
             let fall_b = select(fall_a, point_fall(b, done), on);
-            let half_a = half_width(flow_a) * select(1.0, 0.15, springs);
-            let half_b = half_width(flow_b);
+            var half_a = half_width(flow_a);
+            var half_b = half_width(flow_b);
+            if (springs) {
+                half_a = tip(half_a);
+            }
+            if ((a.x & 0x40000000u) != 0u) {
+                half_b = tip(half_b);
+            }
             for (var part = 0; part < 2; part++) {
                 let u = select(begin, middle, part == 1);
                 let v = select(middle, end, part == 1);
@@ -219,12 +231,12 @@ fn bank_reach(half: f32) -> f32 {
     return 0.12 + 0.4 * half;
 }
 
-/// `ground` is the color of the ground, `above` how high it lies over the sea, `n1`, `n2` and `n3` its
-/// noise, `px` meters per pixel.
-fn brook(xz: vec2<f32>, ground: vec3<f32>, s: Stream, above: f32, n1: f32, n2: f32, n3: f32, px: f32) -> Brook {
+/// `ground` is the color of the ground, `above` how high it lies over the sea, `pond` how deep one
+/// stands there, `n2` and `n3` the ground's noise, `px` meters per pixel.
+fn brook(xz: vec2<f32>, ground: vec3<f32>, s: Stream, above: f32, pond: f32, n2: f32, n3: f32, px: f32) -> Brook {
     var out: Brook;
-    // The smallest threads fade away in the grass, and at the beach a stream ends in the sea.
-    let shown = smoothstep(8.0, 24.0, s.flow) * smoothstep(-0.02, 0.1, above);
+    // The smallest threads fade away in the grass, and a stream ends in the sea or a pond.
+    let shown = smoothstep(8.0, 24.0, s.flow) * smoothstep(-0.02, 0.18, above) * (1.0 - smoothstep(0.01, 0.1, pond));
     let big = smoothstep(0.4, 0.85, s.half);
     // Here the bank is worn, there it's grown over.
     let worn = smoothstep(0.32, 0.72, vnoise(xz * 1.3 + 7.7) * 0.65 + n2 * 0.35);
@@ -258,9 +270,10 @@ fn brook(xz: vec2<f32>, ground: vec3<f32>, s: Stream, above: f32, n1: f32, n2: f
     let fine = 1.0 - smoothstep(0.03, 0.1, px);
     var light = 0.5;
     if (seen > 0.0) {
-        var run = run_by(xz, s.way, speed, 6.5, 0.09 + 0.16 * rush);
+        // (Drawn out in steps no longer than the noise is fine, or it's rungs of a ladder.)
+        var run = run_by(xz, s.way, speed, 6.0, 0.08 + 0.08 * rush);
         if (fine > 0.0) {
-            let little = run_by(xz, s.way, speed, 15.0, 0.04 + 0.07 * rush);
+            let little = run_by(xz, s.way, speed, 14.0, 0.035 + 0.035 * rush);
             run = vec3<f32>(mix(run.x, 0.5 * run.x + 0.5 * little.x, fine), run.yz + little.yz * 0.8 * fine);
         }
         light = clamp((run.x - 0.5) * 1.7 + 0.5, 0.0, 1.0);
@@ -284,14 +297,18 @@ fn brook(xz: vec2<f32>, ground: vec3<f32>, s: Stream, above: f32, n1: f32, n2: f
     let bed = mix(gravel, ground * 0.5, 0.25) * tone;
 
     // Clear water: the bed shows through, greener and darker the deeper it lies.
-    let through = exp(-depth * vec3<f32>(11.0, 4.6, 5.2));
-    var water = bed * through + vec3<f32>(0.010, 0.055, 0.052) * (1.0 - through);
+    // (More than so little water would do: gravel alone, under a grey sky, passed for a road.)
+    let through = exp(-(depth * 1.5 + 0.03) * vec3<f32>(11.0, 4.6, 4.4));
+    var water = bed * through + vec3<f32>(0.010, 0.066, 0.072) * (1.0 - through);
     // The current shows by the light in it, as on the sea.
     let tilt = clamp(-dot(out.slope, env.light.xz) * 9.0, -1.0, 1.0);
     water *= (1.0 + 0.45 * tilt) * (0.86 + 0.28 * light);
-    water += vec3<f32>(0.045, 0.068, 0.07) * (smoothstep(0.6, 0.78, light) * smoothstep(0.12, 0.9, speed) * seen);
+    water += vec3<f32>(0.025, 0.045, 0.05) * (smoothstep(0.62, 0.8, light) * smoothstep(0.12, 0.9, speed) * seen);
+    // Fine bright lines drift along in it, as they do on the sea's bed.
+    let line = 1.0 - smoothstep(0.0, 0.07, abs(light - 0.56));
+    water += vec3<f32>(0.07, 0.10, 0.10) * (line * line * smoothstep(0.1, 0.6, speed) * seen);
     // White where it tumbles, in threads, and where it rubs along its banks.
-    let least = 0.74 - 0.3 * rush;
+    let least = 0.76 - 0.2 * rush;
     let threads = smoothstep(least, least + 0.16, light) * smoothstep(0.0, 0.35, rush);
     let rubs = smoothstep(0.55, 0.95, u) * rush * 0.35 * smoothstep(0.45, 0.6, light);
     out.white = max(clamp(mix(0.16 * rush, max(threads, rubs), seen), 0.0, 1.0) * 0.8, rain.z * 0.7);

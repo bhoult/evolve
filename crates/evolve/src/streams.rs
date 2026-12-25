@@ -41,10 +41,14 @@ const STEEPEST: f32 = 1.575;
 /// creatures float in them, m. From the one to the other it rises little by little.
 const RISES: [f32; 2] = [0.12, 0.2];
 /// Such a surface, across: how far from the middle of the stream each row of its points lies, in half
-/// widths, and how much of its height the water has there.
-const ACROSS: [(f32, f32); 5] = [(-1.1, 0.0), (-0.7, 0.75), (0.0, 1.0), (0.7, 0.75), (1.1, 0.0)];
+/// widths, and how much of its height the water may have there over the ground.
+const ACROSS: [(f32, f32); 5] = [(-1.15, 0.0), (-0.75, 0.7), (0.0, 1.0), (0.75, 0.7), (1.15, 0.0)];
 /// And along: rows of points to a stretch.
 const ALONG: usize = 4;
+/// The simulation sends water through a hollow though it isn't full. Out of a dip this deep it's drawn
+/// all the same, m: nobody sees it climb, but they'd see the gap. From a deeper one it comes out of
+/// the ground on the far side, like a spring.
+const CLIMBS: f32 = 0.4;
 /// A neck of water has to be this wide to let the sea's waves in, in cells, and past a narrower one
 /// they die down over so many metres, to this share.
 const CALMS_OVER: f32 = 8.0;
@@ -147,6 +151,8 @@ pub struct Net {
     open: Vec<u8>,
     /// Points something runs into: the others are where a stream begins.
     fed: Vec<bool>,
+    /// Points whose stream ends on dry ground, at the bottom of a hollow.
+    soaks: Vec<bool>,
     /// Two words a point, as streams.wgsl reads them.
     words: Vec<[u32; 2]>,
     /// The points water runs from.
@@ -192,15 +198,22 @@ pub fn stream_depth(flow: f32) -> f32 {
 }
 
 /// How high the surface of a stream of this flow stands over its bed as it's drawn, m: painted on
-/// the ground (0) unless it's deep.
-pub fn rise(flow: f32) -> f32 {
+/// the ground (0) unless it's deep. Down a steep fall it lies closer: there it runs fast and thin, and
+/// so high it stood out from the hillside like an awning.
+pub fn rise(flow: f32, fall: f32) -> f32 {
     let deep = stream_depth(flow);
-    deep * smoothstep(RISES[0], RISES[1], deep)
+    deep * smoothstep(RISES[0], RISES[1], deep) * (1.0 - 0.75 * smoothstep(0.2, 0.6, fall))
 }
 
 /// Half as wide as a stream of this flow is drawn, m. Must match streams.wgsl.
 fn half_width(flow: f32) -> f32 {
     (0.025 * flow.sqrt()).min(0.6 + 0.005 * flow.sqrt()).min(1.0)
+}
+
+/// Half its width where it springs from the ground or soaks away: a thread, or a round end for a big
+/// one, which ran out in a spike. Must match streams.wgsl.
+fn tip(half: f32) -> f32 {
+    half * (0.15 + 0.5 * smoothstep(0.12, 0.5, half))
 }
 
 /// Flow in steps of 4.4%, 0 for none. Must match streams.wgsl.
@@ -254,16 +267,13 @@ impl Net {
             let area = (t.size / (n - 1) as f32).powi(2);
             // The top of the water, or the ground.
             let top = |k: usize| if runs.level[k] > f32::MIN { runs.level[k] } else { h[k].max(water_level) };
+            let stops = stops(runs, &h, &top);
             for k in 0..count {
                 let r = runs.receiver[k];
-                if h[k] <= water_level || r == NONE {
+                if h[k] <= water_level || r == NONE || stops[k] {
                     continue;
                 }
                 let (r, (gathers, uphill)) = (r as usize, gathers[k]);
-                // Up the side of a hollow that isn't full nothing runs, though the way out leads there.
-                if h[r] > top(k) + 0.03 {
-                    continue;
-                }
                 // (What a spring adds runs down whatever slope it's on.)
                 let sprung = runs.flow[k] - runs.rain * uphill * area > 30.0;
                 flow[k] = pack_flow(runs.flow[k] * if sprung { 1.0 } else { gathers });
@@ -285,8 +295,12 @@ impl Net {
         }
         let drawn = |k: usize| flow[k] > 0 || was.is_some_and(|w| w.flow[k] > 0);
         net.fed = vec![false; count];
+        net.soaks = vec![false; count];
         for k in (0..count).filter(|&k| drawn(k)) {
-            net.fed[net.to[k] as usize] = true;
+            let to = net.to[k] as usize;
+            net.fed[to] = true;
+            let pond = net.runs.as_ref().is_some_and(|r| r.level[to] > f32::MIN);
+            net.soaks[k] = flow[k] > 0 && !drawn(to) && h[to] > water_level && !pond;
         }
         net.place = places(t, n, was, &drawn);
         net.open = openness(&h, n, t.size, water_level);
@@ -320,6 +334,7 @@ impl Net {
                     | (!self.fed[k] as u32) << 3
                     | ((near[k] > 0) as u32) << 4
                     | ((near[k] > 1) as u32) << 29
+                    | (self.soaks[k] as u32) << 30
                     | (self.open[k] as u32) << 5
                     | place(old) << 9
                     | place(self) << 19;
@@ -372,8 +387,10 @@ impl Net {
             from: if self.fed[k] { (pa + pb) * 0.5 } else { pa },
             by: pb,
             to: (pb + pd) * 0.5,
-            // (Springing from the ground it's a thread.)
-            half: [half_width(fa) * if self.fed[k] { 1.0 } else { 0.15 }, half_width(fb)],
+            half: [
+                if self.fed[k] { half_width(fa) } else { tip(half_width(fa)) },
+                if self.soaks[k] { tip(half_width(fb)) } else { half_width(fb) },
+            ],
             flow: [fa, fb],
             fall: [fall(k), if on { fall(b) } else { fall(k) }],
         })
@@ -452,8 +469,10 @@ impl Net {
         };
         for &k in &self.channels {
             let Some(s) = self.stretch(k).filter(|s| s.by.cmpge(low).all() && s.by.cmplt(high).all()) else { continue };
-            let up = s.flow.map(rise);
-            if up[1] <= 0.0 || pond(k) && pond(self.to[k as usize]) {
+            // (Flat on the ground where it springs from it or soaks away.)
+            let k0 = k as usize;
+            let up = [rise(s.flow[0], s.fall[0]) * self.fed[k0] as u32 as f32, rise(s.flow[1], s.fall[1]) * !self.soaks[k0] as u32 as f32];
+            if up[0].max(up[1]) < 0.02 || pond(k) && pond(self.to[k0]) {
                 continue;
             }
             let mut points = Vec::with_capacity((ALONG + 1) * ACROSS.len());
@@ -461,9 +480,13 @@ impl Net {
                 let q = row as f32 / ALONG as f32;
                 let (middle, side) = (s.at(q), s.way(q).normalize_or_zero().perp());
                 let mix = |v: [f32; 2]| v[0] + (v[1] - v[0]) * q;
+                // Level from bank to bank, but where the ground falls away beside it, it lies on that.
+                let level = ground(drawn_at(middle)) + mix(up);
                 for (off, share) in ACROSS {
                     let p = drawn_at(middle + side * mix(s.half) * off);
-                    points.push([p.x, ground(p) + if share > 0.0 { mix(up) * share } else { -0.02 }, p.y]);
+                    // (Its sides end in the ground: level with it, the two flickered.)
+                    let over = if share > 0.0 { mix(up) * share + 0.01 } else { -0.04 };
+                    points.push([p.x, (ground(p) + over).min(level), p.y]);
                 }
             }
             put(&points, ACROSS.len());
@@ -516,6 +539,44 @@ fn gathers(runs: &Runs, h: &[f32], water_level: f32) -> Vec<(f32, f32)> {
     found
 }
 
+/// Where a stream isn't drawn on, though the simulation sends water that way: up out of a hollow deeper
+/// than `CLIMBS` that isn't full, from its bottom on. `top` is the height of the water at a point, or
+/// of the ground.
+fn stops(runs: &Runs, h: &[f32], top: &impl Fn(usize) -> f32) -> Vec<bool> {
+    // How high each point's hollow is filled before it spills (the points come after those they run
+    // to), and the lowest of the way out of it from there on.
+    let mut rim = h.to_vec();
+    let mut ahead = vec![f32::MAX; h.len()];
+    let within = |rim: &[f32], k: usize| rim[k] > h[k] + 0.01;
+    for &k in &runs.order {
+        let (k, r) = (k as usize, runs.receiver[k as usize]);
+        if r != NONE {
+            let r = r as usize;
+            rim[k] = rim[k].max(rim[r]);
+            if within(&rim, r) && rim[r] == rim[k] {
+                ahead[k] = ahead[r].min(top(r));
+            }
+        }
+    }
+    // How deep it is under that, as far as its water comes by this point, then all of it.
+    let mut deep: Vec<f32> = (0..h.len()).map(|k| rim[k] - top(k)).collect();
+    let same = |k: usize| {
+        let r = runs.receiver[k];
+        (r != NONE && within(&rim, k) && within(&rim, r as usize) && rim[r as usize] == rim[k]).then_some(r as usize)
+    };
+    for &k in runs.order.iter().rev() {
+        if let Some(r) = same(k as usize) {
+            deep[r] = deep[r].max(deep[k as usize]);
+        }
+    }
+    for &k in &runs.order {
+        if let Some(r) = same(k as usize) {
+            deep[k as usize] = deep[r];
+        }
+    }
+    (0..h.len()).map(|k| within(&rim, k) && deep[k] > CLIMBS && ahead[k] > top(k) + 0.03).collect()
+}
+
 /// Where each point of a stream lies: on the lowest ground near its grid point, so that it runs in
 /// its bed. It keeps to where it was unless there's clearly lower ground, or every footprint would
 /// have it jump about.
@@ -530,10 +591,12 @@ fn places(t: &Terrain, n: usize, was: Option<&Net>, drawn: &(impl Fn(usize) -> b
                 return [16, 16];
             }
             let (x, z) = ((k % n) as f32, (k / n) as f32);
+            // Down an even slope, with nothing to lead it, it winds: dead straight it was a road.
+            let winds = (noise_slope(Vec2::new(x, z) * cell * 0.3) * 0.45).clamp_length_max(STRAY * 0.95);
             let cost = |[a, b]: [u8; 2]| {
                 let (a, b) = (off(a), off(b));
                 let ground = t.height_at((x + a) * cell - t.half(), (z + b) * cell - t.half());
-                ground + 0.1 * (a * a + b * b)
+                ground + 0.2 * winds.distance_squared(Vec2::new(a, b))
             };
             let mut best = ([16, 16], f32::MAX);
             for a in (1..31).step_by(5) {
@@ -817,6 +880,25 @@ mod tests {
         assert!(slope < 5, "{slope} points of stream on an even slope");
     }
 
+    /// The simulation sends the water on through a hollow that isn't full. It's drawn so through a dip,
+    /// where nobody sees it climb out, but not up the side of a deep one.
+    #[test]
+    fn a_stream_runs_on_through_a_dip_and_soaks_away_in_a_hollow() {
+        let through = |deep: f32| {
+            let t = shaped(|x, z| 30.0 - 0.15 * z + 0.3 * x.abs() - deep * (-(x * x + (z - 10.0) * (z - 10.0)) / 8.0).exp());
+            let net = Net::new(&t, SEA, None);
+            let by = |z: f32| net.channels.iter().filter(|&&k| net.at(k as usize).distance(Vec2::new(0.0, z)) < 1.5).count();
+            let gaps = (0..30).filter(|&z| by(z as f32 - 5.0) == 0).count();
+            let ends = |v: &[bool]| net.channels.iter().filter(|&&k| v[k as usize] && net.at(k as usize).distance(Vec2::new(0.0, 10.0)) < 8.0).count();
+            let springs: Vec<bool> = net.fed.iter().map(|f| !f).collect();
+            (gaps, ends(&net.soaks), ends(&springs))
+        };
+        // (Hollows 31 cm and 2.6 m deep.)
+        let (dip, hollow) = (through(1.0), through(3.5));
+        assert_eq!((dip.0, dip.1), (0, 0), "gaps, ends and springs {dip:?}");
+        assert!(hollow.0 > 0 && hollow.1 > 0, "gaps, ends and springs {hollow:?}");
+    }
+
     /// The shader looks no further where no stream is flagged, and only at so many points around:
     /// all of every stream and its bank has to lie where it looks.
     #[test]
@@ -931,8 +1013,9 @@ mod tests {
     /// Only deep streams have surfaces, as high as the simulation's water there.
     #[test]
     fn deep_streams_stand_over_their_beds() {
-        assert_eq!(rise(100.0), 0.0);
-        assert!((rise(900.0) - stream_depth(900.0)).abs() < 1e-4);
+        assert_eq!(rise(100.0, 0.1), 0.0);
+        assert!((rise(900.0, 0.1) - stream_depth(900.0)).abs() < 1e-4);
+        assert!(rise(900.0, 0.8) < 0.1, "down a steep fall it lies close to the ground");
         let t = shaped(|x, z| 30.0 - 0.15 * z + 0.3 * x.abs());
         let net = Net::new(&t, SEA, None);
         let (mut strips, mut highest) = (0, 0.0f32);
@@ -943,7 +1026,7 @@ mod tests {
                 highest = highest.max(p[1] - t.height_at(p[0], p[2]));
             }
         });
-        let most = net.channels.iter().map(|&k| rise(net.stretch(k).unwrap().flow[1])).fold(0.0, f32::max);
+        let most = net.channels.iter().map(|&k| net.stretch(k).unwrap()).map(|s| rise(s.flow[1], s.fall[1])).fold(0.0, f32::max);
         assert!(strips > 30, "{strips} strips");
         assert!(most > 0.2 && (highest - most).abs() < 0.1, "{highest} m, really {most}");
     }

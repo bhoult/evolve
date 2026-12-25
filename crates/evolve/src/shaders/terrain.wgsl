@@ -444,7 +444,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if (above > -0.05) {
         let stream = stream_at(p.xz);
         if (stream.edge < bank_reach(stream.half)) {
-            let runs = brook(p.xz, col, stream, above, n1, n2, n3, px);
+            let runs = brook(p.xz, col, stream, above, water, n2, n3, px);
             col = runs.color;
             cover = runs.cover;
             mirrors = cover * (1.0 - runs.white);
@@ -470,6 +470,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         rough = mix(rough, 0.2, cover);
         let stirred = creature_ripples(p.xz, t, px);
         pbr.N = normalize(pbr.N - vec3<f32>(stirred.x, 0.0, stirred.y) * cover);
+        // (Turned away from the view it would mirror the top of the sky at full strength.)
+        pbr.N = normalize(pbr.N + pbr.V * (max(0.15 - dot(pbr.N, pbr.V), 0.0) * cover));
         col = mix(col, vec3<f32>(0.8), clamp(stirred.z, 0.0, 1.0) * cover * 0.7);
     }
 

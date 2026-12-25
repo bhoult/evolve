@@ -280,7 +280,7 @@ fn update_flow(
         let (half, deep) = (mix(s.half), mix(s.flow));
         let pos = streams::drawn_at(s.at(f.along) + way.perp() * f.lane * half);
         // On the stream's own surface, where it's deep enough to have one.
-        let over = streams::rise(deep) * (1.0 - 0.5 * f.lane * f.lane) + 0.02;
+        let over = streams::rise(deep, mix(s.fall)) * (1.0 - 0.5 * f.lane * f.lane) + 0.02;
         let width = f.width.min(half * 0.7);
         // Drawn turned a little from the way it drifts, and stretched more the faster it goes.
         let along = Vec2::from_angle(f.turn).rotate(way);

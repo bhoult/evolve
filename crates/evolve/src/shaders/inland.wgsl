@@ -234,8 +234,9 @@ fn shallows(xz: vec2<f32>, ground: vec3<f32>, depth: f32, steep: f32, n1: f32, n
         bed *= mix(1.0, 0.92 + 0.45 * fract(stone.w * 7.3) * pebble, near);
     }
     // It turns green and dark as it deepens, the more of it is looked through.
-    let through = exp(-max(d, 0.0) / max(steep, 0.35) * vec3<f32>(5.0, 2.4, 2.8));
-    let water = bed * through + vec3<f32>(0.012, 0.055, 0.055) * (1.0 - through);
+    // (From the start, or a puddle was a grey stain on the grass.)
+    let through = exp(-(max(d, 0.0) + 0.05) / max(steep, 0.35) * vec3<f32>(7.0, 2.6, 2.6));
+    let water = bed * through + vec3<f32>(0.010, 0.075, 0.085) * (1.0 - through);
     out.color = mix(out.color, mix(water, vec3<f32>(0.75, 0.8, 0.8), rain.z * 0.7), out.cover);
     return out;
 }
