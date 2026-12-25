@@ -170,6 +170,12 @@ impl News {
         self.items.push_back(Item { full: text.clone(), text, kind: Kind::Hint, at: now, times: 1 });
     }
 
+    /// The app went down last time and saved the world on the way: where it is.
+    pub fn rescued(&mut self, name: &str, age: &str, now: f64) {
+        let text = format!("evolve crashed, but saved your world {age}: load \"{name}\" under Save / Load");
+        self.items.push_back(Item { full: text.clone(), text, kind: Kind::Trouble, at: now, times: 1 });
+    }
+
     /// The first words have done their work once a creature is picked: they go.
     pub fn greeted(&mut self) {
         self.items.retain(|i| i.kind != Kind::Hint);

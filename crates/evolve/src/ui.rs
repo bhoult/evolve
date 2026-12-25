@@ -25,6 +25,7 @@ use crate::audio::SoundSettings;
 use crate::camera::OrbitCam;
 use crate::director::Director;
 use crate::env::{GraphicsSettings, ShadowQuality};
+use crate::guard::{RESCUED, is_rescued};
 use crate::news::{News, size_text, world_name};
 use crate::settings::{AppSettings, LowPriority};
 use crate::preview::{PREVIEW_SIZE, Sketch, ZooPreview, sketch};
@@ -645,7 +646,11 @@ fn interface(
     st.news.follow_recorder(rec.fresh_notice(), real);
     if !st.greeted && !snap.creatures.is_empty() {
         st.greeted = true;
-        if save::list(&save::default_dir()).is_empty() {
+        let saves = save::list(&save::default_dir());
+        if let Some((path, at)) = to_offer(&saves, &snap.events) {
+            let age = SystemTime::now().duration_since(at).map_or(0, |d| d.as_secs());
+            st.news.rescued(&world_name(&path.to_string_lossy()), &ago(age), real);
+        } else if saves.is_empty() {
             st.news.greet(real);
         }
     }
@@ -1918,6 +1923,14 @@ fn inspector(
     open
 }
 
+/// The world a crash saved, to be offered at the start: only while nothing has been saved since,
+/// and not when it's the one on screen.
+fn to_offer<'a>(saves: &'a [(PathBuf, SystemTime, u64)], events: &[String]) -> Option<(&'a PathBuf, SystemTime)> {
+    let (path, at, _) = saves.first().filter(|s| is_rescued(&s.0))?;
+    let on_screen = events.iter().any(|e| e.strip_prefix("Loaded ").is_some_and(|e| e.starts_with(&*path.to_string_lossy())));
+    (!on_screen).then_some((path, *at))
+}
+
 fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real: f64) {
     if !st.show_saves {
         return;
@@ -1962,7 +1975,9 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real:
             if st.saves.is_empty() {
                 ui.label("No saves yet.");
             }
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            // To the bottom of a small window at most.
+            let room = ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0;
+            egui::ScrollArea::vertical().max_height(room.clamp(60.0, 320.0)).show(ui, |ui| {
                 for (path, modified, size) in &st.saves {
                     ui.horizontal(|ui| {
                         if ui.button("Load…").on_hover_text("Replace the world on screen with this one (asks first)").clicked() {
@@ -1976,6 +1991,12 @@ fn saves_window(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, real:
                         ui.label(name);
                         ui.weak(format!("{}, {}", size_text(*size as f64 / 1e6), ago(age)));
                     });
+                    if is_rescued(path) {
+                        theme::note(ui, "Saved by evolve itself when it crashed: load it to go on from there.");
+                    }
+                }
+                if st.saves.iter().filter(|s| is_rescued(&s.0)).count() >= RESCUED {
+                    theme::note(ui, format!("There are {RESCUED} of those: another crash saves nothing until one is deleted from the folder above."));
                 }
             });
         });
@@ -2489,7 +2510,7 @@ fn record_button(ui: &mut egui::Ui, rec: &mut crate::recording::Recorder) {
         }
         None => (egui::Button::new(egui::RichText::new("     Record").color(red)), false),
     };
-    let resp = ui.add(button).on_hover_text("Record the window to a video in ~/Videos, panels and all, as you see it (R or F10)");
+    let resp = ui.add(button).on_hover_text("Record the window to a video in ~/Videos, panels and all, with its sound even while that's muted here (R or F10)");
     let at = resp.rect.left_center() + egui::vec2(12.0, 0.0);
     if recording {
         ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::vec2(9.0, 9.0)), 1.0, egui::Color32::WHITE);
@@ -2921,6 +2942,22 @@ mod pictures;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rescued_world_is_offered_while_it_is_news() {
+        let at = |s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let save = |name: &str, s| (PathBuf::from(format!("/s/{name}.evo")), at(s), 1);
+        let offered = |saves: &[(PathBuf, SystemTime, u64)], events: &[&str]| {
+            let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
+            to_offer(saves, &events).map(|(p, _)| world_name(&p.to_string_lossy()))
+        };
+        // (The newest is first in the list.)
+        assert_eq!(offered(&[save("rescued-2", 9), save("world", 5), save("rescued", 1)], &[]).as_deref(), Some("rescued-2"));
+        assert_eq!(offered(&[save("quicksave", 9), save("rescued", 5)], &[]), None, "saved since");
+        assert_eq!(offered(&[save("rescued", 5)], &["Loaded /s/rescued.evo"]), None, "it's on screen");
+        assert_eq!(offered(&[save("rescued by hand", 5)], &[]), None, "somebody's own");
+        assert_eq!(offered(&[], &[]), None);
+    }
 
     #[test]
     fn following_ends_with_the_one_followed() {

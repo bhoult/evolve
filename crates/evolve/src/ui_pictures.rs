@@ -305,11 +305,20 @@ fn every_window_at_every_size() {
         ("tall", [1600, 2600], 1.0),
     ];
     type Act = fn(&mut Screen);
-    let scenes: [(&str, bool, Act); 17] = [
+    let scenes: [(&str, bool, Act); 18] = [
         ("start", false, |s| s.run(4)),
         ("creature", true, |s| s.cam.follow = true),
         ("genome", true, |s| s.st.show_genome = true),
         ("saves", false, |s| s.click("Save / Load")),
+        ("rescued", false, |s| {
+            let ago = |secs| SystemTime::now() - std::time::Duration::from_secs(secs);
+            let save = |name: &str, secs| (save::default_dir().join(format!("{name}.evo")), ago(secs), 3_570_000_000);
+            s.st.saves = vec![save("rescued-3", 200), save("rescued-2", 9000), save("quicksave", 90_000), save("rescued", 400_000)];
+            s.st.saves_refreshed = f64::MAX;
+            s.st.show_saves = true;
+            let now = s.time;
+            s.st.news.rescued("rescued-3", "3 min ago", now);
+        }),
         ("load-asked", false, |s| s.st.confirm_load = Some(quicksave_path())),
         ("new-asked", false, |s| s.st.confirm_new_world = true),
         ("quit-asked", false, |s| s.st.quitting = Some(Quitting::Asked)),
