@@ -166,10 +166,10 @@ impl Sim {
     /// so the GPU thinks while the CPU runs the physics steps in between.
     pub(crate) fn think(&mut self, bdt: f32) {
         let mut lap = Instant::now();
-        if let Some(gpu) = self.brains.as_mut() {
-            let wait = Instant::now();
-            let collected = gpu.collect();
-            let waited = wait.elapsed().as_secs_f32() * 1000.0;
+        let collected = self.brains.as_mut().and_then(|gpu| gpu.collect());
+        self.check_gpu();
+        if self.brains.is_some() {
+            let waited = lap.elapsed().as_secs_f32() * 1000.0;
             if let Some(col) = collected {
                 let now = Instant::now();
                 let perf = &mut self.perf;
@@ -193,12 +193,13 @@ impl Sim {
                             .copy_from_slice(&out[output::MEMORY..output::MEMORY + N_MEMORY]);
                     }
                 }
-                if let Some(sel) = col.selected
-                    && let Some(&i) = self.index.get(&sel.id)
-                {
-                    let b = &mut self.creatures[i].brain;
-                    b.hidden = sel.hidden;
-                    b.plastic = sel.plastic;
+                for s in [col.selected, col.kept].into_iter().flatten() {
+                    if let Some(&i) = self.index.get(&s.id)
+                        && self.creatures[i].genome.brain.h == s.hidden.len()
+                    {
+                        let b = &mut self.creatures[i].brain;
+                        (b.hidden, b.plastic) = (s.hidden, s.plastic);
+                    }
                 }
             }
             // New exploration on the outputs just arrived; it rides along with this tick's batch
@@ -819,8 +820,10 @@ impl Sim {
     pub(crate) fn learned(&mut self, idx: &[usize]) -> HashMap<u64, Vec<f32>> {
         let ids: Vec<u64> = idx.iter().map(|&i| self.creatures[i].id).collect();
         let mut lap = Instant::now();
-        let learned = match self.brains.as_mut() {
-            Some(g) => g.read_plastic(&ids),
+        let read = self.brains.as_mut().map(|g| g.read_plastic(&ids));
+        self.check_gpu();
+        let learned = match read.filter(|_| self.brains.is_some()) {
+            Some(read) => read,
             None => idx
                 .iter()
                 .map(|&i| (self.creatures[i].id, self.creatures[i].brain.plastic.clone()))

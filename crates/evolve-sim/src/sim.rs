@@ -829,12 +829,41 @@ impl Sim {
             return;
         }
         self.sync_brains();
-        self.brains = None;
-        self.last_collect = None;
-        self.perf.gpu_busy = 0.0;
+        self.close_gpu();
         self.gpu_given_back = true;
         self.brain_backend = "CPU (GPU memory handed back to other programs)".into();
         self.log("Low priority: brains moved to the CPU, handing the GPU's memory back");
+    }
+
+    fn close_gpu(&mut self) {
+        // (Letting go of a GPU that's lost may panic too.)
+        let gpu = self.brains.take();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(gpu)));
+        self.last_collect = None;
+        (self.perf.gpu_busy, self.perf.gpu_ms, self.perf.gpu_wait_ms) = (0.0, 0.0, 0.0);
+    }
+
+    /// If the GPU was lost (its driver crashed or was restarted, the card hangs), carries on with
+    /// every brain on the CPU. Their weights are there anyway; what each creature learned is as of
+    /// its last turn to be copied back (see `gpu::COPY_BACK_EVERY`), or the last save if that was
+    /// later. Lost for good are what it was feeling its way through at the time (the traces, which
+    /// fade in seconds) and what it learned since its turn.
+    pub(crate) fn check_gpu(&mut self) {
+        if !self.brains.as_ref().is_some_and(|g| g.lost()) {
+            return;
+        }
+        self.close_gpu();
+        for c in &mut self.creatures {
+            c.brain.traces = vec![0.0; c.brain.plastic.len()];
+        }
+        self.brain_backend = "CPU (the GPU stopped answering)".into();
+        let turns = (self.creatures.len() as u64 * crate::gpu::COPY_BACK_EVERY) as f32 / self.params.brain_hz.max(0.1);
+        let msg = format!(
+            "The GPU stopped answering, so the brains think on the CPU from here on, slower. What creatures learned in the last {:.0} s or so is lost. Loading the world again tries the GPU anew",
+            turns.max(1.0)
+        );
+        crate::journal::tell(&format!("evolve: {msg}"));
+        self.log(msg);
     }
 
     /// Moves the brains back to the GPU after `give_back_gpu`.

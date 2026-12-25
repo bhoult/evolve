@@ -425,6 +425,57 @@ fn brain_resize_keeps_surviving_wiring() {
     assert_eq!(child.w_rec.0.len(), child.h * child.h);
 }
 
+/// A GPU lost in mid-run (its driver crashed, say) doesn't take the world with it: the brains go on
+/// on the CPU, with what they had learned but for the last seconds.
+#[test]
+fn a_lost_gpu_leaves_the_world_running_on_the_cpu() {
+    if let Err(e) = evolve_sim::gpu::GpuBrains::new() {
+        println!("no GPU, skipping: {e}");
+        return;
+    }
+    let mut sim = Sim::new(SimParams { min_population: 12, rain_interval: 0.0, terrain_resolution: 65, ..SimParams::default() });
+    sim.open_gpu();
+    // What each had learned after each step, for as long as it takes everyone to have a turn.
+    let digest = |v: &[f32]| v.iter().fold(0u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23));
+    let mut lately: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+    let mut before = Default::default();
+    for _ in 0..300 {
+        sim.step();
+    }
+    // (Two steps to a brain tick, and some more creatures meanwhile.)
+    let turns = (sim.creatures.len() + 20) * evolve_sim::gpu::COPY_BACK_EVERY as usize * 2;
+    for _ in 0..turns {
+        sim.step();
+        before = sim.brains.as_mut().unwrap().read_states();
+        for (&id, s) in &before {
+            lately.entry(id).or_default().push(digest(&s.plastic));
+        }
+    }
+    let mut learned = 0;
+    for c in &sim.creatures {
+        let had = lately.get(&c.id).map_or(&[][..], |v| &v[..]);
+        if had.len() == turns {
+            assert!(had.contains(&digest(&c.brain.plastic)), "what #{} had learned was last copied back over {turns} steps ago", c.id);
+            learned += usize::from(c.brain.plastic.iter().any(|&w| w != 0.0));
+        }
+    }
+    assert!(learned > 0, "nobody learned anything to lose");
+    sim.brains.as_ref().unwrap().lose();
+    let (tick, alive) = (sim.tick, sim.creatures.len());
+    for _ in 0..60 {
+        sim.step();
+    }
+    assert!(sim.brains.is_none() && sim.brain_backend.starts_with("CPU"), "{}", sim.brain_backend);
+    assert!(sim.events.iter().any(|e| e.contains("The GPU stopped answering")), "the world's log says so");
+    assert!(sim.tick == tick + 60 && sim.creatures.len() >= alive / 2);
+    let thinks = |c: &evolve_sim::sim::Creature| before.get(&c.id).is_some_and(|s| s.outputs != c.brain.outputs);
+    assert!(sim.creatures.iter().any(thinks), "they still think");
+    // And it can still be saved.
+    let path = std::env::temp_dir().join(format!("evolve-lost-gpu-{}.evo", std::process::id()));
+    save::save(&mut sim, &path).expect("save");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Low priority mode moves a running world's brains to the CPU, to hand the GPU's memory back to
 /// other programs, and later back again: they must carry on from where they were each way.
 #[test]
