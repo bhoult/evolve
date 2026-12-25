@@ -538,6 +538,13 @@ impl Sim {
             let n = self.terrain.tiles();
             self.terrain.worn_tiles.extend(tiles.drain(TILES_PER_SETTLE..).map(|(ti, tj)| ti * n + tj));
         }
+        // What stands on worn or healed ground must follow it too, piece by piece as it's rebuilt.
+        let cells = self.terrain.tile_cells();
+        let sunk: Vec<_> = tiles
+            .iter()
+            .filter(|&&(ti, tj)| worn.contains(&(ti * n + tj)))
+            .map(|&(ti, tj)| (ti * cells, (ti + 1) * cells, tj * cells, (tj + 1) * cells))
+            .collect();
         self.notes.lap(part::RESEATING, &mut lap);
         // (Worked out on every core: up to 32 of them, each of thousands of points.)
         let shapes: Vec<SharedShape> = tiles.par_iter().map(|&(ti, tj)| self.terrain.tile_shape(ti, tj).1).collect();
@@ -558,7 +565,7 @@ impl Sim {
         let squares = (size / SQUARE).ceil() as usize + 1;
         let to_square = |v: f32| (((v + size * 0.5) / SQUARE).floor().max(0.0) as usize).min(squares - 1);
         let mut changed = vec![false; squares * squares];
-        for &(i0, i1, j0, j1) in &patches {
+        for &(i0, i1, j0, j1) in patches.iter().chain(&sunk) {
             for i in to_square(at(i0) - 1.0)..=to_square(at(i1) + 1.0) {
                 changed[i * squares + to_square(at(j0) - 1.0)..=i * squares + to_square(at(j1) + 1.0)].fill(true);
             }
