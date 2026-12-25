@@ -243,7 +243,7 @@ fn bank_reach(half: f32) -> f32 {
 fn brook(xz: vec2<f32>, ground: vec3<f32>, s: Stream, above: f32, pond: f32, n2: f32, n3: f32, px: f32) -> Brook {
     var out: Brook;
     // The smallest threads fade away in the grass, and a stream ends in the sea or a pond.
-    let shown = smoothstep(8.0, 24.0, s.flow) * smoothstep(-0.02, 0.18, above) * (1.0 - smoothstep(0.01, 0.1, pond));
+    let shown = smoothstep(8.0, 24.0, s.flow) * smoothstep(-0.02, 0.18, above) * (1.0 - smoothstep(0.05, 0.16, pond));
     let big = smoothstep(0.4, 0.85, s.half);
     // Here the bank is worn, there it's grown over.
     let worn = smoothstep(0.32, 0.72, vnoise(xz * 1.3 + 7.7) * 0.65 + n2 * 0.35);

@@ -47,7 +47,7 @@ const ACROSS: [(f32, f32); 5] = [(-1.15, 0.0), (-0.75, 0.7), (0.0, 1.0), (0.75, 
 pub const ALONG: usize = 4;
 /// The simulation sends water through a hollow though it isn't full. Out of a dip this deep it's drawn
 /// all the same, m: nobody sees it climb, but they'd see the gap. From a deeper one it comes out of
-/// the ground on the far side, like a spring.
+/// the ground on the far side, like a spring. The bigger the stream, the odder that is: see `climbs`.
 const CLIMBS: f32 = 0.4;
 /// A neck of water has to be this wide to let the sea's waves in, in cells, and past a narrower one
 /// they die down over so many metres, to this share.
@@ -575,8 +575,13 @@ fn gathers(runs: &Runs, h: &[f32], water_level: f32) -> Vec<(f32, f32)> {
     found
 }
 
+/// How deep a hollow a stream of this flow is still drawn out of, m: over a metre for a big one.
+fn climbs(flow: f32) -> f32 {
+    CLIMBS * (1.0 + 2.0 * half_width(flow))
+}
+
 /// Where a stream isn't drawn on, though the simulation sends water that way: up out of a hollow deeper
-/// than `CLIMBS` that isn't full, from its bottom on. `top` is the height of the water at a point, or
+/// than it `climbs` that isn't full, from its bottom on. `top` is the height of the water at a point, or
 /// of the ground.
 fn stops(runs: &Runs, h: &[f32], top: &impl Fn(usize) -> f32) -> Vec<bool> {
     // How high each point's hollow is filled before it spills (the points come after those they run
@@ -610,7 +615,7 @@ fn stops(runs: &Runs, h: &[f32], top: &impl Fn(usize) -> f32) -> Vec<bool> {
             deep[k as usize] = deep[r];
         }
     }
-    (0..h.len()).map(|k| within(&rim, k) && deep[k] > CLIMBS && ahead[k] > top(k) + 0.03).collect()
+    (0..h.len()).map(|k| within(&rim, k) && deep[k] > climbs(runs.flow[k]) && ahead[k] > top(k) + 0.03).collect()
 }
 
 /// Where each point of a stream lies: on the lowest ground near its grid point, so that it runs in
@@ -938,6 +943,7 @@ mod tests {
             let springs: Vec<bool> = net.fed.iter().map(|f| !f).collect();
             (gaps, ends(&net.soaks), ends(&springs))
         };
+        assert!(climbs(10.0) < 0.5 && climbs(1e4) > 1.0 && climbs(1e9) < 1.3);
         // (Hollows 31 cm and 2.6 m deep.)
         let (dip, hollow) = (through(1.0), through(3.5));
         assert_eq!((dip.0, dip.1), (0, 0), "gaps, ends and springs {dip:?}");

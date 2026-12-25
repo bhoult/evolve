@@ -423,8 +423,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     rough = wet_rough(rough, wetness, dip);
 
     // How far apart neighbouring pixels are on the ground. (Derivatives need uniform control flow.)
-    let ax = dpdx(p.xz);
-    let ay = dpdy(p.xz);
+    let across = dpdx(p);
+    let along = dpdy(p);
+    let ax = across.xz;
+    let ay = along.xz;
 
     // The surface of deep water: a second mesh over lakes and ponds (scene.rs), flagged by a UV of
     // -1. Sky reflections and sun glints over a dark body, see-through where it thins out at the
@@ -455,7 +457,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         // A pond lies level.
         if (water > -0.12) {
             let still = shallows(p.xz, col, water, pbr.V.y, n1, n2, px);
-            let on = smoothstep(0.0, 0.05, above);
+            // (It takes over from a stream that runs into it little by little, not at its edge.)
+            let on = smoothstep(0.0, 0.05, above) * mix(1.0, smoothstep(0.0, 0.14, water), cover);
             col = mix(col, still.color, on);
             let covers = still.cover * on;
             pbr.N = normalize(mix(pbr.N, normalize(vec3<f32>(-still.slope.x, 1.0, -still.slope.y)), covers));
@@ -465,9 +468,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         }
     }
     if (cover > 0.0) {
-        // Not so smooth that a bend in the bed mirrors the moon as one white blot: the sky it does
-        // mirror is added at the end.
-        rough = mix(rough, 0.2, cover);
+        // Not so smooth that a bend in the bed mirrors the moon as one white blot, nor, from farther
+        // off, where its ripples are too small to see, that the sun turns a whole reach to snow. The
+        // sky it does mirror is added at the end.
+        rough = mix(rough, mix(0.22, 0.38, smoothstep(0.01, 0.07, px)), cover);
         let stirred = creature_ripples(p.xz, t, px);
         pbr.N = normalize(pbr.N - vec3<f32>(stirred.x, 0.0, stirred.y) * cover);
         // (Turned away from the view it would mirror the top of the sky at full strength.)
@@ -526,7 +530,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         out.color = vec4<f32>(mix(out.color.rgb, inland_mirror(p, r, water_light(), false), fresnel * mirrors), out.color.a);
     }
     if (raised) {
-        out.color.a = cover * (1.0 - smoothstep(-0.02, 0.02, water));
+        // (Seen edge on, a triangle's pixels take their place from far beyond it: a row of bright dots.
+        // The stream on the ground below looks the same.)
+        let face = cross(across, along);
+        let turned = abs(dot(face, pbr.V)) / max(length(face), 1e-9);
+        out.color.a = cover * (1.0 - smoothstep(0.0, 0.12, water)) * smoothstep(0.02, 0.09, turned);
     }
     out.color = main_pass_post_lighting_processing(pbr, out.color);
     return out;
