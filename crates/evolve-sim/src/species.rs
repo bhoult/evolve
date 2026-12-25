@@ -19,6 +19,9 @@ const MOST: usize = 64;
 /// Members that make a species one to reckon with: what becomes of it is followed when it grows into
 /// another (see `SpeciesInfo::took_in`), and told.
 pub const MANY: usize = 10;
+/// How many of those that died out are remembered, to know their kind when it comes again: what
+/// falls from the sky is often like what was there before.
+const REMEMBERED: usize = 16;
 
 #[derive(Clone, Debug, Default)]
 pub struct SpeciesInfo {
@@ -26,8 +29,8 @@ pub struct SpeciesInfo {
     pub id: u32,
     /// World time it was first seen, s.
     pub since: f64,
-    /// The numbers of those (of `MANY` or more at their height) that grew so like it that they
-    /// became one with it: they're no more, but not for having died out.
+    /// The numbers of those (of `MANY` or more at their height) that go on in it: they grew so
+    /// like it that they became one with it, or had died out when it began, of the same kind.
     pub took_in: Arc<[u32]>,
     /// The best-scoring member alive, used to jump to the species.
     pub representative: u64,
@@ -56,6 +59,23 @@ struct Kind {
     took_in: Arc<[u32]>,
 }
 
+/// A kind that died out, `MANY` or more at its height.
+struct Gone {
+    /// Its number, and those of the ones that went on in it.
+    ids: Arc<[u32]>,
+    shape: Shape,
+    /// The species that is its kind again, for as long as that lives.
+    again: Option<u32>,
+}
+
+impl Kind {
+    /// The numbers it has gone by, as far as they matter: its own, if it was ever one to reckon
+    /// with, and those of the ones that go on in it.
+    fn ids(&self) -> Arc<[u32]> {
+        self.took_in.iter().copied().chain((self.most >= MANY).then_some(self.id)).collect()
+    }
+}
+
 /// The species as of the last look, to know them again at the next.
 #[derive(Default)]
 pub struct Kinds {
@@ -63,6 +83,8 @@ pub struct Kinds {
     kinds: Vec<Kind>,
     /// Which species each creature was, by both their numbers.
     of: HashMap<u64, u32>,
+    /// The latest last.
+    gone: Vec<Gone>,
     last_id: u32,
     looks: usize,
     /// The distance they were told apart by.
@@ -77,6 +99,7 @@ impl Kinds {
             // Told apart by another measure, they aren't the same species any more.
             self.kinds.clear();
             self.of.clear();
+            self.gone.clear();
             self.threshold = threshold;
         }
         self.looks += 1;
@@ -93,7 +116,15 @@ impl Kinds {
             }
             let (k, far) = found.unwrap_or_else(|| {
                 self.last_id += 1;
-                self.kinds.push(Kind { id: self.last_id, since: now, shape: genome.shape(), count: 0, most: 0, took_in: Arc::default() });
+                // One that would have been of a species that died out is of its kind again.
+                let lives = |id: u32| self.kinds.binary_search_by_key(&id, |k| k.id).is_ok();
+                let before = self.gone.iter_mut().filter(|g| !g.again.is_some_and(lives)).map(|g| (genome.distance_to(&g.shape), g));
+                let before = before.filter(|b| b.0 < threshold).min_by(|a, b| a.0.total_cmp(&b.0)).map(|b| b.1);
+                let took_in = before.map_or_else(Arc::default, |g| {
+                    g.again = Some(self.last_id);
+                    g.ids.clone()
+                });
+                self.kinds.push(Kind { id: self.last_id, since: now, shape: genome.shape(), count: 0, most: 0, took_in });
                 members.push(Default::default());
                 (self.kinds.len() - 1, 0.0)
             });
@@ -121,7 +152,13 @@ impl Kinds {
             places.push(living_kinds);
             living_kinds += (k.count > 0) as usize;
         }
-        self.kinds.retain(|k| k.count > 0);
+        let (living_ones, died): (Vec<Kind>, Vec<Kind>) = std::mem::take(&mut self.kinds).into_iter().partition(|k| k.count > 0);
+        self.kinds = living_ones;
+        for k in died.into_iter().filter(|k| k.most >= MANY) {
+            self.gone.retain(|g| g.again != Some(k.id));
+            self.gone.push(Gone { ids: k.ids(), shape: k.shape, again: None });
+        }
+        self.gone.drain(..self.gone.len().saturating_sub(REMEMBERED));
         which.iter_mut().for_each(|k| *k = places[*k]);
         self.of.clear();
         self.of.extend(living.iter().zip(&which).map(|((id, _), &k)| (*id, self.kinds[k].id)));
@@ -142,10 +179,9 @@ impl Kinds {
             let less = self.kinds.remove(smaller);
             // (The bigger one may have moved up into the gap.)
             let bigger = a + b - smaller - (smaller < a + b - smaller) as usize;
-            if less.most >= MANY {
-                let all = &mut self.kinds[bigger].took_in;
-                *all = all.iter().chain(less.took_in.iter()).copied().chain([less.id]).collect();
-            }
+            let all = &mut self.kinds[bigger].took_in;
+            *all = all.iter().chain(less.ids().iter()).copied().collect();
+            self.gone.retain(|g| g.again != Some(less.id));
         }
     }
 }
@@ -273,6 +309,29 @@ mod tests {
         assert_eq!(kinds.kinds[1].since, 60.0);
         assert_eq!(look(&mut kinds, &[], 70.0), []);
         assert_eq!(look(&mut kinds, &herd, 80.0), [(5, 20), (4, 7)], "the same shapes come again: new species");
+    }
+
+    #[test]
+    fn a_kind_that_comes_again_is_known_by_what_it_was() {
+        let mut rng = Rng::new(5);
+        let p = small();
+        let a = Genome::random(&mut rng, &p);
+        let b = std::iter::repeat_with(|| Genome::random(&mut rng, &p)).find(|g| g.distance(&a) > 0.4).unwrap();
+        let of = |g: &Genome, from: u64, n: u64| (from..from + n).map(|id| (id, g.clone())).collect::<Vec<_>>();
+        let went_on = |kinds: &Kinds| kinds.kinds.iter().map(|k| (k.id, k.took_in.to_vec())).collect::<Vec<_>>();
+        let mut kinds = Kinds::default();
+        look(&mut kinds, &[of(&a, 0, 12), of(&b, 100, 5)].concat(), 0.0);
+        look(&mut kinds, &[], 2.0);
+        // The few of the other kind were nothing to reckon with.
+        look(&mut kinds, &[of(&a, 20, 1), of(&b, 120, 1)].concat(), 4.0);
+        assert_eq!(went_on(&kinds), [(3, vec![1]), (4, vec![])]);
+        // A lone one dies: its kind may still come again, and then in numbers.
+        look(&mut kinds, &[], 6.0);
+        look(&mut kinds, &of(&a, 40, 15), 8.0);
+        assert_eq!(went_on(&kinds), [(5, vec![1])]);
+        look(&mut kinds, &[], 10.0);
+        look(&mut kinds, &of(&a, 60, 2), 12.0);
+        assert_eq!(went_on(&kinds), [(6, vec![1, 5])], "each number once");
     }
 
     #[test]
