@@ -10,7 +10,8 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -58,12 +59,35 @@ pub struct Saving {
     pub held: Duration,
     /// When the world was let go to run on while this is written.
     pub let_go: Instant,
+    /// The world's own time as it was saved, s.
+    pub time: f64,
+    /// How many bytes it was turned into, before they're compressed.
+    pub raw: u64,
+    orders: Arc<Orders>,
     thread: JoinHandle<Result<(PathBuf, u64), String>>,
+}
+
+/// What those who write a save are told meanwhile.
+#[derive(Default)]
+struct Orders {
+    hurry: AtomicBool,
+    stop: AtomicBool,
 }
 
 impl Saving {
     pub fn is_finished(&self) -> bool {
         self.thread.is_finished()
+    }
+
+    /// Somebody waits for this one after all: a quiet save goes on with all speed.
+    pub fn hurry(&self) {
+        self.orders.hurry.store(true, Ordering::Relaxed);
+    }
+
+    /// Nobody wants this one any more: it stops within a moment and clears its file away, unless
+    /// it was as good as done.
+    pub fn stop(&self) {
+        self.orders.stop.store(true, Ordering::Relaxed);
     }
 
     /// Waits for the file to be written: where it is, and its size in bytes.
@@ -83,9 +107,18 @@ pub fn begin_rescue(sim: &mut Sim, dir: &Path) -> Result<Saving, String> {
     begin_to(sim, Goes::AmongRescued(dir.to_path_buf()))
 }
 
+/// The same for a save nobody asked for, which gets in nobody's way: two threads at low priority
+/// write it, a little at a time, and it's given up rather than leave the disk with less than
+/// `keep_free` bytes.
+pub fn begin_quietly(sim: &mut Sim, path: &Path, keep_free: u64) -> Result<Saving, String> {
+    begin_to(sim, Goes::Quietly(path.to_path_buf(), keep_free))
+}
+
 /// Where a save goes once it's written.
 enum Goes {
     To(PathBuf),
+    /// Like `To`, taking its time (see `begin_quietly`).
+    Quietly(PathBuf, u64),
     /// Under one of the names in this folder that are kept for rescued worlds, and in a hurry: the
     /// desktop gives an app five seconds to end when it closes itself.
     AmongRescued(PathBuf),
@@ -95,7 +128,7 @@ fn begin_to(sim: &mut Sim, goes: Goes) -> Result<Saving, String> {
     let start = Instant::now();
     sim.sync_brains();
     let dir = match &goes {
-        Goes::To(path) => path.parent(),
+        Goes::To(path) | Goes::Quietly(path, _) => path.parent(),
         Goes::AmongRescued(dir) => Some(dir.as_path()),
     };
     if let Some(dir) = dir {
@@ -103,13 +136,19 @@ fn begin_to(sim: &mut Sim, goes: Goes) -> Result<Saving, String> {
     }
     let sections = encode(sim)?;
     let held = start.elapsed();
+    let raw = sections.bytes.iter().map(|b| b.len() as u64).sum();
+    let orders = Arc::new(Orders::default());
+    let told = orders.clone();
     let thread = std::thread::Builder::new()
         .name("evolve-save".into())
-        .spawn(move || write(&goes, sections))
+        .spawn(move || write(&goes, sections, &told))
         .map_err(|e| format!("start writing: {e}"))?;
     Ok(Saving {
         held,
         let_go: Instant::now(),
+        time: sim.time,
+        raw,
+        orders,
         thread,
     })
 }
@@ -169,10 +208,20 @@ fn save_threads() -> &'static rayon::ThreadPool {
     })
 }
 
-/// A section's bytes compressed `block` bytes at a time, on every core if it's `urgent`.
-fn compress(raw: &[u8], block: usize, urgent: bool) -> std::io::Result<Vec<Vec<u8>>> {
+/// Threads for the saves nobody asked for: two, that give way to everything else. The 3.5 GB of a
+/// 5000-a-side island take them most of a minute, which nobody waits for.
+fn quiet_threads() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| crate::islands::pool("evolve-autosave", 2, true))
+}
+
+/// Some bytes compressed `block` at a time, on these threads or else on every core.
+fn compress(raw: &[u8], block: usize, threads: Option<&rayon::ThreadPool>) -> std::io::Result<Vec<Vec<u8>>> {
     let all = || raw.par_chunks(block).map(|b| zstd::bulk::compress(b, LEVEL)).collect();
-    if urgent { all() } else { save_threads().install(all) }
+    match threads {
+        Some(pool) => pool.install(all),
+        None => all(),
+    }
 }
 
 /// Undoes `compress`: `len` bytes from blocks of `block` bytes each (the last one shorter).
@@ -191,15 +240,23 @@ fn decompress(len: usize, blocks: &[&[u8]], block: usize) -> Result<Vec<u8>, Str
     Ok(raw)
 }
 
+/// Blocks compressed at a time for each thread at it, before they're written: enough to keep the
+/// threads busy, few enough that a save soon hears its orders and the compressed bytes of a big
+/// section (the terrain's are gigabytes) are never all in memory.
+const BLOCKS_EACH: usize = 4;
+/// A quiet save hands the disk this many bytes at a time and waits for it. Left to pile up, they'd
+/// go out in one burst that holds up every other program's writing.
+const HAND_OVER: usize = 256 << 20;
+
 /// Writes the file: the magic; the block size, the counts of physics worlds and creature sections
 /// and the number of sections; then each section as its length, its number of blocks and each
-/// block's length and bytes (all little-endian). A section at a time, each one's bytes dropped
-/// once written, so a save never holds the whole world twice over besides the world itself. Returns
-/// where it is, and its size.
-fn write(goes: &Goes, sections: Sections) -> Result<(PathBuf, u64), String> {
-    let (beside, urgent) = match goes {
-        Goes::To(path) => (path.clone(), false),
-        Goes::AmongRescued(dir) => (dir.join(RESCUED_NAME), true),
+/// block's length and bytes (all little-endian). Each section's bytes are dropped once written, so
+/// a save never holds the whole world twice over besides the world itself. Returns where it is,
+/// and its size.
+fn write(goes: &Goes, sections: Sections, orders: &Orders) -> Result<(PathBuf, u64), String> {
+    let beside = match goes {
+        Goes::To(path) | Goes::Quietly(path, _) => path.clone(),
+        Goes::AmongRescued(dir) => dir.join(RESCUED_NAME),
     };
     if let Some(dir) = beside.parent() {
         clear_unfinished(dir);
@@ -207,31 +264,68 @@ fn write(goes: &Goes, sections: Sections) -> Result<(PathBuf, u64), String> {
     // Written beside the target and renamed, so a crash never leaves a half-written save; each
     // evolve to a file of its own, so two that save under one name don't write into each other's.
     let tmp = beside.with_extension(format!("{}.{UNFINISHED}", std::process::id()));
+    let hurried = || orders.hurry.load(Ordering::Relaxed);
+    let wanted = || if orders.stop.load(Ordering::Relaxed) { Err(std::io::Error::other("it was stopped")) } else { Ok(()) };
     let result = (|| -> std::io::Result<PathBuf> {
         let mut w = BufWriter::new(File::create(&tmp)?);
         w.write_all(MAGIC)?;
         for n in [BLOCK as u32, sections.shards, sections.creature_sections, sections.bytes.len() as u32] {
             w.write_all(&n.to_le_bytes())?;
         }
+        let mut in_hand = 0;
         for raw in sections.bytes {
-            let blocks = compress(&raw, BLOCK, urgent)?;
             w.write_all(&(raw.len() as u64).to_le_bytes())?;
-            drop(raw);
-            w.write_all(&(blocks.len() as u32).to_le_bytes())?;
-            for b in &blocks {
-                w.write_all(&(b.len() as u32).to_le_bytes())?;
-                w.write_all(b)?;
+            w.write_all(&(raw.len().div_ceil(BLOCK) as u32).to_le_bytes())?;
+            let mut rest = &raw[..];
+            while !rest.is_empty() {
+                // (A test holds a quiet one up with a file of this name beside it.)
+                #[cfg(test)]
+                while matches!(goes, Goes::Quietly(..)) && beside.with_file_name("hold").exists() && !hurried() && wanted().is_ok() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                wanted()?;
+                let threads = match goes {
+                    Goes::To(_) => Some(save_threads()),
+                    Goes::Quietly(..) if !hurried() => Some(quiet_threads()),
+                    _ => None,
+                };
+                let n = threads.map_or_else(rayon::current_num_threads, |t| t.current_num_threads());
+                let (now, later) = rest.split_at(rest.len().min(n * BLOCKS_EACH * BLOCK));
+                rest = later;
+                for b in compress(now, BLOCK, threads)? {
+                    w.write_all(&(b.len() as u32).to_le_bytes())?;
+                    w.write_all(&b)?;
+                    in_hand += b.len();
+                }
+                if let Goes::Quietly(path, keep_free) = goes
+                    && in_hand >= HAND_OVER
+                    && !hurried()
+                {
+                    in_hand = 0;
+                    w.flush()?;
+                    w.get_ref().sync_data()?;
+                    // (Others write to the disk as well.)
+                    if path.parent().and_then(crate::machine::disk_free).is_some_and(|free| free < *keep_free) {
+                        return Err(std::io::Error::other("the disk is nearly full"));
+                    }
+                }
             }
         }
         let file = w.into_inner().map_err(|e| e.into_error())?;
         match goes {
-            Goes::To(path) => {
+            Goes::To(path) | Goes::Quietly(path, _) if !hurried() => {
                 file.sync_all()?;
+                wanted()?;
                 std::fs::rename(&tmp, path)?;
                 Ok(path.clone())
             }
             // In its place first: from then on it's safe from evolve being killed, though from a
             // power cut only once it's synced.
+            Goes::To(path) | Goes::Quietly(path, _) => {
+                std::fs::rename(&tmp, path)?;
+                file.sync_all()?;
+                Ok(path.clone())
+            }
             Goes::AmongRescued(dir) => {
                 let path = put_among_rescued(&tmp, dir)?;
                 file.sync_all()?;
@@ -243,6 +337,11 @@ fn write(goes: &Goes, sections: Sections) -> Result<(PathBuf, u64), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("write {}: {e}", tmp.display())
     })?;
+    // That it has its name must reach the disk too: a power cut could leave the old file there, or
+    // none. (Not every system lets a folder be opened.)
+    if let Some(dir) = path.parent().and_then(|d| File::open(d).ok()) {
+        let _ = dir.sync_all();
+    }
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     Ok((path, bytes))
 }
@@ -252,7 +351,7 @@ const UNFINISHED: &str = "evo.tmp";
 
 /// Clears away what evolves that are no more (killed, or the power went) left half written in
 /// `dir`: gigabytes, under names nobody looks for.
-fn clear_unfinished(dir: &Path) {
+pub fn clear_unfinished(dir: &Path) {
     // (Only where it can be told who still runs.)
     if !Path::new("/proc/self").exists() {
         return;
@@ -303,6 +402,32 @@ pub fn put_among_rescued(file: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     let age = |p: &PathBuf| p.metadata().and_then(|m| m.modified()).ok();
     let oldest = rescued_names(dir).min_by_key(age).expect("there are names");
     std::fs::rename(file, &oldest).map(|()| oldest)
+}
+
+/// Left free on the disk by a world that's rescued: it may have grown since anybody knew its size,
+/// and whatever else is ending wants to write too.
+const SPARE: u64 = 1_000_000_000;
+
+/// Sees to it that a world of this size fits among the rescued ones in `dir`, on a disk with
+/// `free` bytes left. Where there's only room for it in place of the oldest of them, that one goes
+/// now and not once this is written, but never the last world evolve has kept by itself: this one
+/// may not get finished. Or else, why it doesn't fit.
+pub fn room_to_rescue(dir: &Path, bytes: u64, free: Option<u64>) -> Result<(), String> {
+    let needed = bytes.saturating_add(SPARE);
+    let Some(free) = free.filter(|f| *f < needed) else {
+        return Ok(());
+    };
+    let all = list(dir);
+    let mut rescued = all.iter().filter(|s| is_rescued(&s.0));
+    // (Newest first.)
+    let oldest = rescued.next_back();
+    let mut another = || rescued.next().is_some() || list(&crate::autosave::folder(dir)).iter().any(|s| crate::autosave::is_autosave(&s.0));
+    match oldest {
+        Some((path, _, size)) if free.saturating_add(*size) >= needed && another() => {
+            std::fs::remove_file(path).map_err(|e| format!("{} can't make room for it: {e}", path.display()))
+        }
+        _ => Err(format!("there's no room, the disk has only {} free", crate::autosave::gb(free))),
+    }
 }
 
 pub fn load(path: &Path) -> Result<Sim, String> {
@@ -517,14 +642,14 @@ mod tests {
         let mut raw: Vec<u8> = (0..2500).map(|_| rng.range(0.0, 256.0) as u8).collect();
         raw.extend(std::iter::repeat_n(7u8, 2000));
         for block in [1000, 4500, 10_000] {
-            let blocks = compress(&raw, block, false).unwrap();
+            let blocks = compress(&raw, block, Some(save_threads())).unwrap();
             assert_eq!(blocks.len(), raw.len().div_ceil(block));
             let refs: Vec<&[u8]> = blocks.iter().map(|b| b.as_slice()).collect();
             assert_eq!(decompress(raw.len(), &refs, block).unwrap(), raw);
         }
-        assert!(compress(&[], 1000, false).unwrap().is_empty(), "an empty section has no blocks");
+        assert!(compress(&[], 1000, Some(quiet_threads())).unwrap().is_empty(), "an empty section has no blocks");
         assert_eq!(decompress(0, &[], 1000).unwrap(), Vec::<u8>::new());
-        let blocks = compress(&raw, 1000, true).unwrap();
+        let blocks = compress(&raw, 1000, None).unwrap();
         let refs: Vec<&[u8]> = blocks.iter().map(|b| b.as_slice()).collect();
         assert!(decompress(raw.len(), &refs[1..], 1000).is_err(), "a block missing is an error");
         assert!(decompress(raw.len() - 1, &refs, 1000).is_err(), "and so is a wrong length");
@@ -536,6 +661,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Sections longer than what's compressed at a time come out the same whoever writes them, and
+    /// as `read_sections` wants them.
+    #[test]
+    fn a_save_is_the_same_file_however_it_is_written() {
+        let dir = folder("quietly");
+        let world = || Sections {
+            shards: 0,
+            creature_sections: 0,
+            bytes: vec![vec![1; 10], (0..150 << 20).map(|k: usize| (k >> 12) as u8).collect(), vec![]],
+        };
+        let hurried = Orders { hurry: AtomicBool::new(true), stop: AtomicBool::new(false) };
+        let all = [
+            (Goes::To(dir.join("a.evo")), Orders::default()),
+            (Goes::Quietly(dir.join("b.evo"), 0), Orders::default()),
+            (Goes::Quietly(dir.join("c.evo"), 0), hurried),
+            (Goes::AmongRescued(dir.clone()), Orders::default()),
+        ]
+        .map(|(goes, orders)| std::fs::read(write(&goes, world(), &orders).unwrap().0).unwrap());
+        assert!(all.iter().all(|f| *f == all[0]));
+        // After the magic and four numbers, the first section: its length, one block, that
+        // block's length and bytes. Then the second.
+        let number = |at: usize| u32::from_le_bytes(all[0][at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!((number(24), number(32)), (10, 1));
+        let second = 24 + 16 + number(36);
+        let (len, n) = (number(second), number(second + 8));
+        assert_eq!((len, n), (150 << 20, 10));
+        let (mut at, mut blocks) = (second + 12, Vec::new());
+        for _ in 0..n {
+            blocks.push(&all[0][at + 4..at + 4 + number(at)]);
+            at += 4 + number(at);
+        }
+        assert!(decompress(len, &blocks, BLOCK).unwrap() == world().bytes[1]);
+        assert_eq!(all[0].len(), at + 12, "and an empty one");
+        // Stopped: nothing is left of it, and what was there still is.
+        let stopped = Orders { hurry: AtomicBool::new(false), stop: AtomicBool::new(true) };
+        assert!(write(&Goes::Quietly(dir.join("b.evo"), 0), world(), &stopped).is_err());
+        assert!(std::fs::read(dir.join("b.evo")).unwrap() == all[0]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -559,6 +725,26 @@ mod tests {
         assert_eq!(rescue("4"), "rescued-2.evo");
         assert_eq!([read("rescued.evo"), read("rescued-2.evo"), read("rescued-3.evo"), read("quicksave.evo")], ["1", "4", "3", "his own"]);
         assert!(!is_rescued(&dir.join("rescued-4.evo")) && !is_rescued(&dir.join("rescued by hand.evo")));
+        // On a full disk the oldest goes first, if that helps and it isn't the last.
+        const GB: u64 = 1_000_000_000;
+        let big = |name: &str| File::options().write(true).create(true).truncate(false).open(dir.join(name)).unwrap().set_len(3 * GB).unwrap();
+        let there = || ["rescued.evo", "rescued-2.evo", "rescued-3.evo", "quicksave.evo"].map(|f| dir.join(f).exists() as u8);
+        (big("rescued.evo"), big("rescued-2.evo"), big("rescued-3.evo"), big("quicksave.evo"));
+        (old("rescued.evo", 100), old("rescued-2.evo", 50), old("rescued-3.evo", 200), old("quicksave.evo", 900));
+        let room = |free: u64| room_to_rescue(&dir, 3 * GB, Some(free));
+        assert!(room(4 * GB).is_ok() && room_to_rescue(&dir, 3 * GB, None).is_ok());
+        assert_eq!(room(GB / 2).unwrap_err(), "there's no room, the disk has only 0.5 GB free", "nor without the oldest");
+        assert_eq!(there(), [1, 1, 1, 1]);
+        assert!(room(GB).is_ok());
+        assert_eq!(there(), [1, 1, 0, 1]);
+        assert!(room(GB).is_ok());
+        assert_eq!(there(), [0, 1, 0, 1]);
+        assert!(room(GB).is_err(), "it's the last");
+        assert_eq!(there(), [0, 1, 0, 1]);
+        std::fs::create_dir_all(dir.join("autosaves")).unwrap();
+        big("autosaves/autosave-1.evo");
+        assert!(room(GB).is_ok());
+        assert_eq!(there(), [0, 0, 0, 1]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1147,6 +1147,35 @@ fn the_world_is_the_same_on_one_thread_or_many() {
     assert_eq!(one, many);
 }
 
+/// Saving takes the world apart to turn it into bytes and puts it together again; told to the
+/// screen or not, saved or not, it goes on the same to the bit.
+#[test]
+fn a_world_saved_on_the_way_goes_on_as_if_it_hadnt_been() {
+    let params = SimParams { min_population: 24, max_population: 40, rain_fill_time: 2.0, ..quiet_params() };
+    let dir = std::env::temp_dir().join(format!("evolve-on-the-way-{}", std::process::id()));
+    let run = |saved: bool| {
+        let mut sim = Sim::new(params.clone());
+        for t in 0..600 {
+            sim.step();
+            if saved && t % 150 == 100 {
+                save::begin_quietly(&mut sim, &dir.join("way.evo"), 0).unwrap().wait().unwrap();
+                sim.snapshot(Default::default(), Default::default());
+            }
+        }
+        sim.creatures
+            .iter()
+            .map(|c| {
+                let t = sim.torso_of(c).unwrap().translation();
+                (c.id, c.energy.to_bits(), c.health.to_bits(), [t.x.to_bits(), t.y.to_bits(), t.z.to_bits()])
+            })
+            .collect::<Vec<_>>()
+    };
+    let (alone, saved) = (run(false), run(true));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(alone.len() >= 20, "a world full of creatures: {}", alone.len());
+    assert_eq!(alone, saved);
+}
+
 /// A creature with the blessing of heaven can't die of hunger, changes when its hour comes (a
 /// new genome, the same creature), and dies like any other once the blessing is lifted.
 #[test]
