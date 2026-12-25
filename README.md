@@ -34,6 +34,10 @@ cargo run --release -p evolve -- --seed 42 --speed 4 --set min_population=80 --s
 Sound needs the ALSA development files to build (`sudo apt install libasound2-dev` on
 Debian/Ubuntu). Without them, the build fails rather than running silently.
 
+The first start of a new version takes some seconds longer, as the graphics driver prepares the
+shaders; a cover says so until the island can be drawn whole, and while a world given with `--load` is
+read.
+
 The window opens through XWayland. For a native Wayland window, install `libwayland-dev` and
 build with `--features wayland`.
 
