@@ -1825,7 +1825,7 @@ impl HistoryLines {
             ],
             PlotKind::Traits => &[
                 ("neurons", theme::VIOLET, |s| s.mean_neurons as f64),
-                ("limbs", theme::BRASS, |s| s.mean_limbs as f64),
+                ("body parts", theme::BRASS, |s| s.mean_limbs as f64 + 1.0),
                 ("diet x10 (meat)", theme::CORAL, |s| s.mean_diet as f64 * 10.0),
                 ("mass / 10 kg", theme::SKY, |s| s.mean_mass as f64 / 10.0),
             ],
@@ -2196,14 +2196,16 @@ fn species_list(ui: &mut egui::Ui, snap: &Snapshot, link: &SimLink, cam: &mut Or
                 let [r, g, b] = s.color.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
                 ui.painter().rect_filled(rect, 3.0, egui::Color32::from_rgb(r, g, b));
                 let resp = resp.on_hover_text(format!(
-                    "{:.0} kg on average, {} children among the living",
-                    s.mean_mass, s.births
+                    "{:.0} kg and {:.1} body parts on average, {} children among the living",
+                    s.mean_mass,
+                    s.mean_limbs + 1.0,
+                    s.births
                 ));
                 let clicked = resp.clicked()
                     | ui.selectable_label(false, format!("{}", s.count)).clicked()
                     | ui.selectable_label(false, format!("{}", s.max_generation)).clicked()
                     | ui.selectable_label(false, format!("{:.0}%", s.mean_diet * 100.0)).clicked()
-                    | ui.selectable_label(false, format!("{:.1}", s.mean_limbs)).clicked()
+                    | ui.selectable_label(false, format!("{}", s.limbs)).clicked()
                     | ui.selectable_label(false, format!("{:.0}", s.mean_neurons)).clicked();
                 if clicked {
                     link.cmd(Command::Select(Some(s.representative)));
