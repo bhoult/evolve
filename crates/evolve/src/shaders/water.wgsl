@@ -9,6 +9,7 @@
 #import evolve::heights::terrain_height
 #import evolve::ground::cell_rand
 #import evolve::inland::{short_waves, heading, glitter, rain_rings}
+#import evolve::streams::open_to_sea
 
 // Where creatures stir the surface; written each frame by splash.rs.
 struct Ripple {
@@ -51,9 +52,10 @@ fn amp(i: u32) -> f32 {
     return env.wave_amp[i / 4u][i % 4u];
 }
 
-/// Waves die down in the shallows, but some swell still reaches the beach.
-fn shore_factor(depth: f32) -> f32 {
-    return 0.2 + 0.8 * smoothstep(0.0, 5.0, depth);
+/// Waves die down in the shallows, but some swell still reaches the beach. None gets into a pond
+/// that isn't joined to the sea (`open`, 0 to 1: see `open_to_sea`).
+fn shore_factor(depth: f32, open: f32) -> f32 {
+    return (0.2 + 0.8 * smoothstep(0.0, 5.0, depth)) * open;
 }
 
 @vertex
@@ -63,7 +65,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     let base = (model * vec4<f32>(v.position, 1.0)).xyz;
     let xz = base.xz;
     let depth = env.world.x - terrain_height(xz);
-    let shore = shore_factor(depth);
+    let shore = shore_factor(depth, open_to_sea(xz));
     // Rings get coarser away from the camera; fade waves too short for the spacing.
     let spacing = RING_B * (length(v.position.xz) + RING_A);
     let chop = env.sea.x;
@@ -314,11 +316,12 @@ struct Surf {
 /// Waves on the beach: they break as they come in, run up the sand fast, draw back slowly and leave
 /// lace and a shine on it. `over` is how far the water's surface stands above the ground here
 /// (below 0 up the beach), `depth` the same at rest, `steep` the ground's slope and `up` the way it
-/// rises, `facing` how squarely the waves meet this shore, `fw` meters per pixel.
+/// rises, `facing` how squarely the waves meet this shore, `open` how much of the open sea's waves
+/// gets here, `fw` meters per pixel.
 ///
 /// All of it is worked out from the clock: each wave comes by every depth so long before it gets to
 /// the water's edge, so its age says how much of its foam is left.
-fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: f32, sea: f32, t: f32, fw: f32) -> Surf {
+fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: f32, open: f32, sea: f32, t: f32, fw: f32) -> Surf {
     var out: Surf;
     // Each stretch of shore keeps its own time, and no front is quite straight.
     let turn = t / SWASH + vnoise(p * 0.021) * 1.3 + (vnoise(p * 0.11 + 3.7) - 0.5) * 0.3 + (vnoise(p * 0.45 + 9.1) - 0.5) * 0.11 + (vnoise(p * 1.7 + 2.3) - 0.5) * 0.05;
@@ -326,7 +329,7 @@ fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: 
     // Some waves are bigger than others.
     let size = 0.55 + 0.45 * cell_rand(vec2<i32>(i32(floor(turn)), 3)).x;
     let lobes = 0.75 + 0.5 * vnoise(p * 0.7 + vec2<f32>(floor(turn) * 3.7, 0.0));
-    let tallest = min((0.22 + 0.42 * sea) * size * lobes * facing, steep * (2.2 + 4.0 * sea));
+    let tallest = min((0.22 + 0.42 * sea) * size * lobes * facing * open, steep * (2.2 + 4.0 * sea));
     let back = max(since - RUN_UP, 0.0) / (1.0 - RUN_UP);
     let run = sin(min(since / RUN_UP, 1.0) * 1.5707963) * (1.0 - back * sqrt(back));
     let high = tallest * run + over;
@@ -339,14 +342,14 @@ fn surf(p: vec2<f32>, over: f32, depth: f32, steep: f32, up: vec2<f32>, facing: 
     let coming = turn + 0.64 * sqrt(max(depth + aside * steep, 0.0)) * (1.0 / (0.12 * SWASH));
     let age = fract(coming) * SWASH;
     let breaks_at = (0.7 + 0.85 * sea) * (0.5 + 0.5 * facing);
-    let strength = (0.5 + 0.5 * cell_rand(vec2<i32>(i32(floor(coming)), 3)).x) * (0.75 + 0.25 * facing)
+    let strength = (0.5 + 0.5 * cell_rand(vec2<i32>(i32(floor(coming)), 3)).x) * (0.75 + 0.25 * facing) * open
         * (1.0 - smoothstep(breaks_at * 0.55, breaks_at * 1.25, depth));
     let cover = strength * (0.6 * exp(-age * 2.6) + (0.74 - 0.14 * sea) * exp(-age * (0.3 + 0.12 * sea))) * (1.0 - smoothstep(0.75, 1.0, age / SWASH))
         * smoothstep(0.0, 0.22, age);
     // The edge of the water: white as it runs up, a thread as it draws back.
     let from_edge = max(high, 0.0) / max(steep, 0.03);
     let rushing = 1.0 - smoothstep(RUN_UP * 0.8, RUN_UP * 1.7, since);
-    let edge = exp(-from_edge / (0.2 + (0.5 + 0.3 * sea) * rushing * facing + 0.4 * fw)) * mix(0.32, 0.95, rushing * facing);
+    let edge = exp(-from_edge / (0.2 + (0.5 + 0.3 * sea) * rushing * facing + 0.4 * fw)) * mix(0.32, 0.95, rushing * facing) * open;
     // The lace rides in and out with the water.
     let ride = up * (min(tallest * run / max(steep, 0.03), 4.0) * exp(-max(depth, 0.0) * 4.0));
     out.foam = max(lace(p - ride, cover, fw), froth(p - ride, edge, fw)) * out.film;
@@ -423,7 +426,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // (Not evenly, or that would show too where the land runs up to the edge.)
     let falls = 0.5 + 0.7 * vnoise(xz * 0.045 + 2.1);
     let water_depth = select(bed_depth, max(bed_depth, 0.0) + falls * beyond, beyond > 0.0);
-    let shore = select(shore_factor(bed_depth), 1.0, beyond > 0.0);
+    var open = 1.0;
+    if (beyond <= 0.0) {
+        open = open_to_sea(inside);
+    }
+    let shore = select(shore_factor(bed_depth, open), 1.0, beyond > 0.0);
 
     // The beach, and the waves on it. `film` also fades the sea in over its first centimeters, so it
     // has no cut edge where it meets the sand.
@@ -435,7 +442,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if (beyond > 0.0) {
         // Against the side of the map, where the land there stands out of the water.
         if (beyond < 8.0 && bed_depth < 0.0) {
-            beach.foam = surf(xz, beyond * 0.3, beyond * 0.3, 0.3, vec2<f32>(0.0), 0.5, sea, t, fw).foam * smoothstep(0.0, -0.1, bed_depth);
+            beach.foam = surf(xz, beyond * 0.3, beyond * 0.3, 0.3, vec2<f32>(0.0), 0.5, 1.0, sea, t, fw).foam * smoothstep(0.0, -0.1, bed_depth);
         }
     } else if (bed_depth < band) {
         let here = clamp(in.world.xz, vec2<f32>(-half), vec2<f32>(half));
@@ -445,6 +452,15 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         if (over < -0.3 - 0.53 * sea) {
             return vec4<f32>(0.0);
         }
+        // Still water ends where the ground comes out of it.
+        beach.film = smoothstep(0.0, 0.04, over);
+        if (open < 0.04 && over < 0.0) {
+            return vec4<f32>(0.0);
+        }
+    }
+    if (beyond <= 0.0 && bed_depth < band && open >= 0.04) {
+        let here = clamp(in.world.xz, vec2<f32>(-half), vec2<f32>(half));
+        let ground = terrain_height(here);
         // The lie of the land, over a stride: from one grid point to the next it's all corners.
         let e = max(env.world.y / max(env.world.z - 1.0, 1.0), 0.8);
         let lo = max(here - e, vec2<f32>(-half));
@@ -458,7 +474,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         // Waves come in with the wind, but bend round to every shore.
         let wind_way = env.wind.xy / max(length(env.wind.xy), 0.05);
         let facing = 0.45 + 0.55 * smoothstep(-0.4, 0.7, dot(wind_way, up));
-        beach = surf(here, over, env.world.x - ground, steep, up, facing, sea, t, fw);
+        beach = surf(here, over, env.world.x - ground, steep, up, facing, open, sea, t, fw);
         // Gone by the depth this stops at, or it ends in a cut edge; and a dead level bed has none.
         beach.foam *= (1.0 - smoothstep(0.8 * band, 0.98 * band, bed_depth)) * smoothstep(0.015, 0.06, steep);
         if (over < 0.0) {
@@ -500,10 +516,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let way = select(vec2<f32>(1.0, 0.0), wind / max(length(wind), 1e-4), length(wind) > 0.05);
     // Gusts roughen the water in drifting patches.
     let gusts = vnoise(xz * 0.025 + env.wind.zw * 0.001) * 0.7 + vnoise(xz * 0.07 + 3.3) * 0.3;
-    let detail = (0.035 + 0.06 * sea) * (0.35 + 1.1 * gusts);
+    // (In a pond only the short waves of its own breeze.)
+    let detail = (0.035 + 0.06 * sea * open) * (0.35 + 1.1 * gusts) * mix(0.35, 1.0, open);
     if (fw_least < 0.9) {
         let small = short_waves(xz, way, t, px_x, px_y, detail * 0.8, 3);
-        relief = wavelets(xz, way, t, px_x, px_y) * (0.45 + 0.75 * gusts) * (1.0 - smoothstep(0.5, 0.9, fw_least));
+        relief = wavelets(xz, way, t, px_x, px_y) * (0.45 + 0.75 * gusts) * mix(0.25, 1.0, open) * (1.0 - smoothstep(0.5, 0.9, fw_least));
         g += small.xy + relief * (0.05 + 0.09 * sea);
         relief += small.xy * 2.5 * (1.0 - smoothstep(0.015, 0.05, fw));
         rough += small.z;
@@ -601,10 +618,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // Whitecaps: only some crests break, and leave foam behind them that the wind draws out.
     // (Judged by a pixel's size both ways: along the view alone, all but the nearest went missing.)
     let fw_mean = sqrt(fw * fw_least);
-    if (sea > 0.3 && fw_mean < 1.6) {
+    if (sea > 0.3 && fw_mean < 1.6 && open > 0.04) {
         let gust = smoothstep(0.25, 0.8, 0.6 * vnoise(xz * 0.04 + t * 0.01)
             + 0.4 * vnoise(vec2<f32>(xz.x * 0.809 - xz.y * 0.588, xz.x * 0.588 + xz.y * 0.809) * 0.13 - t * 0.02));
-        var cover = whitecaps(xz, shore, t, sea) * smoothstep(0.3, 0.6, sea);
+        var cover = whitecaps(xz, shore, t, sea) * smoothstep(0.3, 0.6, sea) * open;
         // Old foam gathers in long lines down the wind. Only close by: from afar the holes in it
         // look like netting.
         let lines = streaks(xz + vnoise_d(xz * 0.05).yz * 3.0, way, 0.55, 14.0);

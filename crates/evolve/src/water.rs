@@ -17,6 +17,7 @@ use evolve_sim::terrain::Terrain;
 use crate::Snap;
 use crate::camera::MainCamera;
 use crate::env::{EnvGpu, EnvSystems, heights_buffer, shader};
+use crate::streams::Streams;
 
 pub struct WaterPlugin;
 
@@ -42,6 +43,9 @@ pub struct WaterMaterial {
     heights: Buffer,
     #[storage(102, read_only, buffer)]
     ripples: Buffer,
+    /// Which water the sea's waves get to (streams.rs).
+    #[storage(103, read_only, buffer)]
+    streams: Buffer,
 }
 
 impl Material for WaterMaterial {
@@ -117,11 +121,13 @@ fn spawn_ocean(
     gpu: Res<EnvGpu>,
     heights: Res<Heights>,
     ripples: Res<RippleBuffer>,
+    streams: Res<Streams>,
 ) {
     let mat = materials.add(WaterMaterial {
         env: gpu.buffer.clone(),
         heights: heights.buffer.clone(),
         ripples: ripples.0.clone(),
+        streams: streams.buffer.clone(),
     });
     commands.spawn((
         Mesh3d(meshes.add(polar_grid())),
@@ -165,10 +171,16 @@ fn update_heights(
     snap: Res<Snap>,
     device: Res<RenderDevice>,
     mut heights: ResMut<Heights>,
+    streams: Res<Streams>,
     ocean: Single<&Ocean>,
     mut materials: ResMut<Assets<WaterMaterial>>,
 ) {
     let _cost = crate::FrameCost::start("update_heights");
+    if materials.get(&ocean.0).is_some_and(|m| m.streams.id() != streams.buffer.id())
+        && let Some(m) = materials.get_mut(&ocean.0)
+    {
+        m.streams = streams.buffer.clone();
+    }
     let t = &snap.0.terrain;
     if t.res < 3 || heights.buffer.size() == (t.res * t.res * 4) as u64 {
         return;

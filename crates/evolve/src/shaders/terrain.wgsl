@@ -22,6 +22,7 @@
 }
 #endif
 #import evolve::env::{env, vnoise, gnoise, fbm, cloud_shadow}
+#import evolve::streams::open_to_sea
 #import evolve::inland::{lake_surface, shallows, inland_mirror, water_light}
 
 // Water depth and soil moisture at each grid point, two half floats per u32 (scene.rs).
@@ -337,7 +338,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Beach: sand paler where it's drier, blown into ripples, with grit, bits of shell and, above
     // the reach of the waves, a line of weed they left.
-    let wash = 0.25 + env.sea.y * 0.7;
+    // (By a pond that isn't joined to the sea there's little of either: no waves get there.)
+    var open_sea = 1.0;
+    if (above < 2.0) {
+        open_sea = open_to_sea(p.xz);
+    }
+    let wash = (0.25 + env.sea.y * 0.7) * mix(0.2, 1.0, open_sea);
     if (sandy > 0.0 && above > -0.3) {
         var sand = sand_dry * (0.86 + 0.14 * n2 + 0.16 * (n3 - 0.5)) * (0.94 + 0.12 * smoothstep(0.3, 1.2, above));
         let blown = band(px, 2.8) * smoothstep(wash, wash + 0.25, above) * sandy
@@ -355,7 +361,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         sand = mix(sand, select(lin(vec3<f32>(0.45, 0.40, 0.34)), lin(vec3<f32>(0.93, 0.89, 0.82)), grit.z > 0.94), shell * 0.8);
         let left_at = wash + 0.1 + 0.16 * (vnoise(p.xz * 0.35 + 3.0) - 0.5) + 0.06 * (n1 - 0.5);
         let weed = (1.0 - smoothstep(0.015, 0.07, abs(above - left_at))) * smoothstep(0.4, 0.62, vnoise(p.xz * 1.3) * 0.6 + n2 * 0.4 + (n3 - 0.5) * 0.4);
-        sand = mix(sand, lin(vec3<f32>(0.24, 0.20, 0.12)), weed * 0.65 * band(px, 7.0));
+        sand = mix(sand, lin(vec3<f32>(0.24, 0.20, 0.12)), weed * 0.65 * band(px, 7.0) * smoothstep(0.3, 0.8, open_sea));
         col = mix(col, sand, sandy);
     }
     rough = mix(rough, 0.88, sandy);

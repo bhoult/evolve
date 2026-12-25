@@ -19,6 +19,7 @@ use evolve_sim::snapshot::HighlightKind;
 use evolve_sim::terrain::Terrain;
 
 use crate::camera::MainCamera;
+use crate::streams::Streams;
 use crate::weather_fx::LightningStrike;
 use crate::{Args, Snap};
 
@@ -447,7 +448,7 @@ fn feed_audio(
     sound: Option<Res<Sound>>,
     tape: Res<Tape>,
     mut settings: ResMut<SoundSettings>,
-    snap: Res<Snap>,
+    (snap, streams): (Res<Snap>, Res<Streams>),
     time: Res<Time>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
     mut strikes: MessageReader<LightningStrike>,
@@ -484,24 +485,29 @@ fn feed_audio(
     let wl = snap.params.water_level;
     let pos = cam.translation();
     let ground = t.height_at(pos.x, pos.z).max(wl);
-    // How much of what's below the camera is water, sampled around the spot it looks at.
+    // How much of what's below the camera is water, sampled around the spot it looks at, and how much
+    // of that has the open sea's waves: a pond makes no surf.
     let fwd = cam.forward().as_vec3();
     let look = if fwd.y < -0.05 { pos + fwd * ((pos.y - ground) / -fwd.y).min(400.0) } else { pos };
     let mut water = 0.0;
+    let mut waves = 0.0;
     let mut water_at = Vec2::ZERO;
     for k in 0..12 {
         let a = k as f32 * TAU / 12.0;
         for r in [8.0, 20.0] {
-            if t.height_at(look.x + a.cos() * r, look.z + a.sin() * r) < wl {
+            let (x, z) = (look.x + a.cos() * r, look.z + a.sin() * r);
+            if t.height_at(x, z) < wl {
+                let open = streams.net.open_at(x, z);
                 water += 1.0;
-                water_at += Vec2::from_angle(a);
+                waves += open;
+                water_at += Vec2::from_angle(a) * open;
             }
         }
     }
     // Which side the water lies on: none in particular when it's all around.
     let right = cam.right().as_vec3();
-    let water_side = water_at.dot(Vec2::new(right.x, right.z)) / f32::max(water, 1.0);
-    let water = water / 24.0;
+    let water_side = water_at.dot(Vec2::new(right.x, right.z)) / f32::max(waves, 1.0);
+    let (water, waves) = (water / 24.0, waves / 24.0);
     let near = 1.0 / (1.0 + ((pos.y - ground).max(0.0) / 60.0).powi(2));
     let wind = ((w.wind[0].powi(2) + w.wind[1].powi(2)).sqrt() / 18.0).min(1.2);
     // A tsunami roars from wherever its crest is.
@@ -523,7 +529,7 @@ fn feed_audio(
     air.wind = ((0.1 + 0.9 * wind) * (0.55 + 0.45 * (1.0 - near))).max(1.2 * roar).max(0.9 * wave);
     air.rain = w.rain * (0.4 + 0.6 * near);
     // Loudest at the shoreline, where land and water meet.
-    let surf = (4.0 * water * (1.0 - water) * 0.8 + water * 0.2) * near * (0.6 + 0.6 * wind.min(1.0));
+    let surf = (4.0 * waves * (1.0 - water) * 0.8 + waves * 0.2) * near * (0.6 + 0.6 * wind.min(1.0));
     air.surf = surf.max(1.8 * wave);
     air.surf_pan = if 1.8 * wave > surf { wave_side } else { water_side };
     air.night = 1.0 - w.daylight;

@@ -31,6 +31,7 @@ mod shade;
 mod skin;
 mod sky;
 mod splash;
+mod streams;
 mod sync;
 mod theme;
 mod tools;
@@ -312,6 +313,7 @@ fn main() -> AppExit {
         .add_plugins((
             env::EnvPlugin,
             sky::SkyPlugin,
+            streams::StreamsPlugin,
             water::WaterPlugin,
             splash::SplashPlugin,
             weather_fx::WeatherFxPlugin,

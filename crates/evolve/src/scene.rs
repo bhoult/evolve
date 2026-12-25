@@ -22,7 +22,8 @@ use bevy::shader::ShaderRef;
 use evolve_sim::terrain::{Layer, Terrain};
 
 use crate::camera::MainCamera;
-use crate::env::{EnvGpu, GraphicsSettings, shader};
+use crate::env::{Env, EnvGpu, GraphicsSettings, shader};
+use crate::streams::{Net, Streams};
 use crate::upload::{self, Piece, Uploads, let_go};
 use crate::water::{Heights, WaterSystems};
 use crate::{Shown, Snap};
@@ -73,6 +74,9 @@ pub struct TerrainExt {
     /// Where creatures stir the water (splash.rs), for ripples on lakes, ponds and streams.
     #[storage(102, read_only, buffer)]
     ripples: Buffer,
+    /// Where streams run, and which water the sea's waves get to (streams.rs).
+    #[storage(103, read_only, buffer)]
+    streams: Buffer,
 }
 
 impl MaterialExtension for TerrainExt {
@@ -143,6 +147,8 @@ struct Scan {
     chunks: Vec<(bool, bool)>,
     surface: Vec<Piece>,
     heights: Vec<Piece>,
+    /// Another network of streams, and its words that changed.
+    net: Option<(Arc<Net>, Vec<Piece>)>,
     /// How long finding it took, ms.
     took: f32,
 }
@@ -228,7 +234,8 @@ fn update_terrain(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     settings: Res<GraphicsSettings>,
-    (time, shown): (Res<Time<Real>>, Res<Shown>),
+    (time, shown, env): (Res<Time<Real>>, Res<Shown>, Res<Env>),
+    mut streams: ResMut<Streams>,
     mut state: ResMut<TerrainState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -241,16 +248,27 @@ fn update_terrain(
         return;
     }
     let state = &mut *state;
-    state.finish_scan();
+    if let Some((net, changed)) = state.finish_scan() {
+        let bytes = streams.show(net, &changed, env.time, &queue);
+        crate::tally(|t| t.ground_bytes += bytes);
+    }
     let now = time.elapsed_secs_f64();
+    let level = snap.0.params.water_level;
     let news = !state.built_from.as_ref().is_some_and(|b| Arc::ptr_eq(b, t));
+    // (Another network waits till the last one has settled, though no newer terrain comes.)
+    let settled = streams.settled(env.time);
     if state.new_world(t, snap.0.world_epoch) {
+        streams.start_over(Net::new(t, level, None), &device, &queue);
         state.start_over(&mut commands, t, &device, &queue, &heights);
         state.epoch = snap.0.world_epoch;
-        state.dress(&gpu, &ripples.0, &mut materials);
-    } else if news && state.scan.is_none() && state.sent() && (shown.0 || now - *taken_in > HIDDEN_EVERY) {
+        state.dress(&gpu, &ripples.0, &streams.buffer, &mut materials);
+    } else if (news || settled && streams.net.outdated(t, level))
+        && state.scan.is_none()
+        && state.sent()
+        && (shown.0 || now - *taken_in > HIDDEN_EVERY)
+    {
         *taken_in = now;
-        state.look_for_changes(t);
+        state.look_for_changes(t, level, streams.net.clone(), settled);
     }
     if let Some(surface) = &state.surface
         && !state.sent()
@@ -292,8 +310,8 @@ impl TerrainState {
     }
 
     /// Looks for what changed since `built_from` (which goes along, to be dropped there), on a
-    /// thread of its own.
-    fn look_for_changes(&mut self, t: &Arc<Terrain>) {
+    /// thread of its own; in the streams too, `net` being those shown, if they've `settled`.
+    fn look_for_changes(&mut self, t: &Arc<Terrain>, water_level: f32, net: Arc<Net>, settled: bool) {
         let Some(old) = self.built_from.take() else {
             return;
         };
@@ -301,26 +319,30 @@ impl TerrainState {
         let (tx, rx) = channel();
         let newer = t.clone();
         std::thread::spawn(move || {
-            let found = scan(&old, &newer, &squares);
-            drop((old, newer));
+            let mut found = scan(&old, &newer, &squares);
+            if settled && net.outdated(&newer, water_level) {
+                let next = Net::new(&newer, water_level, Some(&net));
+                let changed = next.changed(&net);
+                found.net = Some((Arc::new(next), changed));
+            }
+            drop((old, newer, net));
             let _ = tx.send(found);
         });
         self.scan = Some((t.clone(), Mutex::new(rx)));
     }
 
     /// Takes in what a scan found, once it's done: marks the chunks that changed, and queues the
-    /// water and heights that did. The chunks now stand for the newer copy.
-    fn finish_scan(&mut self) {
-        let Some((newer, rx)) = &self.scan else {
-            return;
-        };
+    /// water and heights that did. The chunks now stand for the newer copy. Returns the streams, if
+    /// they're others now.
+    fn finish_scan(&mut self) -> Option<(Arc<Net>, Vec<Piece>)> {
+        let (newer, rx) = self.scan.as_ref()?;
         let scan = match rx.lock().map_or(Err(TryRecvError::Disconnected), |rx| rx.try_recv()) {
             Ok(scan) => scan,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return None,
             // It panicked (which is on stderr), and took the older copy with it: start over.
             Err(TryRecvError::Disconnected) => {
                 self.scan = None;
-                return;
+                return None;
             }
         };
         self.built_from = Some(newer.clone());
@@ -336,6 +358,7 @@ impl TerrainState {
         self.surface_uploads.queue(scan.surface);
         self.height_uploads.queue(scan.heights);
         self.scan = None;
+        scan.net
     }
 
     /// A new world: a fresh set of chunks, and its water, wetness and heights sent whole.
@@ -372,17 +395,18 @@ impl TerrainState {
         }
     }
 
-    /// Makes the materials, or hands them the surface buffer if it's another.
-    fn dress(&mut self, gpu: &EnvGpu, ripples: &Buffer, materials: &mut Assets<TerrainMaterial>) {
+    /// Makes the materials, or hands them the buffers of water and streams if they're others.
+    fn dress(&mut self, gpu: &EnvGpu, ripples: &Buffer, streams: &Buffer, materials: &mut Assets<TerrainMaterial>) {
         let surface = self.surface.clone().expect("made with the first terrain");
         for h in self.material.iter().chain(&self.lake_material) {
-            if materials.get(h).is_some_and(|m| m.extension.surface.id() != surface.id())
+            if materials.get(h).is_some_and(|m| m.extension.surface.id() != surface.id() || m.extension.streams.id() != streams.id())
                 && let Some(m) = materials.get_mut(h)
             {
                 m.extension.surface = surface.clone();
+                m.extension.streams = streams.clone();
             }
         }
-        let ext = || TerrainExt { env: gpu.buffer.clone(), surface: surface.clone(), ripples: ripples.clone() };
+        let ext = || TerrainExt { env: gpu.buffer.clone(), surface: surface.clone(), ripples: ripples.clone(), streams: streams.clone() };
         if self.material.is_none() {
             self.material = Some(materials.add(ExtendedMaterial {
                 base: StandardMaterial {
@@ -562,6 +586,7 @@ fn scan(old: &Terrain, t: &Terrain, squares: &[Square]) -> Scan {
         chunks: squares.iter().map(|&r| chunk_changes(old, t, (&ground, &water), r)).collect(),
         surface: upload::pieces(&surface_runs, |k| pack_surface(t, k)),
         heights: upload::pieces(&height_runs, |k| t.heights[k].to_bits()),
+        net: None,
         took: started.elapsed().as_secs_f32() * 1000.0,
     }
 }
@@ -1057,7 +1082,7 @@ mod tests {
                 break;
             }
             if !current && state.scan.is_none() && state.sent() {
-                state.look_for_changes(&latest);
+                state.look_for_changes(&latest, 5.0, Arc::default(), false);
                 scans += 1;
             }
             send([&mut state.surface_uploads, &mut state.height_uploads], &mut gpu, 50_000);
