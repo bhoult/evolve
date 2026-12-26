@@ -224,7 +224,7 @@ fn controls(ui: &mut egui::Ui) {
     bullet(ui, "A button that opens a window stays lit while the window is open. Hover over any control to see what it does and its key.");
     sub(ui, "Panels");
     bullet(ui, "Left: every parameter, in groups that open with a click. One that's off its default has its name in brass (double-click the name to set it back), its group says how many are, and Only changed lists them all. Those marked ⟳ under World shape the terrain and apply on Regenerate terrain, which keeps all the life; New world starts over.");
-    bullet(ui, "Right: the world in numbers, the species, the leaders, charts of its history, and the latest events, which also show at the bottom for a few seconds.");
+    bullet(ui, "Right: the world in numbers, the species, the leaders, charts of its history (click a name over a chart to hide its line or bring it back: the scale fits those shown), and the latest events, which also show at the bottom for a few seconds.");
     bullet(ui, "The clock at the end of the toolbar (at the top of the screen in the director's view) shows the day and the time of day, with the sun or the moon on its way across the sky.");
     sub(ui, "Powers");
     para(ui, "The Powers menu on the toolbar's second row holds the acts of god; pick one, then click where it should fall.");
