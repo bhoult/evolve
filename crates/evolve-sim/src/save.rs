@@ -744,7 +744,7 @@ mod tests {
         assert!(room(GB).is_err(), "it's the last");
         assert_eq!(there(), [0, 1, 0, 1]);
         std::fs::create_dir_all(dir.join("autosaves")).unwrap();
-        big("autosaves/autosave-1.evo");
+        big("autosaves/autosave.evo");
         assert!(room(GB).is_ok());
         assert_eq!(there(), [0, 0, 0, 1]);
         std::fs::remove_dir_all(&dir).unwrap();

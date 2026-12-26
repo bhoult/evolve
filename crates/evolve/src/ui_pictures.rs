@@ -188,8 +188,8 @@ impl Screen {
         snap.autosave = autosave::Status {
             on: true,
             last: Some(SystemTime::now() - std::time::Duration::from_secs(725)),
-            next_in: Some(2770.0),
-            every: 3570.0,
+            next: Some(Next::Day(5)),
+            pause: 595.0,
             bytes: Some(3_570_000_000),
             trouble: trouble.map(str::to_string),
         };
@@ -385,7 +385,7 @@ fn every_window_at_every_size() {
         ("autosaves", false, |s| {
             let ago = |secs| SystemTime::now() - std::time::Duration::from_secs(secs);
             let save = |name: &str, secs| (save::default_dir().join(format!("{name}.evo")), ago(secs), 3_570_000_000);
-            s.st.saves = vec![save("autosaves/autosave-2", 725), save("autosaves/autosave-1", 4200), save("quicksave", 9000), save("rescued", 400_000)];
+            s.st.saves = vec![save("autosaves/autosave", 725), save("quicksave", 9000), save("rescued", 400_000)];
             s.st.saves_refreshed = f64::MAX;
             s.st.show_saves = true;
             s.autosave(None);

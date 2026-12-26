@@ -1,10 +1,10 @@
-//! Saves the world on screen by itself every so often, so that a power cut, a crash or a killed
-//! app costs an hour of it at most. The app asks for it (`Control::Autosave`); the headless runner
-//! and tests don't, and do without.
+//! Saves the world on screen by itself whenever a day begins in it, so that a power cut, a crash or
+//! a killed app costs a day of it at most. The app asks for it (`Control::Autosave`); the headless
+//! runner and tests don't, and do without.
 //!
-//! Nobody waits for an autosave and nobody is told, unless there can't be one. It goes to one of
-//! two files in a folder of its own, in place of the older, so it can't replace anything somebody
-//! saved. Whoever saves the world, loads another, starts a new one or quits doesn't wait for one
+//! Nobody waits for an autosave and nobody is told, unless there can't be one. Each takes the place
+//! of the last once it's all on the disk, in a folder of its own, so it can't replace anything
+//! somebody saved, and there's always a whole one. Whoever saves the world, loads another, starts a new one or quits doesn't wait for one
 //! being written either: it's dropped. Only when evolve is ended by something else is it finished
 //! first, and in a hurry: that's the quickest way to have the world safe (see the runner).
 
@@ -21,16 +21,14 @@ use crate::sim::Sim;
 pub struct Policy {
     /// The folder autosaves go to, which holds nothing of anybody else's.
     pub dir: PathBuf,
-    /// However small the world, not sooner than this after it was last kept (saved or loaded)...
+    /// When days go by faster than this since the world was last kept (saved or loaded), some go by
+    /// without a save...
     pub soonest: Duration,
-    /// ...and however big, not later.
-    pub latest: Duration,
-    /// In between, one save has the time it takes to write it at this many bytes a second.
+    /// ...and so they do when saves would write more than this many bytes a second.
     pub wear: f64,
-    /// While somebody watches, it waits this much longer for them to look away, but never past
-    /// `latest`.
-    pub patience: Duration,
-    /// How far the world must have moved on, s of its own time.
+    /// It isn't put off longer than this, however slow or long the day.
+    pub latest: Duration,
+    /// How far the world must have moved on for one in the middle of a day, s of its own time.
     pub moved_on: f64,
     /// How soon it's tried again after one that failed or was left out.
     pub again: Duration,
@@ -45,23 +43,22 @@ impl Policy {
         let minutes = |n: u64| Duration::from_secs(60 * n);
         Self {
             dir,
-            // A small world is written in no time, but ten minutes of it are soon had again.
-            soonest: minutes(10),
-            // As much as anybody should lose of a world, however big.
+            // At top speed a small world's days are over in seconds.
+            soonest: minutes(1),
+            // Flash wears by being written to. This lets every day be saved of a 5000-a-side
+            // island (4.5 GB in time) at real time, 15 minutes each, and of a small one (650 MB)
+            // up to 8 times that. It's 520 GB in 24 hours at the very most: a disk rated for
+            // 600 TB takes that for over three years without a break.
+            wear: 6.0e6,
+            // As much as anybody should lose of a world, by the clock.
             latest: minutes(60),
-            // Flash wears by being written to. A megabyte a second is 86 GB a day, round the
-            // clock: a disk rated for 600 TB takes that for 19 years. The 3.5 GB of a 5000-a-side
-            // island come up every 58 minutes.
-            wear: 1.0e6,
-            // The world stops for a moment (a third of a second, for that island).
-            patience: minutes(10),
             // Paused, it's the same world as last time. It's worth as much as one evolve is ended
             // in (`WORTH_RESCUING`).
             moved_on: 60.0,
             // It fails for want of room, mostly, which doesn't come back at once.
             again: minutes(5),
-            // The disk is there for more than evolve. (The two kept and the one being written of
-            // that island are 11 GB on top.)
+            // The disk is there for more than evolve. (The one kept and the one being written of
+            // that island are 7 to 9 GB on top.)
             keep_free: 20_000_000_000,
             // The world's bytes are in memory while they're written: that island takes 6.6 GB more
             // until its 3.6 GB are on the disk.
@@ -69,16 +66,10 @@ impl Policy {
         }
     }
 
-    /// How long after it was last kept a world that takes this many bytes is saved again.
-    pub fn every(&self, bytes: Option<u64>) -> Duration {
+    /// How soon after it was last kept a world that takes this many bytes may be saved again.
+    pub fn pause(&self, bytes: Option<u64>) -> Duration {
         let paced = Duration::from_secs_f64(bytes.unwrap_or(0) as f64 / self.wear);
         paced.max(self.soonest).min(self.latest)
-    }
-
-    /// The same with somebody watching.
-    fn every_watched(&self, bytes: Option<u64>) -> Duration {
-        let every = self.every(bytes);
-        (every + self.patience).min(self.latest).max(every)
     }
 
     /// Why there's no room to save a world of this size (as far as it's known), if there isn't.
@@ -100,24 +91,47 @@ pub(crate) fn gb(bytes: u64) -> String {
     if gb >= 10.0 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") }
 }
 
+/// What the world has been through since it was last kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Since {
+    /// When that was.
+    pub at: Instant,
+    /// How far it has moved on, s of its own time. (What's changed by hand is worth saving however
+    /// little that is, as the world may be paused: then it's infinite.)
+    pub moved: f64,
+    /// The day it is, and how many have begun.
+    pub today: u64,
+    pub days: u64,
+}
+
+/// When the next is due.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Next {
+    /// When this day begins.
+    Day(u64),
+    /// In this many seconds: a day has begun, but the last save is too fresh, or it failed.
+    In(f32),
+}
+
 /// How it stands with the world on screen, for the interface.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub on: bool,
     /// When the world was last saved so.
     pub last: Option<SystemTime>,
-    /// Seconds until the next, unless the world stands still and there's nothing new to save.
-    pub next_in: Option<f32>,
-    /// How often a world of this size is saved, s, and its size, once that's known.
-    pub every: f32,
+    /// None while the world stands still and there's nothing new to save.
+    pub next: Option<Next>,
+    /// How soon a world of this size may be saved again, s, and its size, once that's known.
+    pub pause: f32,
     pub bytes: Option<u64>,
     /// Why the last one couldn't be made.
     pub trouble: Option<String>,
 }
 
-/// How many are kept: the last may be from just after things went wrong, and if the power goes
-/// while one is replaced there's the other.
-const KEPT: usize = 2;
+const NAME: &str = "autosave";
+/// The names an older evolve saved to in turns. They're the previous autosaves until there's a new
+/// one, and then they go.
+const OLD_NAMES: [&str; 2] = ["autosave-1", "autosave-2"];
 const FOLDER: &str = "autosaves";
 
 /// Where a folder of saves has its autosaves.
@@ -125,18 +139,13 @@ pub fn folder(saves: &Path) -> PathBuf {
     saves.join(FOLDER)
 }
 
-fn names(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    (1..=KEPT).map(move |k| dir.join(format!("autosave-{k}")).with_extension(save::EXTENSION))
+fn named(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name).with_extension(save::EXTENSION)
 }
 
-/// Whether a save is one of them, by its name and folder.
+/// Whether a save is one the world made by itself, by its name and folder.
 pub fn is_autosave(path: &Path) -> bool {
-    path.parent().is_some_and(|dir| dir.ends_with(FOLDER) && names(dir).any(|p| p == path))
-}
-
-/// Which of them is written next: one that isn't there, or else the older.
-fn slot(dir: &Path) -> PathBuf {
-    names(dir).min_by_key(|p| p.metadata().and_then(|m| m.modified()).ok()).expect("there are names")
+    path.parent().is_some_and(|dir| dir.ends_with(FOLDER) && OLD_NAMES.iter().chain([&NAME]).any(|n| named(dir, n) == path))
 }
 
 /// The runner's part of it.
@@ -189,22 +198,24 @@ impl Autosave {
         self.last = SystemTime::now().checked_sub(d.let_go.elapsed());
     }
 
-    /// Whether it's time, for a world last kept `since` (by the clock, and by its own time).
-    fn due(&self, p: &Policy, now: Instant, since: (Instant, f64), time: f64, watched: bool) -> bool {
-        let every = if watched { p.every_watched(self.bytes) } else { p.every(self.bytes) };
-        now.saturating_duration_since(since.0) >= every && time - since.1 >= p.moved_on && self.not_before.is_none_or(|t| now >= t)
+    /// Whether it's time.
+    fn due(&self, p: &Policy, now: Instant, since: Since) -> bool {
+        let gone = now.saturating_duration_since(since.at);
+        let new_day = since.days > 0 && gone >= p.pause(self.bytes);
+        let too_long = since.moved >= p.moved_on && gone >= p.latest;
+        (new_day || too_long) && self.not_before.is_none_or(|t| now >= t)
     }
 
     /// Starts one if it's time. What to tell if there can't be one, the first time.
-    pub fn start_if_due(&mut self, sim: &mut Sim, since: (Instant, f64), watched: bool) -> Option<String> {
+    pub fn start_if_due(&mut self, sim: &mut Sim, since: Since) -> Option<String> {
         let p = self.policy.as_ref()?;
         let now = Instant::now();
-        if self.writing.is_some() || !self.due(p, now, since, sim.time, watched) {
+        if self.writing.is_some() || !self.due(p, now, since) {
             return None;
         }
         let begun = match p.no_room(self.bytes, disk_free(&p.dir), memory_free()) {
             Some(why) => Err(why),
-            None => save::begin_quietly(sim, &slot(&p.dir), p.keep_free).map_err(|e| format!("Autosave failed: {e}")),
+            None => save::begin_quietly(sim, &named(&p.dir, NAME), p.keep_free).map_err(|e| format!("Autosave failed: {e}")),
         };
         match begun {
             Ok(saving) => {
@@ -233,6 +244,9 @@ impl Autosave {
                     held.as_secs_f32(),
                     let_go.elapsed().as_secs_f32()
                 ));
+                for old in path.parent().into_iter().flat_map(|dir| OLD_NAMES.map(|n| named(dir, n))) {
+                    let _ = std::fs::remove_file(old);
+                }
                 self.told.clear();
                 (self.trouble, self.not_before) = (None, None);
                 Some(Ok(Done { let_go, time, bytes }))
@@ -269,19 +283,23 @@ impl Autosave {
         }
     }
 
-    pub fn status(&self, since: (Instant, f64), time: f64, paused: bool, watched: bool) -> Status {
+    pub fn status(&self, since: Since, paused: bool) -> Status {
         let Some(p) = &self.policy else {
             return Status::default();
         };
         let now = Instant::now();
-        let every = p.every(self.bytes);
-        let by = since.0 + if watched { p.every_watched(self.bytes) } else { every };
-        let by = self.not_before.map_or(by, |t| t.max(by));
+        let pause = p.pause(self.bytes);
+        let next = if since.days > 0 {
+            let by = since.at + pause;
+            Some(Next::In(self.not_before.map_or(by, |t| t.max(by)).saturating_duration_since(now).as_secs_f32()))
+        } else {
+            (!paused || since.moved >= p.moved_on).then_some(Next::Day(since.today + 1))
+        };
         Status {
             on: true,
             last: self.last,
-            next_in: (!paused || time - since.1 >= p.moved_on).then(|| by.saturating_duration_since(now).as_secs_f32()),
-            every: every.as_secs_f32(),
+            next,
+            pause: pause.as_secs_f32(),
             bytes: self.bytes,
             trouble: self.trouble.clone(),
         }
@@ -299,38 +317,34 @@ mod tests {
     }
 
     #[test]
-    fn a_big_world_is_saved_less_often_and_within_the_hour() {
-        let minutes = |mb: Option<u64>, watched: bool| {
-            let bytes = mb.map(|m| m * MB);
-            let every = if watched { policy().every_watched(bytes) } else { policy().every(bytes) };
-            every.as_secs_f32() / 60.0
-        };
-        assert_eq!(minutes(None, false), 10.0);
-        assert_eq!(minutes(Some(8), false), 10.0);
-        assert_eq!(minutes(Some(1500), false), 25.0);
-        assert!((58.0..59.0).contains(&minutes(Some(3500), false)));
-        assert_eq!(minutes(Some(9000), false), 60.0);
-        // In sight, it waits to be hidden.
-        assert_eq!(minutes(Some(8), true), 20.0);
-        assert_eq!(minutes(Some(3500), true), 60.0);
-        assert_eq!(minutes(Some(9000), true), 60.0);
-    }
-
-    #[test]
-    fn it_is_due_once_there_is_an_hour_of_it_to_lose() {
+    fn it_is_saved_whenever_a_day_begins() {
         let (p, start) = (policy(), Instant::now());
-        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
-        let mut a = Autosave { bytes: Some(3500 * MB), ..Default::default() };
-        let since = (start, 1000.0);
-        assert!(!a.due(&p, at(58), since, 9000.0, false));
-        assert!(a.due(&p, at(59), since, 9000.0, false));
-        assert!(!a.due(&p, at(59), since, 9000.0, true), "somebody watches");
-        assert!(a.due(&p, at(60), since, 9000.0, true));
-        assert!(!a.due(&p, at(600), since, 1059.0, false), "paused all the while");
-        // Saved by hand, or loaded, meanwhile.
-        assert!(!a.due(&p, at(60), (at(30), 5000.0), 9000.0, false));
-        a.not_before = Some(at(64));
-        assert!(!a.due(&p, at(60), since, 9000.0, false) && a.due(&p, at(64), since, 9000.0, false));
+        let at = |minutes: f64| start + Duration::from_secs_f64(60.0 * minutes);
+        let since = |days: u64, moved: f64| Since { at: start, moved, today: 4 + days, days };
+        let of = |mb: u64| Autosave { bytes: Some(mb * MB), policy: Some(policy()), ..Default::default() };
+        for mb in [8, 650, 3500, 4500] {
+            assert!(!of(mb).due(&p, at(15.0), since(0, 890.0)), "{mb} MB: it's still the same day");
+            assert!(of(mb).due(&p, at(15.0), since(1, 900.0)), "{mb} MB: a new one, at real time");
+        }
+        // Soon after it was loaded or saved by hand, or at speed: the disk isn't written to all the
+        // time.
+        assert!(!of(8).due(&p, at(0.9), since(1, 5.0)) && of(8).due(&p, at(1.0), since(1, 5.0)));
+        assert!(of(650).due(&p, at(15.0 / 8.0), since(1, 900.0)), "8 times real time");
+        assert!(!of(650).due(&p, at(1.0), since(3, 2700.0)) && of(650).due(&p, at(2.0), since(6, 5400.0)));
+        assert!(!of(4500).due(&p, at(7.5), since(1, 900.0)) && of(4500).due(&p, at(15.0), since(2, 1800.0)));
+        // Within the hour, if the day takes longer, unless it's paused all the while.
+        assert!(!of(3500).due(&p, at(59.0), since(0, 800.0)) && of(3500).due(&p, at(60.0), since(0, 800.0)));
+        assert!(!of(3500).due(&p, at(600.0), since(0, 59.0)));
+        assert!(of(3500).due(&p, at(60.0), since(0, f64::INFINITY)), "paused, but changed by hand");
+        // It failed a moment ago.
+        let a = Autosave { not_before: Some(at(20.0)), ..of(8) };
+        assert!(!a.due(&p, at(15.0), since(1, 900.0)) && a.due(&p, at(20.0), since(1, 900.0)));
+
+        let next = |days, moved, paused| of(8).status(since(days, moved), paused).next;
+        assert_eq!(next(0, 100.0, false), Some(Next::Day(5)));
+        assert_eq!((next(0, 0.0, true), next(0, 100.0, true)), (None, Some(Next::Day(5))));
+        assert!(matches!(next(1, 900.0, false), Some(Next::In(s)) if (50.0..=60.0).contains(&s)));
+        assert_eq!(Autosave::default().status(since(0, 100.0), false), Status::default(), "it's off");
     }
 
     #[test]
@@ -357,23 +371,14 @@ mod tests {
     }
 
     #[test]
-    fn the_older_of_the_two_is_replaced() {
-        let saves = std::env::temp_dir().join(format!("evolve-slot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&saves);
-        let dir = folder(&saves);
-        std::fs::create_dir_all(&dir).unwrap();
-        let written = |age: u64| {
-            let path = slot(&dir);
-            let f = std::fs::File::create(&path).unwrap();
-            f.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
-            assert!(is_autosave(&path));
-            path.file_name().unwrap().to_str().unwrap().to_string()
-        };
-        let all = [written(50), written(40), written(30), written(20), written(10)];
-        assert_eq!(all, ["autosave-1.evo", "autosave-2.evo", "autosave-1.evo", "autosave-2.evo", "autosave-1.evo"]);
-        for not in [saves.join("autosave-1.evo"), dir.join("autosave-3.evo"), dir.join("world.evo")] {
-            assert!(!is_autosave(&not), "{not:?}");
+    fn autosaves_are_known_by_their_names() {
+        let (saves, dir) = (Path::new("/s"), folder(Path::new("/s")));
+        // (The numbered ones are an older evolve's.)
+        for one in ["autosave.evo", "autosave-1.evo", "autosave-2.evo"] {
+            assert!(is_autosave(&dir.join(one)) && !is_autosave(&saves.join(one)), "{one}");
         }
-        std::fs::remove_dir_all(&saves).unwrap();
+        for not in ["autosave-3.evo", "world.evo", "autosave.txt", "session"] {
+            assert!(!is_autosave(&dir.join(not)), "{not}");
+        }
     }
 }
