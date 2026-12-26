@@ -333,6 +333,10 @@ first, then the weaker of the two most alike, so every kind keeps its best; pinn
 The right panel lists the species (clusters of creatures that can interbreed) with their size,
 generation, diet, limbs and brain size. Click one to follow its most advanced member.
 
+**History** (in the right panel) draws the world so far: population, progress, traits or generations.
+The lines of a chart share one scale, so click a name over it to hide that line, and the scale fits
+the others; click it again to bring it back. What's hidden stays so until evolve is closed.
+
 Every parameter is in the left panel and takes effect immediately. They come in groups that open
 with a click; the filter finds them by name or description. A parameter off its default has its
 name in brass (double-click the name to set it back), its group says how many are, and **Only

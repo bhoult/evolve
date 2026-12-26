@@ -420,6 +420,42 @@ pub fn line_names<'a>(ui: &mut egui::Ui, names: impl IntoIterator<Item = (std::b
     });
 }
 
+/// `line_names` that can be clicked: each line, and whether it's shown. Gives back the one clicked.
+pub fn line_toggles(ui: &mut egui::Ui, names: impl IntoIterator<Item = (&'static str, Color32, bool)>) -> Option<&'static str> {
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().interact_size.y = 18.0;
+        for (name, color, shown) in names {
+            let galley = ui.painter().layout_no_wrap(name.into(), egui::TextStyle::Small.resolve(ui.style()), Color32::PLACEHOLDER);
+            let (rect, resp) = ui.allocate_exact_size(vec2(17.0 + galley.size().x, 18.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, shown, name));
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if shown {
+                "Click to hide this line: the scale then fits the others"
+            } else {
+                "Hidden. Click to show this line again"
+            });
+            let y = rect.center().y;
+            let line = [egui::pos2(rect.left(), y), egui::pos2(rect.left() + 12.0, y)];
+            let mut ink = if shown { ui.visuals().text_color() } else { DIM.gamma_multiply(0.7) };
+            if resp.hovered() || resp.has_focus() {
+                ink = BRIGHT;
+            }
+            let at = egui::pos2(rect.left() + 17.0, y - galley.size().y / 2.0);
+            let across = [egui::pos2(at.x, y + 1.0), egui::pos2(at.x + galley.size().x, y + 1.0)];
+            ui.painter().line_segment(line, Stroke::new(if shown { 3.0 } else { 1.0 }, if shown { color } else { color.gamma_multiply(0.5) }));
+            ui.painter().galley(at, galley, ink);
+            if !shown {
+                ui.painter().line_segment(across, Stroke::new(1.0, ink));
+            }
+            if resp.clicked() {
+                clicked = Some(name);
+            }
+        }
+    });
+    clicked
+}
+
 /// At most about `most` of `points`: the lowest and highest of each stretch, so peaks survive. A
 /// graph a few hundred pixels wide needn't draw thousands of points every frame.
 pub fn thin(points: Vec<PlotPoint>, most: usize) -> Vec<PlotPoint> {

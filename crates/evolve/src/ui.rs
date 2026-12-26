@@ -14,7 +14,7 @@ use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_dis
 use bevy::window::{PrimaryWindow, WindowCloseRequested};
 use bevy::winit::WINIT_WINDOWS;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
-use egui_plot::{Line, Plot, PlotPoint, PlotPoints};
+use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use evolve_sim::brain::{input_label, output_label};
 use evolve_sim::params::{ParamInfo, ParamKind, ParamRef};
 use evolve_sim::snapshot::{CreatureDetail, Snapshot};
@@ -1802,6 +1802,8 @@ struct HistoryLines {
     /// The graph, and the history it was drawn from: where it is, its length and its last time.
     of: Option<(PlotKind, usize, usize, u32)>,
     lines: Vec<(&'static str, egui::Color32, Vec<PlotPoint>)>,
+    /// Lines switched off by their names over the graph.
+    hidden: HashSet<&'static str>,
 }
 
 impl HistoryLines {
@@ -1844,18 +1846,28 @@ impl HistoryLines {
     }
 }
 
-fn history_plot(ui: &mut egui::Ui, h: &[Sample], kind: PlotKind, lines: &mut HistoryLines) {
+/// The history graph under the names of its lines. A name clicked hides its line or brings it back,
+/// and the graph fits those still shown: plants by the thousand would press the rest flat. Gives
+/// back what the graph spans.
+fn history_plot(ui: &mut egui::Ui, h: &[Sample], kind: PlotKind, lines: &mut HistoryLines) -> PlotBounds {
     lines.update(h, kind);
-    theme::line_names(ui, lines.lines.iter().map(|&(name, color, _)| (name.into(), color)));
-    Plot::new(("history", kind as u8))
-        .height(200.0)
-        .allow_scroll(false)
-        .x_axis_label("minutes")
-        .show(ui, |p| {
-            for (name, color, points) in &lines.lines {
-                p.line(Line::new(*name, PlotPoints::Borrowed(points)).color(*color).width(1.5));
-            }
-        });
+    let HistoryLines { lines, hidden, .. } = lines;
+    let clicked = theme::line_toggles(ui, lines.iter().map(|&(name, color, _)| (name, color, !hidden.contains(name))));
+    if let Some(name) = clicked
+        && !hidden.remove(name)
+    {
+        hidden.insert(name);
+    }
+    let plot = Plot::new(("history", kind as u8)).height(200.0).allow_scroll(false).x_axis_label("minutes").show(ui, |p| {
+        // A graph that was dragged or zoomed keeps its scale until told otherwise.
+        if clicked.is_some() {
+            p.set_auto_bounds(true);
+        }
+        for (name, color, points) in lines.iter().filter(|l| !hidden.contains(l.0)) {
+            p.line(Line::new(*name, PlotPoints::Borrowed(points)).color(*color).width(1.5));
+        }
+    });
+    *plot.transform.bounds()
 }
 
 /// A cell per value, in the brain view's colors.
@@ -3169,6 +3181,50 @@ mod tests {
         for so_far in [None, Some(Asked), Some(WhenSaved)] {
             assert_eq!(on_closing(so_far, true, false), Now, "nothing to lose");
         }
+    }
+
+    #[test]
+    fn a_line_hidden_lets_the_history_fit_the_others() {
+        // 30,000 plants over a hundred creatures.
+        let h: Vec<Sample> =
+            (0..50).map(|i| Sample { time: i as f32 * 60.0, population: 100 + i, plants: 30_000, meat: 20, species: 9, ..Default::default() }).collect();
+        let (ctx, mut lines, mut at) = (egui::Context::default(), HistoryLines::default(), 0.0);
+        let mut frame = |events: Vec<egui::Event>| {
+            at += 0.1;
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)));
+            let input = egui::RawInput { screen_rect: screen, time: Some(at), events, ..Default::default() };
+            let (mut top, mut names) = (0.0, HashMap::new());
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| top = history_plot(ui, &h, PlotKind::Population, &mut lines).max()[1]);
+            });
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    names.insert(t.galley.text().to_string(), t.visual_bounding_rect().center());
+                }
+            }
+            (top, names)
+        };
+        use egui::Event::{PointerButton, PointerMoved};
+        let button = |pos, pressed| PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![]);
+        let (all, names) = frame(vec![]);
+        assert!(all > 2900.0, "{all}");
+        let press = |from, to| [vec![PointerMoved(from)], vec![button(from, true)], vec![PointerMoved(to)], vec![button(to, false)], vec![]];
+        let mut act = |from, to| press(from, to).map(&mut frame).last().unwrap().0;
+        let plants = names["plants / 10"];
+        let few = act(plants, plants);
+        assert!((149.0..200.0).contains(&few), "the creatures fill it: {few}");
+        assert!(act(plants, plants) > 2900.0, "back again");
+        // A graph dragged out of the way fits the lines again too.
+        let dragged = act(egui::pos2(200.0, 150.0), egui::pos2(230.0, 190.0));
+        assert!((dragged - all).abs() > 100.0, "{dragged}");
+        let few = act(plants, plants);
+        assert!((149.0..200.0).contains(&few), "{few}");
+        // With every line hidden there's still a graph, and the names to bring them back with.
+        for name in ["creatures", "meat", "species"] {
+            assert!(act(names[name], names[name]).is_finite());
+        }
+        assert!(act(names["creatures"], names["creatures"]) > 149.0);
     }
 
     #[test]
