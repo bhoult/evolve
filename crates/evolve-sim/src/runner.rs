@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::autosave::{Autosave, Policy, is_autosave};
+use crate::autosave::{Autosave, Policy, Since, is_autosave};
 use crate::commands::Command;
 use crate::math::Vec3;
 use crate::zoo::{Offers, RainDraw, SharedZoo, Zoo, ZooMeta};
@@ -368,18 +368,24 @@ impl Keeping {
         }
     }
 
-    /// When the world was last kept, and the world's own time then. (What's changed by hand is
-    /// worth saving however little time has passed in it since: it may be paused.)
-    fn last_kept(&self) -> (Instant, f64) {
+    /// What has become of the world since it was last kept.
+    fn since_kept(&self, sim: &Sim) -> Since {
+        let day = |time| crate::weather::day_number(&sim.params, time);
         let by_hand = self.changed.is_some_and(|c| c > self.since);
-        (self.since, if by_hand { f64::NEG_INFINITY } else { self.since_time })
+        Since {
+            at: self.since,
+            moved: if by_hand { f64::INFINITY } else { sim.time - self.since_time },
+            today: day(sim.time),
+            days: day(sim.time).saturating_sub(day(self.since_time)),
+        }
     }
 
     /// Saves the world by itself, if that's wanted and it's time.
-    fn save_by_itself(&mut self, sim: &mut Sim, watched: bool) {
+    fn save_by_itself(&mut self, sim: &mut Sim) {
+        let since = self.since_kept(sim);
         if !self.stand_in
             && self.saving.is_none()
-            && let Some(why) = self.autosave.start_if_due(sim, self.last_kept(), watched)
+            && let Some(why) = self.autosave.start_if_due(sim, since)
         {
             report(sim, why);
         }
@@ -868,7 +874,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             }
         }
 
-        keeping.save_by_itself(&mut sim, watching != Watching::No);
+        keeping.save_by_itself(&mut sim);
         journal.mark("messages, loading and saving");
         if step_once {
             sim.step();
@@ -1039,7 +1045,7 @@ fn run(mut sim: Sim, rx: Receiver<Control>, shared: Arc<Shared>, zoo: SharedZoo)
             snap.steps_per_sec = steps_per_sec;
             snap.cpu_percent = cpu_percent;
             snap.low_priority = crate::low_priority::status();
-            snap.autosave = keeping.autosave.status(keeping.last_kept(), sim.time, paused, watching != Watching::No);
+            snap.autosave = keeping.autosave.status(keeping.since_kept(&sim), paused);
             snap.world_epoch = world_epoch;
             // Not waiting while the zoo is being written to: the list on screen catches up later.
             if let Ok(z) = zoo.try_lock()
@@ -1111,7 +1117,7 @@ mod tests {
     /// Saves without a pause, as long as the world moves on.
     fn eager(saves: &Path) -> Policy {
         let none = Duration::ZERO;
-        Policy { soonest: none, latest: none, patience: none, moved_on: 0.01, keep_free: 0, memory: 0.0, ..Policy::new(crate::autosave::folder(saves)) }
+        Policy { soonest: none, latest: none, moved_on: 0.01, keep_free: 0, memory: 0.0, ..Policy::new(crate::autosave::folder(saves)) }
     }
 
     /// Whatever somebody does with the world while an autosave is being written: they don't wait
@@ -1128,7 +1134,7 @@ mod tests {
         std::fs::write(&hold, "").unwrap();
         let begin = |k: &mut Keeping, sim: &mut Sim| {
             (0..10).for_each(|_| sim.step());
-            k.save_by_itself(sim, true);
+            k.save_by_itself(sim);
             k.autosaved(sim, false);
             let start = Instant::now();
             while !files(&autosaves).iter().any(|f| f.ends_with(".tmp")) {
@@ -1153,25 +1159,28 @@ mod tests {
         // Ended by something else: it's finished, held up or not, and that's the world safe...
         begin(&mut k, &mut sim);
         k.rescue(&mut sim, &shared, &saves);
-        assert_eq!((files(&autosaves), files(&saves).len()), (vec!["autosave-1.evo".to_string(), "hold".into()], 2));
-        assert_eq!(save::load(&autosaves.join("autosave-1.evo")).unwrap().time, sim.time);
+        assert_eq!((files(&autosaves), files(&saves).len()), (vec!["autosave.evo".to_string(), "hold".into()], 2));
+        let saved_at = |sim: &Sim| assert_eq!(save::load(&autosaves.join("autosave.evo")).unwrap().time, sim.time);
+        saved_at(&sim);
         // ...but for what was done by hand since.
         begin(&mut k, &mut sim);
+        let begun = sim.time;
         sim.step();
         k.changed = Some(Instant::now());
         k.rescue(&mut sim, &shared, &saves);
-        assert_eq!(files(&autosaves), ["autosave-1.evo", "autosave-2.evo", "hold"]);
+        assert_eq!(files(&autosaves), ["autosave.evo", "hold"], "in place of the last");
+        assert_eq!(save::load(&autosaves.join("autosave.evo")).unwrap().time, begun);
         assert_eq!(save::load(&saves.join("rescued.evo")).unwrap().time, sim.time);
         // A world that only stands in for another isn't saved, nor is one that's being saved.
         (0..10).for_each(|_| sim.step());
         k.stand_in = true;
-        k.save_by_itself(&mut sim, true);
+        k.save_by_itself(&mut sim);
         k.stand_in = false;
         k.save(&mut sim, &shared, &quicksave, None);
-        k.save_by_itself(&mut sim, true);
+        k.save_by_itself(&mut sim);
         assert!(k.autosave.take(true).is_none());
         // Nor can anybody take their names.
-        k.save(&mut sim, &shared, &autosaves.join("autosave-1.evo"), None);
+        k.save(&mut sim, &shared, &autosaves.join("autosave.evo"), None);
         assert!(sim.events.last().unwrap().starts_with("Save failed: worlds evolve saves by itself"), "{:?}", sim.events);
         std::fs::remove_dir_all(&saves).unwrap();
     }
@@ -1181,24 +1190,24 @@ mod tests {
         let saves = folder("autosave-fails");
         let autosaves = crate::autosave::folder(&saves);
         // It's written, but can't be put in its place.
-        std::fs::create_dir_all(autosaves.join("autosave-1.evo/x")).unwrap();
-        std::fs::create_dir_all(autosaves.join("autosave-2.evo/x")).unwrap();
+        std::fs::create_dir_all(autosaves.join("autosave.evo/x")).unwrap();
+        std::fs::write(autosaves.join("autosave-2.evo"), "an older evolve's").unwrap();
         let mut sim = Sim::new(islet());
         let mut k = Keeping::new(&sim);
         k.autosave.policy = Some(Policy { again: Duration::ZERO, ..eager(&saves) });
         for _ in 0..3 {
             (0..10).for_each(|_| sim.step());
-            k.save_by_itself(&mut sim, false);
+            k.save_by_itself(&mut sim);
             k.autosaved(&mut sim, true);
         }
         // No room for one: it isn't begun.
         k.autosave.policy = Some(Policy { again: Duration::ZERO, keep_free: u64::MAX, ..eager(&saves) });
         for _ in 0..3 {
             (0..10).for_each(|_| sim.step());
-            k.save_by_itself(&mut sim, false);
+            k.save_by_itself(&mut sim);
             assert!(k.autosave.take(true).is_none());
         }
-        assert_eq!(files(&autosaves), ["autosave-1.evo", "autosave-2.evo"]);
+        assert_eq!(files(&autosaves), ["autosave-2.evo", "autosave.evo"], "the last there was is still there");
         assert_eq!(k.since_time, 0.0, "nothing is kept");
         assert!(sim.terrain.res == 33 && sim.shards.len() == Sim::new(islet()).shards.len());
         let said: Vec<&str> = sim.events.iter().filter_map(|e| e.get(..15)).collect();
@@ -1226,15 +1235,45 @@ mod tests {
         wait(&|s| s.time > 0.5);
         assert!(!autosaves.exists() && !runner.snapshot().autosave.on, "nobody asked");
         runner.send(Control::Autosave(Some(eager(&saves))));
-        let two = ["autosave-1.evo", "autosave-2.evo"];
-        wait(&|_| two.iter().all(|f| autosaves.join(f).exists()));
-        let s = wait(&|s| s.autosave.last.is_some());
+        let first = wait(&|s| s.autosave.last.is_some()).autosave.last;
+        let s = wait(&|s| s.autosave.last > first);
         assert!(s.autosave.on && s.autosave.bytes.is_some() && s.events.is_empty(), "done without a word: {:?}", s.events);
         runner.send(Control::Autosave(None));
         wait(&|s| !s.autosave.on && s.autosave.last.is_none());
         drop(runner);
-        assert_eq!(files(&autosaves), two);
-        assert!(two.iter().all(|f| save::load(&autosaves.join(f)).unwrap().time > 0.0));
+        assert_eq!(files(&autosaves), ["autosave.evo"]);
+        assert!(save::load(&autosaves.join("autosave.evo")).unwrap().time > 0.0);
+        std::fs::remove_dir_all(&saves).unwrap();
+    }
+
+    /// Midnight comes, and again: each time the world is saved over the time before.
+    #[test]
+    fn a_new_day_is_saved_over_the_last() {
+        let saves = folder("autosave-days");
+        let autosaves = crate::autosave::folder(&saves);
+        std::fs::create_dir_all(&autosaves).unwrap();
+        // What an older evolve left there.
+        for old in ["autosave-1.evo", "autosave-2.evo"] {
+            std::fs::write(autosaves.join(old), "older").unwrap();
+        }
+        let mut sim = Sim::new(islet());
+        sim.params.day_length = 30.0;
+        let mut k = Keeping::new(&sim);
+        k.autosave.policy = Some(Policy { latest: Duration::from_secs(3600), moved_on: 60.0, ..eager(&saves) });
+        let mut saved = vec![];
+        while sim.time < 90.0 {
+            sim.step();
+            k.save_by_itself(&mut sim);
+            k.autosaved(&mut sim, true);
+            if k.since_time > saved.last().map_or(0.0, |s: &(u64, f64)| s.1) {
+                saved.push((crate::weather::day_number(&sim.params, sim.time), sim.time));
+                assert_eq!(files(&autosaves), ["autosave.evo"]);
+                assert_eq!(save::load(&autosaves.join("autosave.evo")).unwrap().time, sim.time);
+            }
+        }
+        // Days turn at 20.4 s, 50.4 s and 80.4 s.
+        assert_eq!(saved.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 3, 4], "{saved:?}");
+        assert!(saved.iter().zip([20.4, 50.4, 80.4]).all(|(s, t)| (s.1 - t).abs() < 0.1), "{saved:?}");
         std::fs::remove_dir_all(&saves).unwrap();
     }
 
@@ -1284,10 +1323,10 @@ mod tests {
         // Changed by hand, before it was last kept and after.
         k.changed = Some(at(90));
         assert!(k.nothing_to_lose(at(130)).is_some());
-        assert_eq!(k.last_kept(), (at(100), 0.0));
+        assert_eq!((k.since_kept(&sim).at, k.since_kept(&sim).moved), (at(100), 0.0));
         k.changed = Some(at(110));
         assert!(k.nothing_to_lose(at(130)).is_none());
-        assert_eq!(k.last_kept(), (at(100), f64::NEG_INFINITY));
+        assert_eq!((k.since_kept(&sim).moved, k.since_kept(&sim).days), (f64::INFINITY, 0), "the same day still");
         k.stand_in = true;
         assert!(k.nothing_to_lose(at(9000)).is_some());
     }

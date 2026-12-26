@@ -138,11 +138,11 @@ fn note(open: Option<SystemTime>) {
 }
 
 /// On what terms the world saves itself. `EVOLVE_AUTOSAVE_EVERY=120` is for trying it out: every
-/// 120 seconds, however big it is.
+/// 120 seconds, whatever the day and however big it is.
 fn policy(saves: &Path) -> Policy {
     let usual = Policy::new(autosave::folder(saves));
     match std::env::var("EVOLVE_AUTOSAVE_EVERY").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs) {
-        Some(every) => Policy { soonest: every, latest: every, patience: Duration::ZERO, again: every, moved_on: 1.0, ..usual },
+        Some(every) => Policy { soonest: every, latest: every, again: every, moved_on: 1.0, ..usual },
         None => usual,
     }
 }
@@ -270,13 +270,13 @@ mod tests {
     fn the_newer_of_the_rescued_world_and_the_autosave_is_offered() {
         let s = Saves::new("newer");
         s.killed(9000);
-        (s.save("rescued", 300), s.save("autosaves/autosave-1", 400));
+        (s.save("rescued", 300), s.save("autosaves/autosave", 400));
         assert_eq!(s.begin(None).1.as_deref(), Some("rescued.evo"));
         assert_eq!((s.read("rescued.evo").as_str(), s.0.join("rescued-2.evo").exists()), ("rescued", false));
         // All three names taken: the oldest of them goes.
-        (s.save("rescued-2", 8000), s.save("rescued-3", 500), s.save("autosaves/autosave-1", 200));
+        (s.save("rescued-2", 8000), s.save("rescued-3", 500), s.save("autosaves/autosave", 200));
         assert_eq!(s.begin(None).1.as_deref(), Some("rescued-2.evo"));
-        assert_eq!(s.read("rescued-2.evo"), "autosaves/autosave-1");
+        assert_eq!(s.read("rescued-2.evo"), "autosaves/autosave");
     }
 
     #[test]
@@ -291,7 +291,7 @@ mod tests {
         drop(session);
         assert_eq!(s.begin(None).1, None, "somebody chose to end it");
         s.killed(9000);
-        let loaded = s.save("autosaves/autosave-1", 400);
+        let loaded = s.save("autosaves/autosave", 400);
         assert_eq!(s.begin(Some(&loaded)).1, None, "it's the one asked for, and stays");
         assert!(loaded.exists());
         s.killed(300);
@@ -308,9 +308,9 @@ mod tests {
     fn a_second_evolve_waits_for_the_first() {
         let s = Saves::new("second");
         let (first, _) = s.begin(None);
-        s.save("autosaves/autosave-1", 0);
+        s.save("autosaves/autosave", 0);
         assert!(Session::begin(&s.0, None).unwrap().is_none());
-        assert!(s.0.join("autosaves/autosave-1.evo").exists(), "it's the first one's");
+        assert!(s.0.join("autosaves/autosave.evo").exists(), "it's the first one's");
         first.note(None).unwrap();
         drop(first);
         assert_eq!(s.begin(None).1, None);
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn what_a_killed_evolve_was_writing_is_cleared_away() {
         let s = Saves::new("dead");
-        let dead = ["rescued.4294967295.evo.tmp", "autosaves/autosave-1.4294967295.evo.tmp"].map(|f| s.0.join(f));
+        let dead = ["rescued.4294967295.evo.tmp", "autosaves/autosave.4294967295.evo.tmp"].map(|f| s.0.join(f));
         dead.iter().for_each(|p| std::fs::write(p, "half").unwrap());
         s.begin(None);
         assert!(dead.iter().all(|p| !p.exists()));

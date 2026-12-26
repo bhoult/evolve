@@ -357,11 +357,14 @@ or saved less than a minute ago isn't rescued, unless you changed something in i
 
 **The world also saves itself**, for what no rescue can help: a power cut, `kill -9`, or a log-out,
 which gives an app about 5 seconds (a 5000-a-side island, 3.6 GB, takes longer on a busy PC).
-- *How often:* every 10 minutes for a small world, up to an hour for a big one (its size over a
-  megabyte a second, so at most 86 GB a day are written). While you watch, it waits up to 10
-  minutes longer for you to look away. A world that has stood still isn't saved again.
-- *Where:* in turns to `saves/autosaves/autosave-1.evo` and `autosave-2.evo`, never over a save of
-  yours. Save / Load lists them.
+- *How often:* whenever a day begins in the world (at midnight; a day is 15 minutes at 1×, see
+  `day_length`), and after an hour if the day takes longer. When days go by very fast some are left
+  out, to spare the disk: a world isn't saved again within a minute, nor within its size over 6
+  megabytes a second (2 minutes for one of 650 MB, 12 for a 5000-a-side island of 4.5 GB; at most
+  520 GB in 24 hours). A world that stands still isn't saved again.
+- *Where:* to `saves/autosaves/autosave.evo`, in place of the last one, which stays until the new
+  one is all on the disk; never over a save of yours. Any world on screen takes the last one's
+  place there, so save what you want to keep under a name. Save / Load lists it.
 - *What it costs:* the 5000-a-side island stood still for 2 s, and two threads at low priority
   wrote it in 13 to 15 s more (both on two cores of a busy PC). Meanwhile it takes 6.6 GB of memory.
 - *After evolve was cut off,* the next start asks whether to go on with the last world: the rescued

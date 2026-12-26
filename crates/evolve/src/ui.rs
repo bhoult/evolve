@@ -21,7 +21,7 @@ use evolve_sim::snapshot::{CreatureDetail, Snapshot};
 use evolve_sim::stats::Sample;
 use evolve_sim::wiring::SketchLimits;
 use evolve_sim::zoo::ZooMeta;
-use evolve_sim::autosave::{self, is_autosave};
+use evolve_sim::autosave::{self, Next, is_autosave};
 use evolve_sim::save::{RESCUED, is_rescued};
 use evolve_sim::{Command, Control, SimParams, ZooTarget, save};
 
@@ -2085,16 +2085,24 @@ fn inspector(
     open
 }
 
-/// How often the world saves itself, for the settings.
+/// When the world saves itself, for the settings.
 fn autosave_note(a: &autosave::Status) -> String {
-    let how_often = match a.bytes {
+    let at_speed = match a.bytes {
         Some(bytes) if a.on => {
-            let a_day = bytes as f64 * 86_400.0 / a.every.max(1.0) as f64;
-            format!("Every {:.0} minutes or so for one of this size, {} a day at most.", a.every / 60.0, size_text(a_day / 1e6))
+            let size = size_text(bytes as f64 / 1e6);
+            format!("This one takes {size}: to spare the disk it's saved every {} at most, so when days go by faster than that, some are left out.", span_text(a.pause))
         }
-        _ => "Every 10 minutes for a small one, every hour for a big one.".to_string(),
+        _ => "To spare the disk, some days are left out when they go by very fast.".to_string(),
     };
-    format!("{how_often} The last two are kept, apart from your own saves, which are never touched. If evolve is cut off, it offers the last one at the next start.")
+    format!("Whenever a day begins in it, over the last time it did. {at_speed} Your own saves are never touched. If evolve is cut off, it offers the last one at the next start.")
+}
+
+/// A stretch of time the short way.
+fn span_text(secs: f32) -> String {
+    match (secs / 60.0).round() {
+        m if m <= 1.0 => "minute".to_string(),
+        m => format!("{m:.0} minutes"),
+    }
 }
 
 /// How it stands with the world saving itself, and whether that's trouble.
@@ -2109,7 +2117,11 @@ fn autosave_text(a: &autosave::Status, off: Option<&str>) -> (String, bool) {
     if let Some(why) = &a.trouble {
         return (last.map_or(format!("{why}."), |l| format!("{why}. {l}.")), true);
     }
-    let next = a.next_in.map(|s| if s < 90.0 { "soon".to_string() } else { format!("in about {:.0} min", s / 60.0) });
+    let next = a.next.map(|n| match n {
+        Next::Day(day) => format!("when day {day} begins"),
+        Next::In(s) if s < 90.0 => "soon".to_string(),
+        Next::In(s) => format!("in about {:.0} min", s / 60.0),
+    });
     let text = match (last, next) {
         (Some(last), Some(next)) => format!("{last}, and will again {next}."),
         (Some(last), None) => format!("{last}, and hasn't moved on since."),
@@ -2184,7 +2196,7 @@ fn saves_window(ctx: &mut egui::Context, snap: &Snapshot, link: &SimLink, st: &m
                     if is_rescued(path) {
                         theme::note(ui, "Kept by evolve when it ended unexpectedly: load it to go on from there.");
                     } else if first == Some(k) {
-                        theme::note(ui, "The world saved itself. The last two of these are kept.");
+                        theme::note(ui, "The world saved itself. The next day takes this one's place: save it under a name of its own to keep it.");
                     }
                 }
                 if st.saves.iter().filter(|s| is_rescued(&s.0)).count() >= RESCUED {
@@ -3140,18 +3152,20 @@ mod tests {
     #[test]
     fn it_is_told_how_the_world_saves_itself() {
         let before = |secs| SystemTime::now().checked_sub(std::time::Duration::from_secs(secs));
-        let a = autosave::Status { on: true, last: before(725), next_in: Some(2770.0), every: 3500.0, bytes: Some(3_500_000_000), trouble: None };
+        let a = autosave::Status { on: true, last: before(725), next: Some(Next::Day(5)), pause: 583.0, bytes: Some(3_500_000_000), trouble: None };
         let text = |a: &autosave::Status| autosave_text(a, None).0;
-        assert_eq!(text(&a), "This world last saved itself 12 min ago, and will again in about 46 min.");
-        assert_eq!(text(&autosave::Status { last: None, ..a.clone() }), "This world saves itself in about 46 min.");
-        assert_eq!(text(&autosave::Status { next_in: None, ..a.clone() }), "This world last saved itself 12 min ago, and hasn't moved on since.");
+        assert_eq!(text(&a), "This world last saved itself 12 min ago, and will again when day 5 begins.");
+        assert_eq!(text(&autosave::Status { last: None, ..a.clone() }), "This world saves itself when day 5 begins.");
+        assert_eq!(text(&autosave::Status { last: None, next: Some(Next::In(300.0)), ..a.clone() }), "This world saves itself in about 5 min.");
+        assert_eq!(text(&autosave::Status { next: None, ..a.clone() }), "This world last saved itself 12 min ago, and hasn't moved on since.");
         let trouble = autosave::Status { trouble: Some("Not autosaving: the disk has only 18 GB free. evolve leaves 20 GB free".into()), ..a.clone() };
         let (said, coral) = autosave_text(&trouble, None);
         assert!(coral && said == "Not autosaving: the disk has only 18 GB free. evolve leaves 20 GB free. This world last saved itself 12 min ago.", "{said}");
         assert_eq!(autosave_text(&a, Some("Off.")), ("Off.".to_string(), false));
         assert_eq!(text(&Default::default()), "This world doesn't save itself.");
-        assert!(autosave_note(&a).starts_with("Every 58 minutes or so for one of this size, 86.4 GB a day at most."), "{}", autosave_note(&a));
-        assert!(autosave_note(&Default::default()).starts_with("Every 10 minutes for a small one"));
+        assert!(autosave_note(&a).contains("This one takes 3.5 GB: to spare the disk it's saved every 10 minutes at most,"), "{}", autosave_note(&a));
+        assert!(autosave_note(&autosave::Status { pause: 60.0, ..a.clone() }).contains("saved every minute at most"));
+        assert!(autosave_note(&Default::default()).starts_with("Whenever a day begins in it"));
 
         // Before the world goes: when it last saved itself, unless somebody saved it since.
         let mut snap = Snapshot::default();
