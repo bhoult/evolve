@@ -418,13 +418,6 @@ fn learning(ui: &mut egui::Ui, c: &CreatureDetail) {
         format!("{:.2}", t.seek),
         "How good it feels to close in on food when hungry, water when thirsty and a mate when ready. This is what points its learning at them.",
     );
-    gene(
-        ui,
-        at(t.steer, UNIT),
-        "Steer",
-        format!("{:.2}", t.steer),
-        "Its inborn steering: how much the limbs on the side of what it needs most (food, water or a mate) ease off, so the others turn it that way. Below 0 it turns away.",
-    );
 }
 
 fn voice(ui: &mut egui::Ui, c: &CreatureDetail) {

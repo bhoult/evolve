@@ -296,10 +296,6 @@ params! {
         /// Scales every creature's exploration (small random variations on its movements, which
         /// learning needs); 0 makes them repeat themselves exactly.
         exploration: f32 = 1.0, [0, 4], Live;
-        /// Strength of the inborn steering reflex: the limbs on the side of what a creature needs
-        /// most (food, water or a mate) push less, by its `steer` gene, so it turns that way. How
-        /// much, and even which way, is up to evolution; 0 turns the reflex off.
-        steering_reflex: f32 = 1.0, [0, 1], Live;
         /// Seconds for what a creature learned to fade halfway back to its inherited wiring.
         learned_memory: f32 = 300.0, [5, 100000], Live;
         /// Fraction of what each parent learned that is written into its children's genes.
@@ -487,6 +483,11 @@ params! {
         /// Food a creature must have eaten in its life before it can breed, so births come from
         /// foraging rather than from the energy it fell from the sky with.
         breeding_food: f32 = 50.0, [0, 1000], Live;
+        /// Count only food eaten away from home (`score_food_away` meters or more from where it was
+        /// born or fell) toward `breeding_food`, so nothing breeds that never went and found food.
+        /// (Counting all of it, a population without the sky turned within the hour into small
+        /// lumps that bred beside the plant they were born at.)
+        breeding_food_away: bool = false, [0, 1], Live;
         /// Fraction of each parent's energy handed to the child.
         child_energy_share: f32 = 0.3, [0.01, 0.9], Live;
         /// How close two creatures must be to mate, m (between bodies).
@@ -591,6 +592,41 @@ impl SimParams {
             };
         });
         result
+    }
+
+    /// What a new world starts with: `default()`, with the settings under which creatures breed
+    /// their own next generation best without giving up walking. They are kept apart from
+    /// `default()` because that also stands in for whatever an older save doesn't mention, and a
+    /// saved world should go on as it was.
+    pub fn for_new_world() -> Self {
+        Self {
+            // Food worth walking to, that a mouth can finish before the body starves.
+            plant_max_count: 3000,
+            plant_max_energy: 75.0,
+            plant_spread_rate: 0.005,
+            plant_spawn_rate: 8.0,
+            plant_lifespan: 60.0,
+            bite_rate: 20.0,
+            // Bodies that can live on what they find, and moves that can be learned from.
+            basal_metabolism: 0.007,
+            exploration: 0.5,
+            max_joint_speed: 6.0,
+            ground_collision_cell: 0.6,
+            // Children a creature can afford, once it has gone and found food.
+            asexual: true,
+            meat_per_mass: 0.25,
+            breeding_food_away: true,
+            // A gene pool that breeds the sky's creatures from lines that keep themselves going.
+            score_approach: 3.0,
+            score_size_exponent: 0.75,
+            score_travel_size_exponent: 0.33,
+            score_line: 0.5,
+            // A sky that leaves them room.
+            min_population: 30,
+            max_population: 150,
+            rain_fill_time: 600.0,
+            ..Self::default()
+        }
     }
 
     pub fn neuron_range(&self) -> (u32, u32) {

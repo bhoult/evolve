@@ -143,7 +143,7 @@ fn main() -> AppExit {
     };
     let mut load: Option<PathBuf> = None;
     let mut speed: Option<f32> = None;
-    let mut params = SimParams::default();
+    let mut params = SimParams::for_new_world();
     // `--set` pairs, also applied on top of a loaded world's own settings.
     let mut sets: Vec<(String, String)> = Vec::new();
     let mut visuals = env::VisualOverride::default();

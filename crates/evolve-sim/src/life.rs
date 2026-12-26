@@ -311,7 +311,6 @@ impl Sim {
         let sense_radius = self.params.sense_radius;
         let learning = |c: &mut Creature, x: &[f32; N_IN]| {
             approach_reward(c, x, sense_radius);
-            c.turn = turn_to_need(c, x);
             // Variations are measured against the creature's own exploration, so a creature
             // that explores gently learns as readily as a bold one.
             let sigma = exploration_sigma(c, exploration).max(0.03);
@@ -365,14 +364,8 @@ impl Sim {
         // The muscles: each creature's joints in its own world, the worlds in parallel.
         let p = &self.params;
         crate::sim::in_shards(&mut self.creatures, &mut self.shards, |c, world| {
-            let ease = p.steering_reflex * c.genome.traits.steer.clamp(-1.0, 1.0) * c.turn;
             for j in &c.joints {
                 let (mid, half) = j.span();
-                // The steering reflex: a limb on the side it wants to turn to makes smaller strokes.
-                let stroke = c.plan.get(j.child).filter(|s| !s.trunk).map_or(1.0, |s| {
-                    let side = (s.rest.translation.z / 0.05).clamp(-1.0, 1.0);
-                    1.0 - (ease * side).clamp(0.0, 1.0)
-                });
                 // Out of breath, muscles weaken (to a quarter at worst).
                 let breath = (c.oxygen / 0.3).clamp(0.25, 1.0);
                 let force = p.motor_torque_per_kg * j.strength * c.mass * breath;
@@ -385,7 +378,7 @@ impl Sim {
                 let step = p.max_joint_speed * (0.5 / len).sqrt().clamp(0.5, 3.0) * bdt;
                 for &(axis, d) in j.axes() {
                     if let Some(data) = body::axis_joint_mut(world, j, d) {
-                        let want = mid + c.output(output::JOINTS + j.slot + d) * stroke * half;
+                        let want = mid + c.output(output::JOINTS + j.slot + d) * half;
                         let was = data.motors[axis as usize].target_pos;
                         let target = was + (want - was).clamp(-step, step);
                         data.set_motor_model(axis, MotorModel::ForceBased);
@@ -1229,23 +1222,6 @@ fn approach_reward(c: &mut Creature, x: &[f32; N_IN], sense_radius: f32) {
     c.brain.dread = dread;
 }
 
-/// Which way a creature should turn for what it needs most of what it senses (food when hungry,
-/// water when thirsty, a mate when it's ready), as felt by its own body: see `Creature::turn`.
-fn turn_to_need(c: &Creature, x: &[f32; N_IN]) -> f32 {
-    use input::*;
-    let diet = c.genome.traits.diet;
-    let food = if x[MEAT + 2] * diet > x[PLANT + 2] * (1.0 - diet) { MEAT } else { PLANT };
-    let needs = [(food, 1.0 - x[ENERGY]), (WATER, 1.0 - x[HYDRATION]), (MATE, x[MATE_DRIVE])];
-    let Some((at, need)) = needs.into_iter().filter(|&(at, _)| x[at + 2] > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)) else {
-        return 0.0;
-    };
-    // Behind it, a full turn whichever side it's more on. On its back, its sides are swapped.
-    let (ahead, side) = (x[at], x[at + 1]);
-    let side = if ahead >= 0.0 { side } else { 1f32.copysign(side) };
-    let own = if x[UPRIGHT] < 0.0 { -side } else { side };
-    own * (2.0 * need).clamp(0.0, 1.0)
-}
-
 /// Reward per unit of closeness to a totem of fear given up (a full 16 m run from its foot).
 const DREAD_REWARD: f32 = 20.0;
 
@@ -1496,5 +1472,19 @@ mod tests {
         let (_, [a, b]) = birth_cost(&p, &[0.6 * full, 0.45 * full], 100.0).expect("two half-full parents can");
         assert!(a > b && a + b >= p.child_start_fraction * full);
         assert!(birth_cost(&p, &[0.4 * full, 0.4 * full], 100.0).is_none());
+    }
+
+    #[test]
+    fn food_eaten_at_home_doesnt_let_a_creature_breed_where_that_counts() {
+        let mut sim = Sim::new(SimParams { world_size: 60.0, terrain_resolution: 33, min_population: 0, stones: 0, plant_max_count: 0, tree_max_count: 0, ..Default::default() });
+        let genome = Genome::random(&mut sim.rng, &sim.params.clone());
+        sim.spawn_creature(genome, Vec3::ZERO, 0.3, 50.0, 0, None);
+        let (anywhere, away) = (SimParams::default(), SimParams::for_new_world());
+        let c = &mut sim.creatures[0];
+        assert!(!c.fed_to_breed(&anywhere) && !c.fed_to_breed(&away));
+        c.life.plant_eaten = anywhere.breeding_food;
+        assert!(c.fed_to_breed(&anywhere) && !c.fed_to_breed(&away), "it never left home");
+        c.life.earned = away.breeding_food;
+        assert!(c.fed_to_breed(&away));
     }
 }

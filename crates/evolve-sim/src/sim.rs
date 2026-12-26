@@ -159,10 +159,6 @@ pub struct Creature {
     /// Where it came into the world: where it fell, or was born.
     #[serde(default)]
     pub home: Vec3,
-    /// Which side what it needs most is on, for its steering reflex (`life::turn_to_need`): from
-    /// -1, the body's own right-hand (-z) side, to 1, the other; 0 straight ahead, or nothing needed.
-    #[serde(default)]
-    pub turn: f32,
     /// The fingerprint of the gene-pool entry it's an exact copy of, if it fell to retest it.
     #[serde(default)]
     pub retest_of: Option<u64>,
@@ -249,13 +245,19 @@ impl Creature {
         self.ready_to_mate(p, p.mate_energy_fraction * 0.5)
     }
 
+    /// Whether it has eaten enough in its life to breed.
+    pub(crate) fn fed_to_breed(&self, p: &SimParams) -> bool {
+        let eaten = if p.breeding_food_away { self.life.earned } else { self.life.food() };
+        eaten >= p.breeding_food * (1.0 - self.urge[0])
+    }
+
     pub fn ready_to_mate(&self, p: &SimParams, energy_fraction: f32) -> bool {
         // A totem of love drowns out caution about being fed enough, or about having eaten its
         // own way (though a child's body still has to be paid for).
         self.dead.is_none()
             && self.age >= p.maturity_age
             && self.mate_cooldown <= 0.0
-            && self.life.food() >= p.breeding_food * (1.0 - self.urge[0])
+            && self.fed_to_breed(p)
             && self.energy >= energy_fraction * (1.0 - self.urge[0]) * self.max_energy
             && self.output(output::MATE) > 0.0
     }
@@ -1460,7 +1462,6 @@ impl Sim {
             life: LifeStats::default(),
             last_pos: Vec3::new(x, y, z),
             home: Vec3::new(x, y, z),
-            turn: 0.0,
             retest_of: None,
             fall: Vec::new(),
             call_timer: 0.0,
@@ -2395,7 +2396,7 @@ impl Sim {
             // own way, fed enough to be a partner) and fades quickly while it couldn't.
             let ready = c.age >= p.maturity_age
                 && c.mate_cooldown <= 0.0
-                && c.life.food() >= p.breeding_food * (1.0 - c.urge[0])
+                && c.fed_to_breed(p)
                 && c.energy >= p.mate_energy_fraction * 0.5 * c.max_energy;
             c.mate_drive = if ready {
                 let rate = 2f32.powf(c.genome.traits.libido.clamp(-1.0, 1.0)) / p.mate_drive_time.max(0.1);

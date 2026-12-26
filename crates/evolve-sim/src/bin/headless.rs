@@ -82,7 +82,7 @@ fn main() {
             }
             sim
         }
-        None => Sim::new(with_sets(SimParams::default())),
+        None => Sim::new(with_sets(SimParams::for_new_world())),
     };
 
     // A new world starts from this zoo (a copy: its records are kept up to date), and rains from
@@ -248,15 +248,16 @@ fn with_set(mut params: SimParams, k: &str, v: &str) -> SimParams {
     params
 }
 
-/// How the lives of one origin that ended in the last `window` seconds went (`children` a life, for
-/// those born here, is what has to reach 1 for the population to do without the sky).
+/// How the lives of one origin that ended in the last `window` seconds went (the ones born here
+/// have to outnumber those of them who died for the population to do without the sky). Each parent
+/// of a pair counts the child, so `children` runs ahead of births.
 fn lives(sim: &Sim, grp: &str, window: f64) {
     let rows = sim.window_rows(sim.time - window);
     let get = |key: &str| rows.iter().find(|r| r.0 == grp && r.1 == key).map_or(0.0, |r| r.2);
     let (deaths, lived) = (get("deaths").max(1e-9), get("lived_min").max(1e-9));
     let here = sim.creatures.iter().filter(|c| !c.rained);
     println!(
-        "@ {grp} min {:.0} arrivals {} deaths {} children {} age {:.0} travel {:.2} away {:.2} mass {:.0} starved {:.0} alive_born {} line {} steer {:.2}",
+        "@ {grp} min {:.0} arrivals {} deaths {} children {} age {:.0} travel {:.2} away {:.2} mass {:.0} starved {:.0} alive_born {} line {}",
         sim.time / 60.0,
         get("arrivals"),
         get("deaths"),
@@ -268,7 +269,6 @@ fn lives(sim: &Sim, grp: &str, window: f64) {
         get("starved") / deaths * 100.0,
         here.clone().count(),
         here.map(|c| c.lineage).max().unwrap_or(0),
-        sim.creatures.iter().map(|c| c.genome.traits.steer).sum::<f32>() / sim.creatures.len().max(1) as f32,
     );
 }
 

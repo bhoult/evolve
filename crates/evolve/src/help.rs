@@ -617,8 +617,13 @@ fn breeding(ui: &mut egui::Ui, p: &SimParams) {
     bullet(
         ui,
         format!(
-            "Both have eaten at least {} energy of food in their lives (breeding_food), so births come from foraging, not from the energy a creature fell from the sky with.",
-            num(p.breeding_food)
+            "Both have eaten at least {} energy of food in their lives (breeding_food){}, so births come from foraging, not from the energy a creature fell from the sky with.",
+            num(p.breeding_food),
+            if p.breeding_food_away {
+                format!(", {} m or more from where they fell or were born (breeding_food_away, score_food_away)", num(p.score_food_away))
+            } else {
+                String::new()
+            }
         ),
     );
     bullet(
@@ -784,10 +789,24 @@ fn evolution(ui: &mut egui::Ui, p: &SimParams) {
     bullet(
         ui,
         format!(
-            "Travelling: 1 per 50 m of real progress, counted over 5-second stretches so flailing in place earns nothing, and 1 per {} m closed on food while it has room to eat (score_approach).",
-            num(p.score_approach)
+            "Travelling: 1 per 50 m of real progress, counted over 5-second stretches so flailing in place earns nothing, and 1 per {} m closed on food while it has room to eat (score_approach){}.",
+            num(p.score_approach),
+            if p.score_travel_size_exponent > 0.0 {
+                format!(", both times (100 kg / its mass)^{} so big bodies don't win on stride (score_travel_size_exponent)", num(p.score_travel_size_exponent))
+            } else {
+                String::new()
+            }
         ),
     );
+    if p.score_line > 0.0 {
+        bullet(
+            ui,
+            format!(
+                "Family: the whole score counts {} more for each birth in a row behind it since an ancestor fell from the sky, up to five (score_line).",
+                pct(p.score_line)
+            ),
+        );
+    }
     para(ui, "Lasting long earns nothing by itself. The inspector shows each creature's score and its breakdown.");
     para(ui, "A creature bred from the pool is a mutated copy of one of its best, or half the time a cross of two of them, but only of two close enough to interbreed: the pool holds lineages from every world, and a cross of strangers mixes limbs and brain wiring that have nothing to do with each other.");
     sub(ui, "Mutation");
