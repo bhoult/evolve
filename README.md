@@ -571,7 +571,7 @@ and wants to attack bites it. Damage depends on the size ratio and the target's 
 costs energy and has a cooldown, and the target can bite back. The dead leave meat where their
 body parts were, and the meat rots over time. A creature that fell from the sky cost nothing, so
 it leaves meat only if something killed it, and then more of it (`sky_meat_per_mass`, 1 per kg,
-against `meat_per_mass`, 0.5, for a body born here, which can't leave more than its parents paid):
+against `meat_per_mass`, 0.25 in new worlds, for a body born here, which can't leave more than its parents paid):
 hunting it pays, but one that starved, drowned or died of age leaves nothing. (When every such body left meat, the population floor rained free
 carcasses, and huge limbless carrion-eaters that never moved took over.)
 
@@ -965,12 +965,16 @@ a saved world keeps its own. The test: grow a world with the rain on, turn it of
 lasts. (Children per life reads too high: both parents of a pair count the child.) In 220 m worlds
 seeded from a zoo, one or two seeds each:
 
-| settings | births per death, rain on | first half hour without rain | moved a minute, rain on | lasted |
+| settings | births per death, first hour of rain | without it, next half hour | moved a minute, first hour | lasted without rain |
 |---|---|---|---|---|
-| the defaults before | 0.02 | none left in 10 min | 8 m | under 10 min |
-| cheaper living, richer plants, breeding alone made possible | 0.64–0.67 | 0.92–0.95 (20 min) | 6–8 m, then 2 m and falling | 20 min and on |
-| and only food found away from home lets a creature breed | 0.31–0.35 | 0.64–0.70 | 13–14 m | 15–40 min |
-| and more plants, cheaper bodies, a pool that favors long lines (new worlds) | 0.67–0.71 | 0.88–1.04 | 9–10 m | 50–60 min |
+| the defaults before (one seed) | 0.01 | | 11 m | under 10 min |
+| cheaper living, richer plants, breeding alone made possible | 0.48, 0.53 | 0.92, 0.95 (20 min) | 8–10 m, falling to 2 without rain | 20 min and on |
+| and only food found away from home lets a creature breed | 0.30, 0.34 | 0.70, 0.64 | 13–14 m | 15–40 min |
+| and more plants, cheaper bodies, a pool that favors long lines (new worlds) | 0.60, 0.71 | 0.88, 1.04 | 14 m, 9–10 later | 50–60 min |
+
+The rain stopped after 90 minutes in the first two rows, 60 in the third and 120 in the last, so only
+the first hour compares like with like. On their own (one seed each) the plants and cheaper bodies gave
+0.62 in that hour and the pool's changes 0.42, so most of the last step is the richer world.
 
 - **Breeding alone never worked.** A full parent could give its child at most 0.225 energy per kg, and
   a child needed 0.25. Parents now top the child up as long as they keep 30% of what the body left.
@@ -1043,7 +1047,7 @@ Motion now costs energy, so these conclusions may no longer hold and deserve re-
     too), so world against world hid the gain.
   - *Cheaper metabolism* (0.004) on top: the pool's creatures paid half the muscle energy per
     meter that random ones did, but more mouths per plant meant everyone ate less. Left at
-    0.012.
+    0.012 (0.007 in new worlds since 2026-12-26).
   - Still nobody survives on what they find: the best pool creatures eat about 12 a minute
     against 35 of resting burn, nobody is born, and none close in on food they can sense more
     than chance would.
