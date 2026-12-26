@@ -159,6 +159,10 @@ pub struct Creature {
     /// Where it came into the world: where it fell, or was born.
     #[serde(default)]
     pub home: Vec3,
+    /// Which side what it needs most is on, for its steering reflex (`life::turn_to_need`): from
+    /// -1, the body's own right-hand (-z) side, to 1, the other; 0 straight ahead, or nothing needed.
+    #[serde(default)]
+    pub turn: f32,
     /// The fingerprint of the gene-pool entry it's an exact copy of, if it fell to retest it.
     #[serde(default)]
     pub retest_of: Option<u64>,
@@ -588,6 +592,9 @@ pub struct Sim {
 pub const MAX_HISTORY: usize = 4000;
 /// Radius of a full-grown plant's base, as drawn.
 pub const PLANT_FOOTPRINT: f32 = 0.35;
+
+/// Births in a row since the sky that `score_line` counts, at most.
+const SCORED_LINE: u32 = 5;
 
 impl Sim {
     /// A background world: its physics threads run at a lower priority.
@@ -1453,6 +1460,7 @@ impl Sim {
             life: LifeStats::default(),
             last_pos: Vec3::new(x, y, z),
             home: Vec3::new(x, y, z),
+            turn: 0.0,
             retest_of: None,
             fall: Vec::new(),
             call_timer: 0.0,
@@ -1645,7 +1653,8 @@ impl Sim {
     /// anyone manages to breed. Lifespan is left out on purpose: it rewards giant bodies that sit
     /// still and starve slowly.
     pub fn life_score(&self, c: &Creature) -> f32 {
-        self.score_parts(c).iter().sum()
+        let line = c.lineage.min(SCORED_LINE) as f32;
+        self.score_parts(c).iter().sum::<f32>() * (1.0 + self.params.score_line * line)
     }
 
     /// What a life achieved, in "plants' worth": eating (food and meat, away from where it fell or
@@ -1667,7 +1676,8 @@ impl Sim {
             c.life.kills_away as f32 * self.params.score_kill,
             c.life.children as f32 * self.params.score_child
                 + c.life.invested / plant * size(self.params.score_gift_size_exponent),
-            c.life.distance / 50.0 + c.life.approached.max(0.0) / self.params.score_approach.max(0.1),
+            (c.life.distance / 50.0 + c.life.approached.max(0.0) / self.params.score_approach.max(0.1))
+                * size(self.params.score_travel_size_exponent),
         ]
     }
 

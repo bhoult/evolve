@@ -311,6 +311,7 @@ impl Sim {
         let sense_radius = self.params.sense_radius;
         let learning = |c: &mut Creature, x: &[f32; N_IN]| {
             approach_reward(c, x, sense_radius);
+            c.turn = turn_to_need(c, x);
             // Variations are measured against the creature's own exploration, so a creature
             // that explores gently learns as readily as a bold one.
             let sigma = exploration_sigma(c, exploration).max(0.03);
@@ -364,8 +365,14 @@ impl Sim {
         // The muscles: each creature's joints in its own world, the worlds in parallel.
         let p = &self.params;
         crate::sim::in_shards(&mut self.creatures, &mut self.shards, |c, world| {
+            let ease = p.steering_reflex * c.genome.traits.steer.clamp(-1.0, 1.0) * c.turn;
             for j in &c.joints {
                 let (mid, half) = j.span();
+                // The steering reflex: a limb on the side it wants to turn to makes smaller strokes.
+                let stroke = c.plan.get(j.child).filter(|s| !s.trunk).map_or(1.0, |s| {
+                    let side = (s.rest.translation.z / 0.05).clamp(-1.0, 1.0);
+                    1.0 - (ease * side).clamp(0.0, 1.0)
+                });
                 // Out of breath, muscles weaken (to a quarter at worst).
                 let breath = (c.oxygen / 0.3).clamp(0.25, 1.0);
                 let force = p.motor_torque_per_kg * j.strength * c.mass * breath;
@@ -378,7 +385,7 @@ impl Sim {
                 let step = p.max_joint_speed * (0.5 / len).sqrt().clamp(0.5, 3.0) * bdt;
                 for &(axis, d) in j.axes() {
                     if let Some(data) = body::axis_joint_mut(world, j, d) {
-                        let want = mid + c.output(output::JOINTS + j.slot + d) * half;
+                        let want = mid + c.output(output::JOINTS + j.slot + d) * stroke * half;
                         let was = data.motors[axis as usize].target_pos;
                         let target = was + (want - was).clamp(-step, step);
                         data.set_motor_model(axis, MotorModel::ForceBased);
@@ -1105,7 +1112,10 @@ impl Sim {
 /// a share of what each has left, handed over as the child's energy. Returns each parent's part
 /// of the body and its gift, or None if they can't pay for the body and still give the child a
 /// real start in life (specks that could only spare a crumb once took over by breeding where they
-/// landed).
+/// landed). Parents whose usual share falls short of that start give what's missing, as long as
+/// each keeps `KEPT` of what the body left it. (With the usual share alone, a parent on its own
+/// could never have a child its own size, however full it was: half its weight for the body, and
+/// 45% of the rest is under the quarter a child needs.)
 fn birth_cost(p: &SimParams, energies: &[f32], child_mass: f32) -> Option<(f32, [f32; 2])> {
     // Going it alone costs more.
     let share = if energies.len() == 1 { (p.child_energy_share * 1.5).min(0.9) } else { p.child_energy_share };
@@ -1118,8 +1128,21 @@ fn birth_cost(p: &SimParams, energies: &[f32], child_mass: f32) -> Option<(f32, 
         *g = (e - body) * share;
     }
     let least = p.min_child_energy.max(p.child_start_fraction * p.energy_per_mass * child_mass);
-    (gifts.iter().sum::<f32>() >= least).then_some((body, gifts))
+    let given: f32 = gifts.iter().sum();
+    if given < least {
+        let left: f32 = energies.iter().map(|&e| e - body).sum();
+        if least > (1.0 - KEPT) * left {
+            return None;
+        }
+        for (g, &e) in gifts.iter_mut().zip(energies) {
+            *g = least * (e - body) / left;
+        }
+    }
+    Some((body, gifts))
 }
+
+/// The least a parent keeps of the energy it has left once a child's body is paid for.
+const KEPT: f32 = 0.3;
 
 /// Exploration: each joint axis the body has wanders a little around what the brain asks for,
 /// smoothly over about a quarter second, by the creature's `explore` gene. Other outputs get none
@@ -1204,6 +1227,23 @@ fn approach_reward(c: &mut Creature, x: &[f32; N_IN], sense_radius: f32) {
         c.brain.reward -= DREAD_REWARD * change;
     }
     c.brain.dread = dread;
+}
+
+/// Which way a creature should turn for what it needs most of what it senses (food when hungry,
+/// water when thirsty, a mate when it's ready), as felt by its own body: see `Creature::turn`.
+fn turn_to_need(c: &Creature, x: &[f32; N_IN]) -> f32 {
+    use input::*;
+    let diet = c.genome.traits.diet;
+    let food = if x[MEAT + 2] * diet > x[PLANT + 2] * (1.0 - diet) { MEAT } else { PLANT };
+    let needs = [(food, 1.0 - x[ENERGY]), (WATER, 1.0 - x[HYDRATION]), (MATE, x[MATE_DRIVE])];
+    let Some((at, need)) = needs.into_iter().filter(|&(at, _)| x[at + 2] > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return 0.0;
+    };
+    // Behind it, a full turn whichever side it's more on. On its back, its sides are swapped.
+    let (ahead, side) = (x[at], x[at + 1]);
+    let side = if ahead >= 0.0 { side } else { 1f32.copysign(side) };
+    let own = if x[UPRIGHT] < 0.0 { -side } else { side };
+    own * (2.0 * need).clamp(0.0, 1.0)
 }
 
 /// Reward per unit of closeness to a totem of fear given up (a full 16 m run from its foot).
@@ -1437,4 +1477,24 @@ fn sense(cx: &SenseCtx, i: usize, c: &Creature) -> [f32; N_IN] {
         }
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_parent_can_have_a_child_alone_and_a_hungry_one_cant() {
+        let p = SimParams::default();
+        let full = p.energy_per_mass * 100.0;
+        let (body, [gift, _]) = birth_cost(&p, &[p.asexual_energy_fraction * full], 100.0).expect("fed enough to breed alone");
+        assert_eq!(body, p.meat_per_mass * 100.0, "the body costs the meat it's worth");
+        assert!(gift >= p.child_start_fraction * full, "a real start in life");
+        assert!(body + gift < p.asexual_energy_fraction * full, "and something left for itself");
+        assert!(birth_cost(&p, &[0.7 * full], 100.0).is_none());
+        // Two share the cost, each by what it has.
+        let (_, [a, b]) = birth_cost(&p, &[0.6 * full, 0.45 * full], 100.0).expect("two half-full parents can");
+        assert!(a > b && a + b >= p.child_start_fraction * full);
+        assert!(birth_cost(&p, &[0.4 * full, 0.4 * full], 100.0).is_none());
+    }
 }

@@ -181,11 +181,20 @@ pub struct Traits {
     /// How rewarding it feels to close in on food when hungry and on water when thirsty.
     #[serde(default = "default_seek")]
     pub seek: f32,
+    /// The inborn steering reflex: how much the limbs on the side of what it needs most ease off,
+    /// so that the others turn it that way (below 0, away). Beyond `UNIT` means not yet given (a
+    /// genome from before it); `Genome::upgrade` fills it in.
+    #[serde(default = "no_steer")]
+    pub steer: f32,
     /// The voice, each 0..1: natural pitch, timbre (how inharmonic and bright), rasp (how much
     /// noise) and warble (how fast it wavers). Kin sound alike. Negative means not yet given
     /// (a genome from before voices); `Genome::upgrade` fills it in.
     #[serde(default = "no_voice")]
     pub voice: [f32; 4],
+}
+
+fn no_steer() -> f32 {
+    -2.0
 }
 
 fn no_voice() -> [f32; 4] {
@@ -408,6 +417,7 @@ impl Genome {
                 trace_time: rand_in(rng, TRACE_TIME),
                 seek: rng.f32(),
                 voice: std::array::from_fn(|_| rng.f32()),
+                steer: rng.range(-0.5, 1.0),
             },
             brain: {
                 // Born idle with a spade: digging is costly, so evolution has to find it worth it.
@@ -469,6 +479,7 @@ impl Genome {
             trace_time: blend(rng, ta.trace_time, tb.trace_time),
             seek: blend(rng, ta.seek, tb.seek),
             voice: std::array::from_fn(|k| blend(rng, ta.voice[k], tb.voice[k])),
+            steer: blend(rng, ta.steer, tb.steer),
         };
         let brain = BrainGenes::crossover(&a.brain, &b.brain, rng);
         Genome {
@@ -523,6 +534,7 @@ impl Genome {
         for v in &mut t.voice {
             mutate_f(rng, v, ZERO_ONE, rate, s);
         }
+        mutate_f(rng, &mut t.steer, UNIT, rate, s);
 
         self.brain.mutate(rng, p);
     }
@@ -577,7 +589,7 @@ impl Genome {
         for w in b.w_out.0.iter().step_by(step) {
             w.to_bits().hash(&mut h);
         }
-        for v in [t.explore, t.trace_time, t.seek].into_iter().chain(t.voice) {
+        for v in [t.explore, t.trace_time, t.seek, t.steer].into_iter().chain(t.voice) {
             v.to_bits().hash(&mut h);
         }
         h.finish()
@@ -594,6 +606,10 @@ impl Genome {
         if self.traits.voice.iter().any(|v| *v < 0.0) {
             // A voice of its own, the same every time this genome is upgraded.
             self.traits.voice = std::array::from_fn(|_| rng.f32());
+            changed = true;
+        }
+        if self.traits.steer < UNIT.lo {
+            self.traits.steer = rng.range(-0.5, 1.0);
             changed = true;
         }
         changed

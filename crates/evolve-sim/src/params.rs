@@ -252,6 +252,14 @@ params! {
         /// because it needs more scores no higher than a small one that eats as well for its size.
         /// (Counted as eaten, the gene pool bred ever bigger eaters, too big to breed.)
         score_size_exponent: f32 = 0.0, [0, 1], Live;
+        /// How travel in the life score is scaled by body size: 0 counts meters as they are, 0.33
+        /// about per body length (against a 100 kg body). (Counted as they are, big bodies always
+        /// scored more, and the gene pool sent ever heavier creatures, which breed slowest.)
+        score_travel_size_exponent: f32 = 0.0, [0, 1], Live;
+        /// How much more a life counts in the gene pool for each birth in a row behind it since an
+        /// ancestor fell from the sky (up to five): 0.5 makes a grandchild's life count double. It
+        /// breeds the sky's creatures from the lines that keep themselves going.
+        score_line: f32 = 0.0, [0, 5], Live;
         /// The same scaling for the energy given to children: 0 counts it as given. A parent
         /// gives a share of what it holds, and a tank holds more the bigger the body, so counted
         /// as given it pays to be big.
@@ -288,6 +296,10 @@ params! {
         /// Scales every creature's exploration (small random variations on its movements, which
         /// learning needs); 0 makes them repeat themselves exactly.
         exploration: f32 = 1.0, [0, 4], Live;
+        /// Strength of the inborn steering reflex: the limbs on the side of what a creature needs
+        /// most (food, water or a mate) push less, by its `steer` gene, so it turns that way. How
+        /// much, and even which way, is up to evolution; 0 turns the reflex off.
+        steering_reflex: f32 = 1.0, [0, 1], Live;
         /// Seconds for what a creature learned to fade halfway back to its inherited wiring.
         learned_memory: f32 = 300.0, [5, 100000], Live;
         /// Fraction of what each parent learned that is written into its children's genes.
