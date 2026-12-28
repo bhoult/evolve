@@ -245,13 +245,19 @@ impl Creature {
         self.ready_to_mate(p, p.mate_energy_fraction * 0.5)
     }
 
+    /// Whether it has eaten enough in its life to breed.
+    pub(crate) fn fed_to_breed(&self, p: &SimParams) -> bool {
+        let eaten = if p.breeding_food_away { self.life.earned } else { self.life.food() };
+        eaten >= p.breeding_food * (1.0 - self.urge[0])
+    }
+
     pub fn ready_to_mate(&self, p: &SimParams, energy_fraction: f32) -> bool {
         // A totem of love drowns out caution about being fed enough, or about having eaten its
         // own way (though a child's body still has to be paid for).
         self.dead.is_none()
             && self.age >= p.maturity_age
             && self.mate_cooldown <= 0.0
-            && self.life.food() >= p.breeding_food * (1.0 - self.urge[0])
+            && self.fed_to_breed(p)
             && self.energy >= energy_fraction * (1.0 - self.urge[0]) * self.max_energy
             && self.output(output::MATE) > 0.0
     }
@@ -588,6 +594,9 @@ pub struct Sim {
 pub const MAX_HISTORY: usize = 4000;
 /// Radius of a full-grown plant's base, as drawn.
 pub const PLANT_FOOTPRINT: f32 = 0.35;
+
+/// Births in a row since the sky that `score_line` counts, at most.
+const SCORED_LINE: u32 = 5;
 
 impl Sim {
     /// A background world: its physics threads run at a lower priority.
@@ -1645,7 +1654,8 @@ impl Sim {
     /// anyone manages to breed. Lifespan is left out on purpose: it rewards giant bodies that sit
     /// still and starve slowly.
     pub fn life_score(&self, c: &Creature) -> f32 {
-        self.score_parts(c).iter().sum()
+        let line = c.lineage.min(SCORED_LINE) as f32;
+        self.score_parts(c).iter().sum::<f32>() * (1.0 + self.params.score_line * line)
     }
 
     /// What a life achieved, in "plants' worth": eating (food and meat, away from where it fell or
@@ -1667,7 +1677,8 @@ impl Sim {
             c.life.kills_away as f32 * self.params.score_kill,
             c.life.children as f32 * self.params.score_child
                 + c.life.invested / plant * size(self.params.score_gift_size_exponent),
-            c.life.distance / 50.0 + c.life.approached.max(0.0) / self.params.score_approach.max(0.1),
+            (c.life.distance / 50.0 + c.life.approached.max(0.0) / self.params.score_approach.max(0.1))
+                * size(self.params.score_travel_size_exponent),
         ]
     }
 
@@ -2385,7 +2396,7 @@ impl Sim {
             // own way, fed enough to be a partner) and fades quickly while it couldn't.
             let ready = c.age >= p.maturity_age
                 && c.mate_cooldown <= 0.0
-                && c.life.food() >= p.breeding_food * (1.0 - c.urge[0])
+                && c.fed_to_breed(p)
                 && c.energy >= p.mate_energy_fraction * 0.5 * c.max_energy;
             c.mate_drive = if ready {
                 let rate = 2f32.powf(c.genome.traits.libido.clamp(-1.0, 1.0)) / p.mate_drive_time.max(0.1);

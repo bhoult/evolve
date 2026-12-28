@@ -25,6 +25,8 @@ fn main() {
     let mut save_to: Option<PathBuf> = None;
     let mut load_from: Option<PathBuf> = None;
     let mut sets: Vec<(String, String)> = Vec::new();
+    let mut changes: Vec<(f64, String, String)> = Vec::new();
+    let mut zoo: Option<PathBuf> = None;
     let mut islands: Option<u32> = None;
     let mut mcp: Option<u16> = None;
     let mut wall: f64 = 60.0;
@@ -40,15 +42,22 @@ fn main() {
             "--mcp" => mcp = Some(val().parse().unwrap_or_else(|_| die("bad --mcp"))),
             "--wall-seconds" => wall = val().parse().unwrap_or_else(|_| die("bad --wall-seconds")),
             "--load" => load_from = Some(val().into()),
+            "--zoo" => zoo = Some(val().into()),
             "--profile" => profile_to = Some(val().into()),
             "--set" => {
                 let v = val();
                 let (k, x) = v.split_once('=').unwrap_or_else(|| die("--set wants name=value"));
                 sets.push((k.to_string(), x.to_string()));
             }
+            "--at" => {
+                let v = val();
+                let (at, set) = v.split_once(':').unwrap_or_else(|| die("--at wants minute:name=value"));
+                let (k, x) = set.split_once('=').unwrap_or_else(|| die("--at wants minute:name=value"));
+                changes.push((at.parse().unwrap_or_else(|_| die("bad --at")), k.to_string(), x.to_string()));
+            }
             "-h" | "--help" => {
                 println!(
-                    "evolve-headless [--minutes M] [--report SECONDS] [--save FILE] [--load FILE] [--set name=value]...\n                [--islands N --wall-seconds S [--mcp PORT]]"
+                    "evolve-headless [--minutes M] [--report SECONDS] [--save FILE] [--load FILE] [--set name=value]... [--at MINUTE:name=value]... [--zoo DIR]\n                [--islands N --wall-seconds S [--mcp PORT]]"
                 );
                 return;
             }
@@ -58,27 +67,8 @@ fn main() {
 
     // The settings go in before a new world is made, so those that shape it (the terrain, how
     // many stones) count too.
-    let with_sets = |mut params: SimParams| {
-        for (k, v) in &sets {
-            let mut hit = false;
-            params.visit(&mut |info, r| {
-                if info.name != k {
-                    return;
-                }
-                hit = true;
-                match r {
-                    ParamRef::F32(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
-                    ParamRef::U32(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
-                    ParamRef::U64(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
-                    ParamRef::Bool(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
-                }
-            });
-            if !hit {
-                die(&format!("no param named {k}"));
-            }
-        }
-        params
-    };
+    let with_sets = |params: SimParams| sets.iter().fold(params, |p, (k, v)| with_set(p, k, v));
+    changes.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut sim = match &load_from {
         Some(p) => {
             let mut sim = save::load(p).unwrap_or_else(|e| die(&e));
@@ -92,9 +82,19 @@ fn main() {
             }
             sim
         }
-        None => Sim::new(with_sets(SimParams::default())),
+        None => Sim::new(with_sets(SimParams::for_new_world())),
     };
 
+    // A new world starts from this zoo (a copy: its records are kept up to date), and rains from
+    // it, as the app's do.
+    if let Some(dir) = zoo {
+        let zoo = evolve_sim::zoo::Zoo::shared(dir);
+        if load_from.is_none() {
+            evolve_sim::zoo::seed_world(&zoo, &mut sim);
+        }
+        evolve_sim::zoo::refresh_rain_sample(&zoo, &mut sim);
+        println!("# zoo: {} creatures at the start, {} to rain from", sim.creatures.len(), sim.zoo_sample.len());
+    }
     if let Some(n) = islands {
         run_islands(sim, n, wall, report, save_to, mcp);
         return;
@@ -122,6 +122,12 @@ fn main() {
     let start = Instant::now();
     let mut last = (Instant::now(), sim.tick);
     for _ in 0..total_ticks {
+        while changes.first().is_some_and(|c| sim.time >= c.0 * 60.0) {
+            let (at, k, v) = changes.remove(0);
+            let params = with_set(sim.params.clone(), &k, &v);
+            sim.set_params(params);
+            println!("# at {at} min: {k}={v}");
+        }
         sim.step();
         for e in sim.events.drain(..) {
             println!("# {e}");
@@ -161,6 +167,9 @@ fn main() {
                 sim.perf.gpu_wait_ms,
                 cpu_pct
             );
+            for grp in ["born", "pool", "random"] {
+                lives(&sim, grp, report);
+            }
         }
     }
     println!("# world: {}", fingerprint(&mut sim));
@@ -217,6 +226,50 @@ fn main() {
             Err(e) => die(&e),
         }
     }
+}
+
+fn with_set(mut params: SimParams, k: &str, v: &str) -> SimParams {
+    let mut hit = false;
+    params.visit(&mut |info, r| {
+        if info.name != k {
+            return;
+        }
+        hit = true;
+        match r {
+            ParamRef::F32(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
+            ParamRef::U32(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
+            ParamRef::U64(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
+            ParamRef::Bool(x) => *x = v.parse().unwrap_or_else(|_| die(&format!("bad {k}"))),
+        }
+    });
+    if !hit {
+        die(&format!("no param named {k}"));
+    }
+    params
+}
+
+/// How the lives of one origin that ended in the last `window` seconds went (the ones born here
+/// have to outnumber those of them who died for the population to do without the sky). Each parent
+/// of a pair counts the child, so `children` runs ahead of births.
+fn lives(sim: &Sim, grp: &str, window: f64) {
+    let rows = sim.window_rows(sim.time - window);
+    let get = |key: &str| rows.iter().find(|r| r.0 == grp && r.1 == key).map_or(0.0, |r| r.2);
+    let (deaths, lived) = (get("deaths").max(1e-9), get("lived_min").max(1e-9));
+    let here = sim.creatures.iter().filter(|c| !c.rained);
+    println!(
+        "@ {grp} min {:.0} arrivals {} deaths {} children {} age {:.0} travel {:.2} away {:.2} mass {:.0} starved {:.0} alive_born {} line {}",
+        sim.time / 60.0,
+        get("arrivals"),
+        get("deaths"),
+        get("children"),
+        lived * 60.0 / deaths,
+        get("distance") / lived,
+        get("eaten_away") / lived,
+        get("mass") / deaths,
+        get("starved") / deaths * 100.0,
+        here.clone().count(),
+        here.map(|c| c.lineage).max().unwrap_or(0),
+    );
 }
 
 /// The world boiled down to a few numbers, for telling whether two builds make the same world of

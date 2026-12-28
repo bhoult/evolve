@@ -558,25 +558,26 @@ of what it has left as its energy. Pairs that can't pay for the body and still g
 quarter of what its body can store (`child_start_fraction`, and never less than
 `min_child_energy`) don't breed, and neither does a creature that hasn't yet eaten
 `breeding_food` (50) in its life, so births come from foraging rather than from the 80 energy a
-creature falls from the sky with. (Until 2026-10-24 a body cost 0.8 per kg and the only floor was
+creature falls from the sky with. In new worlds only food eaten away from where it was born
+counts (`breeding_food_away`; see "Doing without the sky"). (Until 2026-10-24 a body cost 0.8 per kg and the only floor was
 5: a 120 kg pair at the mating threshold could give its child about 7, and every child born in the
 census starved within 40 s without eating.) Without the body's cost, crowds of meat-eaters once lived on their own
 dead: every birth was a free body and every death left meat, so they gathered in heaps and bred
 without ever leaving. Genetic distance splits the population into species that can't
-interbreed. Breeding alone is an optional parameter.
+interbreed. Breeding alone (`asexual`) is on in new worlds.
 
 **Combat.** A creature that touches another with its torso (its head; the eyes show which end)
 and wants to attack bites it. Damage depends on the size ratio and the target's armor. Biting
 costs energy and has a cooldown, and the target can bite back. The dead leave meat where their
 body parts were, and the meat rots over time. A creature that fell from the sky cost nothing, so
 it leaves meat only if something killed it, and then more of it (`sky_meat_per_mass`, 1 per kg,
-against `meat_per_mass`, 0.5, for a body born here, which can't leave more than its parents paid):
+against `meat_per_mass`, 0.25 in new worlds, for a body born here, which can't leave more than its parents paid):
 hunting it pays, but one that starved, drowned or died of age leaves nothing. (When every such body left meat, the population floor rained free
 carcasses, and huge limbless carrion-eaters that never moved took over.)
 
 **Rain and the gene pool.** Creatures fall from the sky to bring the population up to
 `min_population`: as fast as creatures die (net of births, over the last 10 s or so), plus the
-gaps up to the minimum and up to `max_population` divided by `rain_fill_time` (20 s). Past the
+gaps up to the minimum and up to `max_population` divided by `rain_fill_time` (10 minutes in a new world). Past the
 minimum the rain eases off, smoothly at both ends, and it stops at the maximum, so the population
 settles between the two. (Until 2026-10-25 it rained at most four a second, only below the
 minimum: creatures lived about 50 s, so the population settled near 200 against a minimum of
@@ -592,8 +593,12 @@ A life is scored by what it achieved, in "plants' worth":
 - *Hunting:* `score_kill` per kill made that far away too: 0 by default, so hunting pays through
   the meat it brings (see "What tuning taught").
 - *Breeding:* 0.5 per child, plus 1 per plant's worth of energy given to children.
-- *Travelling:* 1 per 50 m of net progress, and 1 per `score_approach` (10) m closed on food while
+- *Travelling:* 1 per 50 m of net progress, and 1 per `score_approach` (3) m closed on food while
   it has room to eat.
+
+In new worlds food and travel count per body size (`score_size_exponent`,
+`score_travel_size_exponent`), and the whole score counts half as much again for each birth in a row
+since an ancestor fell from the sky, up to five (`score_line`).
 
 Lasting long earns nothing by itself. Children must start with at least `min_child_energy`.
 Before both rules, tiny limbless specks that bred where they landed topped the rankings: their
@@ -951,6 +956,37 @@ open or low priority is on: each look starts `nvidia-smi` three times); the MCP 
   GPU does at hundreds of GB/s. The NPU wants static compiled shapes, while every creature here
   has a different brain size and new weights at every birth.
 
+## Doing without the sky
+
+The aim is a population that keeps itself going by breeding, and keeps walking and foraging while it
+does. A new world starts with the settings that came closest (`SimParams::for_new_world`, 2026-12-26);
+a saved world keeps its own. The test: grow a world with the rain on, turn it off
+(`evolve-headless --at 120:min_population=0`), and count births per death from then on. One or more
+lasts. (Children per life reads too high: both parents of a pair count the child.) In 220 m worlds
+seeded from a zoo, one or two seeds each:
+
+| settings | births per death, first hour of rain | without it, next half hour | moved a minute, first hour | lasted without rain |
+|---|---|---|---|---|
+| the defaults before (one seed) | 0.01 | | 11 m | under 10 min |
+| cheaper living, richer plants, breeding alone made possible | 0.48, 0.53 | 0.92, 0.95 (20 min) | 8–10 m, falling to 2 without rain | 20 min and on |
+| and only food found away from home lets a creature breed | 0.30, 0.34 | 0.70, 0.64 | 13–14 m | 15–40 min |
+| and more plants, cheaper bodies, a pool that favors long lines (new worlds) | 0.60, 0.71 | 0.88, 1.04 | 14 m, 9–10 later | 50–60 min |
+
+The rain stopped after 90 minutes in the first two rows, 60 in the third and 120 in the last, so only
+the first hour compares like with like. On their own (one seed each) the plants and cheaper bodies gave
+0.62 in that hour and the pool's changes 0.42, so most of the last step is the richer world.
+
+- **Breeding alone never worked.** A full parent could give its child at most 0.225 energy per kg, and
+  a child needed 0.25. Parents now top the child up as long as they keep 30% of what the body left.
+- **Left to themselves, creatures stop walking.** Without the rain, the lines that lasted turned
+  within the hour into 30–60 kg lumps that ate the plant they were born beside and bred there.
+  Slower regrowth didn't stop it. Counting only food eaten away from home (`breeding_food_away`) did.
+- **It isn't there yet.** Walkers come close to a birth per death, but about 80 of them is a small
+  population, and a few bad minutes end it. So the rain stays on in new worlds, down to
+  `min_population` (30).
+- **What didn't help:** an inborn reflex that turns a creature toward food, a bigger start in life for
+  children, and letting a lone parent breed at 70% full instead of 90%.
+
 ## What tuning taught
 
 The default parameters come out of a series of headless runs, compared across three seeds rather
@@ -1011,14 +1047,14 @@ Motion now costs energy, so these conclusions may no longer hold and deserve re-
     too), so world against world hid the gain.
   - *Cheaper metabolism* (0.004) on top: the pool's creatures paid half the muscle energy per
     meter that random ones did, but more mouths per plant meant everyone ate less. Left at
-    0.012.
+    0.012 (0.007 in new worlds since 2026-12-26).
   - Still nobody survives on what they find: the best pool creatures eat about 12 a minute
     against 35 of resting burn, nobody is born, and none close in on food they can sense more
     than chance would.
 - **One thread pool for many worlds wastes the machine.** With all worlds sharing one pool, eight
   of them ran about 4,000 steps per second. With a pool per world, seven ran about 7,400.
 
-Where the defaults stand after 3 simulated hours (it varies a lot from world to world): food
+Where the defaults stood in October after 3 simulated hours (it varies a lot from world to world): food
 intake covers about 40–50% of what a creature spends, and births are about 20–40% of all
 arrivals (the rest rain in). Mating is limited mostly by proximity: when a creature is ready, a
 willing partner is in range well under 1% of the time. The population is rain-sustained until

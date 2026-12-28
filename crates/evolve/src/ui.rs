@@ -244,7 +244,7 @@ fn zoo_row(ui: &mut egui::Ui, narrow: bool, height: f32, stripe: bool, mut cell:
 impl Default for UiState {
     fn default() -> Self {
         let mut defaults = HashMap::new();
-        SimParams::default().visit(&mut |info, r| {
+        SimParams::for_new_world().visit(&mut |info, r| {
             let v = match r {
                 ParamRef::F32(x) => *x as f64,
                 ParamRef::U32(x) => *x as f64,
@@ -254,7 +254,7 @@ impl Default for UiState {
             defaults.insert(info.name, v);
         });
         Self {
-            params: SimParams::default(),
+            params: SimParams::for_new_world(),
             defaults,
             hold_params_until: 0.0,
             params_filter: String::new(),
@@ -1465,7 +1465,7 @@ fn params_panel(ctx: &mut egui::Context, link: &SimLink, st: &mut UiState, now: 
                 )
             {
                 if yes {
-                    st.params = SimParams::default();
+                    st.params = SimParams::for_new_world();
                     changed = true;
                 }
                 st.confirm_defaults = false;

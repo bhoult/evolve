@@ -415,7 +415,7 @@ impl Sim {
     }
 
     /// The raw sums for lives that ended, and arrivals, since `from`; and the world's levels now.
-    fn window_rows(&self, from: f64) -> Vec<(&'static str, &'static str, f64)> {
+    pub fn window_rows(&self, from: f64) -> Vec<(&'static str, &'static str, f64)> {
         let mut out = Vec::new();
         let minutes = (self.time - from) / 60.0;
         let deaths: Vec<&Obituary> = self.census.deaths.iter().filter(|d| d.time >= from).collect();

@@ -1105,7 +1105,10 @@ impl Sim {
 /// a share of what each has left, handed over as the child's energy. Returns each parent's part
 /// of the body and its gift, or None if they can't pay for the body and still give the child a
 /// real start in life (specks that could only spare a crumb once took over by breeding where they
-/// landed).
+/// landed). Parents whose usual share falls short of that start give what's missing, as long as
+/// each keeps `KEPT` of what the body left it. (With the usual share alone, a parent on its own
+/// could never have a child its own size, however full it was: half its weight for the body, and
+/// 45% of the rest is under the quarter a child needs.)
 fn birth_cost(p: &SimParams, energies: &[f32], child_mass: f32) -> Option<(f32, [f32; 2])> {
     // Going it alone costs more.
     let share = if energies.len() == 1 { (p.child_energy_share * 1.5).min(0.9) } else { p.child_energy_share };
@@ -1118,8 +1121,21 @@ fn birth_cost(p: &SimParams, energies: &[f32], child_mass: f32) -> Option<(f32, 
         *g = (e - body) * share;
     }
     let least = p.min_child_energy.max(p.child_start_fraction * p.energy_per_mass * child_mass);
-    (gifts.iter().sum::<f32>() >= least).then_some((body, gifts))
+    let given: f32 = gifts.iter().sum();
+    if given < least {
+        let left: f32 = energies.iter().map(|&e| e - body).sum();
+        if least > (1.0 - KEPT) * left {
+            return None;
+        }
+        for (g, &e) in gifts.iter_mut().zip(energies) {
+            *g = least * (e - body) / left;
+        }
+    }
+    Some((body, gifts))
 }
+
+/// The least a parent keeps of the energy it has left once a child's body is paid for.
+const KEPT: f32 = 0.3;
 
 /// Exploration: each joint axis the body has wanders a little around what the brain asks for,
 /// smoothly over about a quarter second, by the creature's `explore` gene. Other outputs get none
@@ -1437,4 +1453,38 @@ fn sense(cx: &SenseCtx, i: usize, c: &Creature) -> [f32; N_IN] {
         }
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_parent_can_have_a_child_alone_and_a_hungry_one_cant() {
+        let p = SimParams::default();
+        let full = p.energy_per_mass * 100.0;
+        let (body, [gift, _]) = birth_cost(&p, &[p.asexual_energy_fraction * full], 100.0).expect("fed enough to breed alone");
+        assert_eq!(body, p.meat_per_mass * 100.0, "the body costs the meat it's worth");
+        assert!(gift >= p.child_start_fraction * full, "a real start in life");
+        assert!(body + gift < p.asexual_energy_fraction * full, "and something left for itself");
+        assert!(birth_cost(&p, &[0.7 * full], 100.0).is_none());
+        // Two share the cost, each by what it has.
+        let (_, [a, b]) = birth_cost(&p, &[0.6 * full, 0.45 * full], 100.0).expect("two half-full parents can");
+        assert!(a > b && a + b >= p.child_start_fraction * full);
+        assert!(birth_cost(&p, &[0.4 * full, 0.4 * full], 100.0).is_none());
+    }
+
+    #[test]
+    fn food_eaten_at_home_doesnt_let_a_creature_breed_where_that_counts() {
+        let mut sim = Sim::new(SimParams { world_size: 60.0, terrain_resolution: 33, min_population: 0, stones: 0, plant_max_count: 0, tree_max_count: 0, ..Default::default() });
+        let genome = Genome::random(&mut sim.rng, &sim.params.clone());
+        sim.spawn_creature(genome, Vec3::ZERO, 0.3, 50.0, 0, None);
+        let (anywhere, away) = (SimParams::default(), SimParams::for_new_world());
+        let c = &mut sim.creatures[0];
+        assert!(!c.fed_to_breed(&anywhere) && !c.fed_to_breed(&away));
+        c.life.plant_eaten = anywhere.breeding_food;
+        assert!(c.fed_to_breed(&anywhere) && !c.fed_to_breed(&away), "it never left home");
+        c.life.earned = away.breeding_food;
+        assert!(c.fed_to_breed(&away));
+    }
 }
