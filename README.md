@@ -31,6 +31,11 @@ cargo run --release -p evolve -- --load ~/.local/share/evolve/saves/world.evo
 cargo run --release -p evolve -- --seed 42 --speed 4 --set min_population=80 --set water_level=8
 ```
 
+For a copy to keep and run for hours, `cargo build --profile dist -p evolve` optimizes across all
+crates at once and puts the app in `target/dist/`. It takes much longer to build. In the headless
+runner its steps took 13–14 % less time than a release build's with about 75 creatures and 4 % less
+with about 350, and the worlds came out the same.
+
 Sound needs the ALSA development files to build (`sudo apt install libasound2-dev` on
 Debian/Ubuntu). Without them, the build fails rather than running silently.
 
